@@ -112,6 +112,10 @@ def test_core_snapshot_retries_and_finishes_a_submission_without_contest(configu
                 **job, "status": "waiting", "progress_current": None, "progress_total": None,
             }})
         assert "X-ZOJ-Actor-Account-Id" not in headers
+        if len(snapshots) <= 1:
+            # Ambiguous POST responses are looked up before the deterministic
+            # snapshot is resent; only a definite 404 permits that resend.
+            return httpx.Response(404)
         if url.endswith("/result"):
             return httpx.Response(200, json={"result": {
                 "final_status": "accepted", "testcase_results": [{"index": 1, "final_status": "accepted"}],
@@ -148,7 +152,9 @@ def test_core_snapshot_retries_and_finishes_a_submission_without_contest(configu
     assert finished["score"] == 100
     assert (finished["progress_current"], finished["runtime_ms"], finished["memory_kb"]) == (1, 8, 17)
     assert requests == [
+        ("GET", f"{CORE}/judge/v1/problems/jobs/{submission_id}"),
         ("POST", f"{CORE}/judge/v1/problems/snapshots/{submission_id}"),
+        ("GET", f"{CORE}/judge/v1/problems/jobs/{submission_id}"),
         ("POST", f"{CORE}/judge/v1/problems/snapshots/{submission_id}"),
         ("GET", f"{CORE}/judge/v1/problems/jobs/{submission_id}"),
         ("GET", f"{CORE}/judge/v1/problems/jobs/{submission_id}/result"),
@@ -179,6 +185,7 @@ def test_core_publication_validation_stores_package_without_contest(configured, 
 
     def mock_request(method, url, *, headers, **kwargs):
         assert method == "POST" and url == CORE + "/judge/v1/problems/package/validate"
+        assert kwargs["timeout"].read == 300 and kwargs["timeout"].connect == 5
         assert headers["Content-Type"] == "application/zip"
         assert b"".join(kwargs["content"]) == submitted
         return httpx.Response(200, json={"data": {"document": {"title": "Fixture"}, "judge": {}}})

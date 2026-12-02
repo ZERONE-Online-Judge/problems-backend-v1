@@ -42,8 +42,11 @@ def judge_actors(body: JudgeActorQuery, db: publications.Db):
     if not ids:
         return {"data": {"submissions": {}}}
     rows = db.execute(
-        f"SELECT id, account_id FROM submissions WHERE id IN ({','.join('?' for _ in ids)})",
-        tuple(ids),
+        f"""SELECT id, account_id FROM submissions WHERE id IN ({','.join('?' for _ in ids)})
+            UNION ALL SELECT batch.operation_id AS id, submissions.account_id
+            FROM submission_batch_runs AS batch JOIN submissions ON submissions.id=batch.submission_id
+            WHERE batch.operation_id IN ({','.join('?' for _ in ids)})""",
+        (*ids, *ids),
     )
     return {"data": {"submissions": {
         row["id"]: {"kind": "person", "account_id": row["account_id"]} for row in rows

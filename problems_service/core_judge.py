@@ -70,7 +70,7 @@ def request(path, method="GET", *, timeout=15, inbound: BinaryIO | None = None, 
 
 
 def validate_package(package: BinaryIO):
-    value = request("/package/validate", "POST", timeout=120, inbound=package)
+    value = request("/package/validate", "POST", timeout=300, inbound=package)
     if not isinstance(value.get("document"), dict) or not isinstance(value.get("judge"), dict):
         raise upstream_failure()
     return value

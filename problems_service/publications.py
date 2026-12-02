@@ -29,7 +29,7 @@ Reviewer = Annotated[ProblemsUser, Depends(require_reviewer)]
 SourceId = Annotated[str, Query(pattern=r"^[a-f0-9]{32}$")]
 META = re.compile(r"^\s*<!--ZOJ_META:(.*?)-->\s*", re.S)
 ASSET = re.compile(r"asset://(asset-[0-9]+)")
-MAX_PACKAGE = 512 * 1024**2
+MAX_PACKAGE = 2 * 1024**3
 CHUNK = 1024 * 1024
 UPLOADS = threading.BoundedSemaphore(2)
 EMAIL = TypeAdapter(EmailStr)
@@ -212,7 +212,7 @@ async def request_publication(
                 async for chunk in request.stream():
                     size += len(chunk)
                     if size > MAX_PACKAGE:
-                        raise HTTPException(413, detail="ZOJ ZIP은 512 MiB까지 전송할 수 있습니다.")
+                        raise HTTPException(413, detail="ZOJ ZIP은 2 GiB까지 전송할 수 있습니다.")
                     digest.update(chunk)
                     await run_in_threadpool(target.write, chunk)
             if not hmac.compare_digest(digest.hexdigest(), expected):

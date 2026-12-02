@@ -1,9 +1,7 @@
 import asyncio
-import hashlib
 import json
 import logging
 import re
-import shutil
 import tempfile
 import time
 import zipfile
@@ -15,10 +13,10 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
-from . import core_judge, judge_status, upstream
+from . import core_judge, judge_batches, judge_status, upstream
 from .auth import ProblemsUser, require_problems_user
 from .db import connect, get_db, now
-from .publications import SOURCE_NAMES, ProblemId, archive_path, can_judge, find_problem, programming_languages
+from .publications import SOURCE_NAMES, ProblemId, can_judge, find_problem, programming_languages
 
 
 router = APIRouter()
@@ -122,14 +120,25 @@ def public_submissions(
     total = db.execute("SELECT count(*)" + PUBLIC_JOIN + where, values).fetchone()[0]
     columns = ",".join(f"submissions.{field}" for field in PUBLIC_FIELDS)
     rows = db.execute(
-        "SELECT " + columns + ",publications.title AS problem_title,(submissions.run_id=submissions.id) AS recorded_in_core"
+        "SELECT " + columns + """,publications.title AS problem_title,
+            COALESCE((SELECT operation_id FROM submission_batch_runs
+                      WHERE submission_id=submissions.id AND status IN ('waiting','preparing','judging')
+                      ORDER BY batch_index LIMIT 1),
+                     CASE WHEN submissions.run_id=submissions.id THEN submissions.id END) AS core_operation_id"""
         + PUBLIC_JOIN + where + " ORDER BY submissions.created_at DESC, submissions.id DESC LIMIT ? OFFSET ?",
         (*values, limit, offset),
     ).fetchall()
     counts = db.execute(f"""
         SELECT count(*) FILTER (WHERE submissions.status='waiting') AS waiting_count,
                count(*) FILTER (WHERE submissions.status IN ('preparing','judging')) AS active_count,
-               count(*) FILTER (WHERE submissions.status='waiting' AND submissions.run_id IS NULL) AS pending_dispatch
+               count(*) FILTER (WHERE submissions.status='waiting' AND (
+                   (submissions.run_id IS NULL AND NOT EXISTS (
+                       SELECT 1 FROM submission_batch_runs WHERE submission_id=submissions.id))
+                   OR (EXISTS (SELECT 1 FROM submission_batch_runs WHERE submission_id=submissions.id
+                               AND status='pending' AND attempted=0)
+                       AND NOT EXISTS (SELECT 1 FROM submission_batch_runs WHERE submission_id=submissions.id
+                           AND (status IN ('waiting','preparing','judging') OR (status='pending' AND attempted=1))))
+               )) AS pending_dispatch
         {PUBLIC_JOIN} WHERE publications.status='approved' AND submissions.status IN {ACTIVE_SQL}
     """).fetchone()
 
@@ -137,7 +146,7 @@ def public_submissions(
     time_to_start, reason = judge_status.estimate(queue, ahead)
     items = []
     for row in rows:
-        position = queue.waiting_positions.get(row["id"]) if queue and row["recorded_in_core"] else None
+        position = queue.waiting_positions.get(row["core_operation_id"]) if queue and row["core_operation_id"] else None
         row_estimate = judge_status.estimate(queue, position)[0] if row["status"] == "waiting" and position is not None else None
         items.append({
             **{field: row[field] for field in PUBLIC_FIELDS}, "problem_id": str(row["problem_id"]),
@@ -200,33 +209,7 @@ def lease_job():
 
 
 def write_snapshot(target, job, spec):
-    document = json.loads(job["document"])
-    code = job["source_code"].encode()
-    code_sha = hashlib.sha256(code).hexdigest()
-    testcase_paths = {case["input_sha"]: case["input"] for case in spec["testcases"]}
-    testcase_paths.update({case["answer_sha"]: case["output"] for case in spec["testcases"]})
-    data_paths = {**testcase_paths, **{item["sha256"]: item["path"] for item in spec["resources"]}}
-    manifest = {
-        "format": "zoj-editor-judge-v1",
-        "operation_id": job["id"],
-        "project_id": hashlib.sha256(("problems:" + str(job["problem_id"])).encode()).hexdigest()[:32],
-        "context_hash": job["digest"],
-        "source": {"name": SOURCE_NAMES[job["language"]], "language": job["language"], "sha256": code_sha},
-        "time_limit_ms": document["time_limit_ms"], "memory_limit_mb": document["memory_limit_mb"],
-        "language_resource_limits": spec["language_resource_limits"],
-        "scoring_mode": "ioi" if spec["subtasks"] else "icpc", "collect_all_results": bool(spec["subtasks"]),
-        "testcases": [{key: value for key, value in case.items() if key not in ("input", "output")} for case in spec["testcases"]],
-        "resources": [{key: value for key, value in item.items() if key != "path"} for item in spec["resources"]],
-    }
-    # Fixed ZIP metadata makes retries byte-identical for the judge's operation ID.
-    with zipfile.ZipFile(archive_path(job["digest"])) as package, zipfile.ZipFile(target, "w") as snapshot:
-        snapshot.writestr(zipfile.ZipInfo("manifest.json"), json.dumps(manifest, sort_keys=True, separators=(",", ":")))
-        snapshot.writestr(zipfile.ZipInfo(f"blobs/{code_sha}"), code)
-        for sha, path in sorted(data_paths.items()):
-            if sha != code_sha:
-                with package.open(path) as source, snapshot.open(zipfile.ZipInfo(f"blobs/{sha}"), "w") as destination:
-                    shutil.copyfileobj(source, destination, length=1024 * 1024)
-    target.seek(0)
+    judge_batches.write_snapshot(target, job, spec)
 
 
 def points_for(spec, run):
@@ -272,16 +255,147 @@ def request_run(job, spec):
         )
 
 
+def batch_rows(db, submission_id):
+    return [dict(row) for row in db.execute(
+        "SELECT * FROM submission_batch_runs WHERE submission_id=? ORDER BY batch_index", (submission_id,),
+    )]
+
+
+def prepare_batches(job, spec):
+    with connect() as db:
+        rows = batch_rows(db, job["id"])
+    if rows:
+        return rows
+    # Planning reads the private archive outside SQLite's writer lock.
+    planned = judge_batches.plan(job, spec)
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT lease_until FROM submissions WHERE id=?", (job["id"],)).fetchone()
+        if not row or row["lease_until"] != job["lease_until"]:
+            return []
+        if not batch_rows(db, job["id"]):
+            db.executemany(
+                """INSERT INTO submission_batch_runs(submission_id,batch_index,operation_id,case_orders)
+                   VALUES (?,?,?,?)""",
+                [(job["id"], item["batch_index"], item["operation_id"], json.dumps(item["case_orders"])) for item in planned],
+            )
+        return batch_rows(db, job["id"])
+
+
+def save_batch(job, spec, batch, run, *, attempted=True):
+    """Commit the receipt and parent progress together under the original lease."""
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT lease_until FROM submissions WHERE id=?", (job["id"],)).fetchone()
+        if not row or row["lease_until"] != job["lease_until"]:
+            return
+        db.execute(
+            """UPDATE submission_batch_runs SET status=?,result=?,attempted=?
+               WHERE submission_id=? AND batch_index=?""",
+            (run["status"], json.dumps(run, separators=(",", ":")), int(attempted), job["id"], batch["batch_index"]),
+        )
+        rows = batch_rows(db, job["id"])
+        aggregate = judge_batches.aggregate(spec, rows)
+        next_pending = any(row["status"] == "pending" for row in rows)
+        aggregate.update(next_attempt_at=time.time() + (0 if run["status"] in FINAL and next_pending else 3),
+                         run_id=job["id"])
+        columns = ",".join(f"{key}=?" for key in aggregate)
+        db.execute(
+            f"UPDATE submissions SET {columns},updated_at=?,lease_until=0 WHERE id=? AND lease_until=?",
+            (*aggregate.values(), now(), job["id"], job["lease_until"]),
+        )
+
+
+def fail_batches(job, spec, *, definitive=False):
+    # No concurrent remote batches are launched: only the first unfinished one
+    # is ever attempted. A deterministic local failure therefore leaves no
+    # executing job behind when the remaining pending batches are terminated.
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT lease_until FROM submissions WHERE id=?", (job["id"],)).fetchone()
+        if not row or row["lease_until"] != job["lease_until"]:
+            return
+        rows = batch_rows(db, job["id"])
+        # An ambiguous POST or a currently executing job must still be polled;
+        # never replace it with a fabricated final verdict.
+        if not definitive and any(row["attempted"] and row["status"] not in FINAL for row in rows):
+            db.execute("UPDATE submissions SET next_attempt_at=?,lease_until=0 WHERE id=?", (time.time() + 10, job["id"]))
+            return
+        db.execute(
+            "UPDATE submission_batch_runs SET status='system_error',result=? WHERE submission_id=? AND status NOT IN ('accepted','wrong_answer','compile_error','runtime_error','time_limit_exceeded','memory_limit_exceeded','output_limit_exceeded','system_error')",
+            (json.dumps({"status": "system_error", "progress_current": 0}), job["id"]),
+        )
+        db.execute(
+            "UPDATE submissions SET status='system_error',score=NULL,message=?,updated_at=?,lease_until=0 WHERE id=?",
+            ("채점 자료를 처리하지 못했습니다. 운영진에게 문의해 주세요.", now(), job["id"]),
+        )
+
+
+def process_batches(job, spec):
+    rows = prepare_batches(job, spec)
+    if not rows:
+        return
+    batch = next((row for row in rows if row["status"] not in FINAL), None)
+    if batch is None:
+        # Recovery for a worker that stopped after saving all batch receipts.
+        update_job(job, {**judge_batches.aggregate(spec, rows), "run_id": job["id"]})
+        return
+    orders = json.loads(batch["case_orders"])
+    run = None
+    if batch["status"] != "pending" or batch["attempted"]:
+        try:
+            run = core_judge.get_run(batch["operation_id"])
+        except HTTPException as exc:
+            # A lost POST response may already have created the operation. Only
+            # a definitive absence allows resending its identical snapshot.
+            if exc.status_code != 404 or batch["status"] != "pending":
+                raise
+    if run is None:
+        with tempfile.TemporaryFile("w+b") as snapshot:
+            judge_batches.write_snapshot(snapshot, job, spec, operation_id=batch["operation_id"], case_orders=orders)
+            with connect() as db:
+                result = db.execute(
+                    """UPDATE submission_batch_runs SET attempted=1
+                       WHERE submission_id=? AND batch_index=?
+                       AND EXISTS (SELECT 1 FROM submissions WHERE id=? AND lease_until=?)""",
+                    (job["id"], batch["batch_index"], job["id"], job["lease_until"]),
+                )
+                if not result.rowcount:
+                    return
+            run = core_judge.submit_snapshot(batch["operation_id"], snapshot, actor_account_id=job["account_id"])
+    save_batch(job, spec, batch, judge_batches.normalize(run, orders))
+
+
 def process_one():
     job = lease_job()
     if not job:
         return False
-    if datetime.fromisoformat(job["created_at"]) < datetime.now(timezone.utc) - timedelta(hours=2):
+    with connect() as db:
+        has_batches = bool(batch_rows(db, job["id"]))
+    batched = has_batches or (not job["run_id"] and core_judge.enabled())
+    if not batched and datetime.fromisoformat(job["created_at"]) < datetime.now(timezone.utc) - timedelta(hours=2):
         update_job(job, {"status": "system_error", "message": "채점 요청 시간이 초과되었습니다. 다시 제출해 주세요."})
         return True
     spec = json.loads(job["judge_spec"])
     try:
-        run = request_run(job, spec)
+        run = None
+        if batched and not has_batches:
+            # A previous release may have lost a successful POST response
+            # before recording run_id. Preserve its original single snapshot
+            # and ICPC evidence policy instead of reusing that operation ID
+            # for a newly split/collect-all snapshot.
+            try:
+                run = core_judge.get_run(job["id"])
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+            if run is not None:
+                batched = False
+                job["run_id"] = job["id"]
+        if batched:
+            process_batches(job, spec)
+            return True
+        run = run if run is not None else request_run(job, spec)
         status = "waiting" if run["status"] == "uploading" else run["status"]
         if status not in FINAL and status not in ACTIVE:
             status = "system_error"
@@ -296,11 +410,16 @@ def process_one():
     except HTTPException as exc:
         if exc.status_code == 503:
             update_job(job, {"next_attempt_at": time.time() + 10})
+        elif batched:
+            fail_batches(job, spec, definitive=True)
         else:
             update_job(job, {"status": "system_error", "message": "채점 요청을 처리할 수 없습니다. 다시 제출해 주세요."})
     except (OSError, ValueError, KeyError, zipfile.BadZipFile):
         log.warning("Problems judge request failed: submission %s", job["id"])
-        update_job(job, {"status": "system_error", "message": "채점 요청을 처리할 수 없습니다. 다시 제출해 주세요."})
+        if batched:
+            fail_batches(job, spec)
+        else:
+            update_job(job, {"status": "system_error", "message": "채점 요청을 처리할 수 없습니다. 다시 제출해 주세요."})
     return True
 
 

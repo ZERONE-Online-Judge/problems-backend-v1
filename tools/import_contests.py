@@ -231,7 +231,7 @@ def prepare_import(path):
             for problem in contest.problems:
                 source = problem.package_path
                 if not source.is_absolute() or source.is_symlink() or not source.is_file() or source.stat().st_size > publications.MAX_PACKAGE:
-                    raise ImportFailure("Each source must be a regular private ZIP of at most 512MiB")
+                    raise ImportFailure("Each source must be a regular private ZIP of at most 2GiB")
                 frozen = Path(directory) / (str(problem.id) + ".zip")
                 shutil.copyfile(source, frozen)
                 frozen.chmod(0o600)

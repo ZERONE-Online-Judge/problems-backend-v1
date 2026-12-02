@@ -49,6 +49,16 @@ CREATE INDEX IF NOT EXISTS submission_owner ON submissions(account_id, created_a
 CREATE INDEX IF NOT EXISTS submission_job ON submissions(status, next_attempt_at, lease_until);
 CREATE INDEX IF NOT EXISTS submission_problem_stats ON submissions(problem_id, status, account_id);
 CREATE INDEX IF NOT EXISTS submission_recent_stats ON submissions(created_at, status, problem_id, account_id);
+CREATE TABLE IF NOT EXISTS submission_batch_runs (
+    submission_id TEXT NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
+    batch_index INTEGER NOT NULL CHECK(batch_index >= 0),
+    operation_id TEXT NOT NULL UNIQUE,
+    case_orders TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempted INTEGER NOT NULL DEFAULT 0 CHECK(attempted IN (0,1)),
+    result TEXT,
+    PRIMARY KEY(submission_id, batch_index)
+);
 CREATE TABLE IF NOT EXISTS editor_nonces (
     nonce TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL

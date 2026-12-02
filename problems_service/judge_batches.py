@@ -69,8 +69,8 @@ def plan(job, spec):
     return [{
         "batch_index": index,
         # Keep the old single-job operation identity for compatible retries.
-        "operation_id": job["id"] if len(batches) == 1 else hashlib.sha256(
-            json.dumps(["problems-batch-v1", job["id"], job["digest"], orders], separators=(",", ":")).encode()
+        "operation_id": (job.get("execution_id") or job["id"]) if len(batches) == 1 else hashlib.sha256(
+            json.dumps(["problems-batch-v1", job.get("execution_id") or job["id"], job["digest"], orders], separators=(",", ":")).encode()
         ).hexdigest()[:32],
         "case_orders": orders,
     } for index, orders in enumerate(batches)]
@@ -89,7 +89,7 @@ def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None):
     subset = {**spec, "testcases": cases}
     paths = data_paths(subset)
     manifest = {
-        "format": "zoj-editor-judge-v1", "operation_id": operation_id or job["id"],
+        "format": "zoj-editor-judge-v1", "operation_id": operation_id or job.get("execution_id") or job["id"],
         "project_id": hashlib.sha256(("problems:" + str(job["problem_id"])).encode()).hexdigest()[:32],
         "context_hash": job["digest"],
         "source": {"name": SOURCE_NAMES[job["language"]], "language": job["language"], "sha256": code_sha},

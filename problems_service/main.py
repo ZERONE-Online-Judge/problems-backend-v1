@@ -6,7 +6,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import community, core_admin, discovery, groups, identity_routes, publications, submissions, workbooks
+from . import community, core_admin, discovery, groups, identity_routes, management, publication_updates, publications, rejudging, submissions, workbooks
 from .config import settings
 from .db import init_db
 
@@ -16,11 +16,15 @@ async def lifespan(app):
     await asyncio.to_thread(init_db)
     stop = asyncio.Event()
     worker = asyncio.create_task(submissions.dispatch(stop))
+    proposal_worker = asyncio.create_task(management.dispatch(stop))
+    rejudge_worker = asyncio.create_task(rejudging.dispatch(stop))
     try:
         yield
     finally:
         stop.set()
         await worker
+        await proposal_worker
+        await rejudge_worker
 
 
 app = FastAPI(title="ZOJ Problems API", lifespan=lifespan,
@@ -30,7 +34,7 @@ app = FastAPI(title="ZOJ Problems API", lifespan=lifespan,
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()],
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -38,7 +42,7 @@ app.add_middleware(
 async def private_responses(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
-    if (request.headers.get("authorization") or request.url.path == "/api" + publications.EDITOR_PATH
+    if (request.headers.get("authorization") or request.url.path in {"/api" + publications.EDITOR_PATH, "/api" + publication_updates.EDITOR_PATH}
             or request.url.path.startswith("/api/auth/")):
         response.headers["Cache-Control"] = "private, no-store"
     return response
@@ -46,15 +50,16 @@ async def private_responses(request: Request, call_next):
 
 @app.exception_handler(HTTPException)
 async def editor_errors(request: Request, exc: HTTPException):
-    if request.url.path != "/api" + publications.EDITOR_PATH:
+    if request.url.path not in {"/api" + publications.EDITOR_PATH, "/api" + publication_updates.EDITOR_PATH}:
         return await http_exception_handler(request, exc)
     error = exc.detail if isinstance(exc.detail, dict) else {"code": "publication_error", "message": exc.detail}
     return JSONResponse({"error": error}, status_code=exc.status_code, headers=exc.headers)
 
 
 for router in (
-    publications.router, submissions.router, community.router, workbooks.router,
-    discovery.router, groups.router, identity_routes.router, core_admin.router,
+    publications.router, publication_updates.router, publication_updates.admin_router,
+    submissions.router, community.router, workbooks.router,
+    discovery.router, groups.router, identity_routes.router, core_admin.router, management.router,
 ):
     app.include_router(router, prefix="/api")
 

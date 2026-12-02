@@ -1,0 +1,282 @@
+import copy
+import hashlib
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+import zipfile
+
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+import pytest
+
+from problems_service import core_admin, core_judge, publication_updates as updates, publications, revisions, sso
+from problems_service.config import settings
+from problems_service.db import connect, init_db, now
+from problems_service.main import app
+
+PROJECT = 'a' * 32
+OWNER = {'account_id': 'owner', 'handle': 'creator'}
+ALL = frozenset({'problems.review.view', 'problems.review.decide', 'problems.content.update', 'problems.judge.update'})
+
+
+@pytest.fixture
+def fixture(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, 'data_dir', tmp_path / 'data')
+    monkeypatch.setattr(sso, 'enabled', lambda: True)
+    access = {'permissions': []}
+    monkeypatch.setattr(sso, 'call', lambda action, body: {'account_id': body['account_id'], **access})
+    init_db()
+    def package(label, statement=None, output=b'3\n'):
+        document = dict(title=label, statement=statement or label, default_language='ko', translations={},
+                        languages=['cpp17'], time_limit_ms=1000, memory_limit_mb=128, assets={})
+        spec = dict(testcases=[dict(index=1, input='1.in', output='1.out',
+                                   input_sha=hashlib.sha256(b'1 2\n').hexdigest(), answer_sha=hashlib.sha256(output).hexdigest())],
+                    resources=[], subtasks=[], language_resource_limits={})
+        path = tmp_path / (uuid4().hex + '.zip')
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('manifest.json', json.dumps({'files': []}))
+            archive.writestr('1.in', b'1 2\n')
+            archive.writestr('1.out', output)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        validated = {'document': document, 'judge': spec}
+        return path, digest, validated
+    original_path, original_digest, original = package('Original')
+    publications.archive_path(original_digest).write_bytes(original_path.read_bytes())
+    with connect() as db:
+        db.execute('''INSERT INTO publications(id,source_kind,source_id,source_revision,digest,author_id,author_name,
+                      title,document,judge_spec,status,requested_at) VALUES(1,'editor',?,1,?,'owner','creator',
+                      'Original',?,?,'approved',?)''',
+                   (PROJECT, original_digest, json.dumps(original['document']), json.dumps(original['judge']), now()))
+        revisions.ensure_current_revision(db, 1)
+    def prepare(label='Corrected', *, author=OWNER, project=PROJECT, expected=1, output=b'3\n'):
+        path, digest, candidate = package(label, output=output)
+        monkeypatch.setattr(core_judge, 'validate_package', lambda stream: copy.deepcopy(candidate))
+        return updates.prepare_update(path, digest, project, 2, author, 1, expected)
+    return package, prepare, access
+
+
+def test_pending_update_keeps_public_id_statement_workbooks_and_pinned_submissions(fixture):
+    _, prepare, _ = fixture
+    with connect() as db:
+        old = dict(db.execute('SELECT * FROM publications WHERE id=1').fetchone())
+        db.execute('''INSERT INTO submissions(id,problem_id,account_id,language,source_code,created_at,updated_at,problem_revision_id)
+                      VALUES('existing',1,'member','cpp17','int main(){}',?,?,?)''', (now(), now(), old['current_revision_id']))
+    proposed = prepare()
+    assert proposed['status'] == 'pending' and proposed['target_problem_id'] == '1'
+    with connect() as db:
+        assert dict(db.execute('SELECT * FROM publications WHERE id=1').fetchone()) == old
+        assert db.execute('SELECT count(*) FROM publications').fetchone()[0] == 1
+        result = updates.decide(db, proposed['id'], updates.Decision(decision='approve', expected_revision=1),
+                                SimpleNamespace(account_id='manager', permissions=ALL))
+        assert result['problem_id'] == '1'
+    with connect() as db:
+        current = db.execute('SELECT * FROM publications WHERE id=1').fetchone()
+        assert current['title'] == 'Corrected' and current['revision_number'] == 2
+        assert db.execute("SELECT problem_revision_id FROM submissions WHERE id='existing'").fetchone()[0] == old['current_revision_id']
+        assert db.execute('SELECT title FROM problem_revisions WHERE id=?', (old['current_revision_id'],)).fetchone()[0] == 'Original'
+
+
+def test_foreign_author_cannot_update_but_signed_project_collaborator_can(fixture):
+    _, prepare, access = fixture
+    outsider = {'account_id': 'other', 'handle': 'other'}
+    with pytest.raises(HTTPException) as error:
+        prepare(author=outsider, project='b' * 32)
+    assert error.value.status_code == 403
+    proposed = prepare(author=outsider)
+    assert proposed['author_id'] == 'other'
+    with connect() as db:
+        targets = updates.target_rows(db, outsider, access, PROJECT)
+        assert [row['id'] for row in targets] == ['1']
+        assert updates.target_rows(db, outsider, access, 'b' * 32) == []
+
+
+def test_granted_manager_can_propose_imported_problem_and_revoke_during_validation(fixture, monkeypatch):
+    package, _, access = fixture
+    operator = {'account_id': 'operator', 'handle': 'operator'}
+    access['permissions'] = ['problems.judge.update']
+    path, digest, candidate = package('New')
+    def revoke(stream):
+        access['permissions'] = []
+        return candidate
+    monkeypatch.setattr(core_judge, 'validate_package', revoke)
+    with pytest.raises(HTTPException) as error:
+        updates.prepare_update(path, digest, 'b' * 32, 1, operator, 1, 1)
+    assert error.value.status_code == 403
+    with connect() as db:
+        assert db.execute('SELECT count(*) FROM problem_update_requests').fetchone()[0] == 0
+
+
+def test_approve_requires_affected_scope_and_current_base(fixture):
+    _, prepare, _ = fixture
+    proposed = prepare(output=b'4\n')
+    with connect() as db, pytest.raises(HTTPException) as error:
+        updates.decide(db, proposed['id'], updates.Decision(decision='approve', expected_revision=1),
+                       SimpleNamespace(account_id='reviewer', permissions=frozenset({'problems.review.decide', 'problems.content.update'})))
+    assert error.value.status_code == 403
+    with connect() as db:
+        revisions.update_statement(db, 1, expected_revision=1, changes={'title': 'Concurrent'}, actor='m', reason='수정')
+    with connect() as db, pytest.raises(HTTPException) as error:
+        updates.decide(db, proposed['id'], updates.Decision(decision='approve', expected_revision=2),
+                       SimpleNamespace(account_id='reviewer', permissions=ALL))
+    assert error.value.status_code == 409
+    with connect() as db:
+        assert db.execute('SELECT status FROM problem_update_requests').fetchone()[0] == 'pending'
+
+
+def test_feedback_requires_note_is_author_visible_and_terminal_is_final(fixture):
+    _, prepare, _ = fixture
+    proposed = prepare()
+    actor = SimpleNamespace(account_id='reviewer', permissions=frozenset({'problems.review.decide'}))
+    with connect() as db, pytest.raises(HTTPException) as error:
+        updates.decide(db, proposed['id'], updates.Decision(decision='request_changes', expected_revision=1), actor)
+    assert error.value.status_code == 422
+    with connect() as db:
+        feedback = updates.decide(db, proposed['id'], updates.Decision(decision='request_changes', expected_revision=1, note='예제를 확인해 주세요'), actor)
+        assert feedback['status'] == 'changes_requested' and feedback['review_note'] == '예제를 확인해 주세요'
+    with connect() as db:
+        updates.decide(db, proposed['id'], updates.Decision(decision='reject', expected_revision=1, note='반려'), actor)
+    with connect() as db, pytest.raises(HTTPException) as error:
+        updates.decide(db, proposed['id'], updates.Decision(decision='approve', expected_revision=1), actor)
+    assert error.value.status_code == 409
+
+
+def test_old_editor_route_reuses_public_number_instead_of_new_publication(fixture, monkeypatch):
+    package, _, _ = fixture
+    path, digest, candidate = package('Updated')
+    monkeypatch.setattr(core_judge, 'validate_package', lambda stream: candidate)
+    result = publications.prepare_request(path, digest, PROJECT, 2, OWNER)
+    assert result['request_kind'] == 'update' and result['target_problem_id'] == '1'
+    again = publications.prepare_request(path, digest, PROJECT, 2, OWNER)
+    assert again['id'] == result['id']
+    with connect() as db:
+        assert db.execute('SELECT count(*) FROM publications').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM problem_update_requests').fetchone()[0] == 1
+
+
+def test_initial_pending_cannot_be_approved_as_second_public_problem(fixture):
+    with connect() as db:
+        db.execute('''INSERT INTO publications(source_kind,source_id,source_revision,digest,author_id,author_name,
+                      title,document,judge_spec,status,requested_at) SELECT source_kind,source_id,2,'second',author_id,author_name,
+                      title,document,judge_spec,'pending',requested_at FROM publications WHERE id=1''')
+    with connect() as db, pytest.raises(HTTPException) as error:
+        publications.review_decision(2, publications.Decision(decision='approve'), db, SimpleNamespace(account_id='reviewer'))
+    assert error.value.status_code == 409
+    with connect() as db:
+        assert db.execute("SELECT count(*) FROM publications WHERE status='approved'").fetchone()[0] == 1
+
+
+def test_decider_lookup_never_leaks_raw_document_or_testcase_data(fixture, monkeypatch):
+    _, prepare, _ = fixture
+    proposed = prepare(output=b'private answer')
+    actor = SimpleNamespace(account_id='reviewer', permissions=frozenset({'problems.review.decide'}))
+    monkeypatch.setitem(app.dependency_overrides, core_admin.require_core_admin, lambda: None)
+    monkeypatch.setitem(app.dependency_overrides, updates.review_decider, lambda: actor)
+    response = TestClient(app).get('/api/internal/core-admin/problem-updates/lookup')
+    assert response.status_code == 200
+    item = response.json()['data']['items'][0]
+    assert item['id'] == proposed['id'] and item['current_revision'] == 1
+    assert set(item['required_permissions']) == {'problems.content.update', 'problems.judge.update'}
+    assert not {'document', 'problem', 'judge_spec', 'diff', 'author_id', 'digest'} & item.keys()
+    assert 'private answer' not in response.text
+
+
+def test_signed_update_upload_is_bounded_and_cannot_accept_unsigned_body(fixture, monkeypatch):
+    _, _, _ = fixture
+    monkeypatch.setitem(app.dependency_overrides, publications.signed_editor, lambda: ('creator@example.test', hashlib.sha256(b'expected').hexdigest()))
+    monkeypatch.setattr(publications, 'publishing_account', lambda email: OWNER)
+    client = TestClient(app)
+    url = '/api/editor/problems/publication-updates'
+    params = dict(source_problem_id=PROJECT, source_revision=2, target_problem_id=1, expected_revision=1)
+    response = client.post(url, params=params, content=b'wrong', headers={'Content-Type': 'application/zip'})
+    assert response.status_code == 401 and response.json()['error']['message']
+    assert response.headers['cache-control'] == 'private, no-store'
+    monkeypatch.setattr(publications, 'MAX_PACKAGE', 4)
+    response = client.post(url, params=params, content=b'large', headers={'Content-Type': 'application/zip'})
+    assert response.status_code == 413
+    with connect() as db:
+        assert db.execute('SELECT count(*) FROM problem_update_requests').fetchone()[0] == 0
+
+
+def test_identical_editor_package_can_be_rebased_after_a_concurrent_public_edit(fixture, monkeypatch):
+    package, _, _ = fixture
+    path, digest, candidate = package('Corrected')
+    monkeypatch.setattr(core_judge, 'validate_package', lambda stream: copy.deepcopy(candidate))
+    first = updates.prepare_update(path, digest, PROJECT, 2, OWNER, 1, 1)
+    assert updates.prepare_update(path, digest, PROJECT, 2, OWNER, 1, 1)['id'] == first['id']
+    with connect() as db:
+        revisions.update_statement(db, 1, expected_revision=1, changes={'title': 'Concurrent'}, actor='manager', reason='정정')
+    second = updates.prepare_update(path, digest, PROJECT, 2, OWNER, 1, 2)
+    assert second['id'] != first['id'] and second['base_revision'] == 2
+    with connect() as db:
+        approved = updates.decide(db, second['id'], updates.Decision(decision='approve', expected_revision=2),
+                                  SimpleNamespace(account_id='reviewer', permissions=ALL))
+        assert approved['problem_id'] == '1'
+    with connect() as db:
+        assert db.execute('SELECT revision_number FROM publications WHERE id=1').fetchone()[0] == 3
+        assert db.execute('SELECT count(*) FROM publications').fetchone()[0] == 1
+
+
+def test_contest_project_link_approved_during_initial_validation_cannot_create_a_second_id(fixture, monkeypatch):
+    package, _, _ = fixture
+    monkeypatch.setattr(core_judge, 'enabled', lambda: True)
+    with connect() as db:
+        db.execute("UPDATE publications SET source_kind='contest',source_id='contest/source' WHERE id=1")
+        current = dict(db.execute('SELECT * FROM problem_revisions WHERE problem_id=1').fetchone())
+    path, digest, candidate = package('Race')
+
+    def link_during_validation(stream):
+        with connect() as db:
+            db.execute('''INSERT INTO problem_update_requests
+                (id,problem_id,base_revision_id,base_revision,source_problem_id,source_revision,digest,
+                 author_id,author_name,title,document,judge_spec,status,created_at)
+                VALUES(?,1,?,1,?,1,?,'owner','creator','Race',?,?,'approved',?)''',
+                (uuid4().hex, current['id'], PROJECT, digest, json.dumps(candidate['document']), json.dumps(candidate['judge']), now()))
+        return copy.deepcopy(candidate)
+    monkeypatch.setattr(core_judge, 'validate_package', link_during_validation)
+    with pytest.raises(HTTPException) as error:
+        publications.prepare_request(path, digest, PROJECT, 3, OWNER)
+    assert error.value.status_code == 409
+
+    with connect() as db:
+        assert db.execute('SELECT count(*) FROM publications').fetchone()[0] == 1
+        assert updates.target_rows(db, OWNER, {'permissions': []}, PROJECT)[0]['editor_project_id'] == PROJECT
+        db.execute('''INSERT INTO publications(id,source_kind,source_id,source_revision,digest,author_id,author_name,
+            title,document,judge_spec,status,requested_at) SELECT 2,'editor',?,3,'pending','owner','creator',
+            title,document,judge_spec,'pending',requested_at FROM publications WHERE id=1''', (PROJECT,))
+    with connect() as db, pytest.raises(HTTPException) as error:
+        publications.review_decision(2, publications.Decision(decision='approve'), db, SimpleNamespace(account_id='reviewer'))
+    assert error.value.status_code == 409
+    with connect() as db:
+        assert db.execute("SELECT count(*) FROM publications WHERE status='approved'").fetchone()[0] == 1
+
+
+def test_oversized_target_id_is_rejected_before_entering_sqlite(fixture, monkeypatch):
+    monkeypatch.setitem(app.dependency_overrides, publications.signed_editor, lambda: ('creator@example.test', 'a' * 64))
+    response = TestClient(app).post('/api/editor/problems/publication-updates', params={
+        'source_problem_id': PROJECT, 'source_revision': 2, 'target_problem_id': 2**100, 'expected_revision': 1},
+        content=b'', headers={'Content-Type': 'application/zip'})
+    assert response.status_code == 422
+
+
+def test_initial_publication_rechecks_suspension_after_package_validation(fixture, monkeypatch):
+    package, _, _ = fixture
+    path, digest, candidate = package('New initial')
+    with connect() as db:
+        db.execute("UPDATE publications SET source_kind='contest',source_id='contest/source' WHERE id=1")
+    monkeypatch.setattr(core_judge, 'enabled', lambda: True)
+    state = {'suspended': False}
+    def identity(action, body):
+        if state['suspended']:
+            raise HTTPException(401, {'code': 'account_suspended', 'details': {'reason': '정지 사유'}})
+        return {'account_id': body['account_id'], 'permissions': []}
+    monkeypatch.setattr(sso, 'call', identity)
+    def suspend(stream):
+        state['suspended'] = True
+        return copy.deepcopy(candidate)
+    monkeypatch.setattr(core_judge, 'validate_package', suspend)
+    with pytest.raises(HTTPException) as error:
+        publications.prepare_request(path, digest, PROJECT, 2, OWNER)
+    assert error.value.status_code == 401 and error.value.detail['code'] == 'account_suspended'
+    with connect() as db:
+        assert db.execute('SELECT count(*) FROM publications').fetchone()[0] == 1

@@ -13,7 +13,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
-from . import core_judge, judge_batches, judge_status, upstream
+from . import core_judge, judge_batches, judge_status, revisions, upstream
 from .auth import ProblemsUser, require_problems_user
 from .db import connect, get_db, now
 from .publications import SOURCE_NAMES, ProblemId, can_judge, find_problem, programming_languages
@@ -30,10 +30,13 @@ FINAL = {
 }
 ACTIVE_SQL = "('waiting','preparing','judging')"
 CODE_LIMIT = 1024 * 1024
-SELECT = "SELECT submissions.*, publications.title AS problem_title FROM submissions JOIN publications ON publications.id=submissions.problem_id"
+SELECT = """SELECT submissions.*,COALESCE(revision.title,publications.title) AS problem_title,
+                   revision.number AS problem_revision
+            FROM submissions JOIN publications ON publications.id=submissions.problem_id
+            LEFT JOIN problem_revisions AS revision ON revision.id=submissions.problem_revision_id"""
 PUBLIC_FIELDS = (
     "id", "problem_id", "author_handle", "language", "status", "created_at", "updated_at",
-    "runtime_ms", "memory_kb", "score", "progress_current", "progress_total",
+    "runtime_ms", "memory_kb", "score", "progress_current", "progress_total", "problem_revision_id",
 )
 PUBLIC_JOIN = " FROM submissions JOIN publications ON publications.id=submissions.problem_id"
 HANDLE = re.compile(r"[a-z0-9_.]{3,24}")
@@ -50,11 +53,13 @@ def public_handle(value):
 
 def view(row, *, detail=False):
     public = dict(row)
-    for key in ("account_id", "author_handle", "lease_until", "next_attempt_at", "run_id"):
+    for key in ("account_id", "author_handle", "lease_until", "next_attempt_at", "run_id", "execution_id", "execution_actor_id"):
         public.pop(key, None)
     if not detail:
         public.pop("source_code")
     public["problem_id"] = str(public["problem_id"])
+    if public.get("problem_revision_id") is not None:
+        public["problem_revision_id"] = str(public["problem_revision_id"])
     return public
 
 
@@ -62,10 +67,12 @@ def view(row, *, detail=False):
 def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
     if not body.source_code.strip() or len(body.source_code.encode()) > CODE_LIMIT:
         raise HTTPException(422, detail="1 MiB 이하의 소스 코드를 입력해 주세요.")
+    db.execute("BEGIN IMMEDIATE")
     problem = find_problem(db, problem_id)
-    document = json.loads(problem["document"])
+    revision = revisions.ensure_current_revision(db, problem_id)
+    document = json.loads(revision["document"])
     languages = programming_languages(document)
-    spec = json.loads(problem["judge_spec"])
+    spec = json.loads(revision["judge_spec"])
     if not can_judge(problem, spec, languages):
         raise HTTPException(
             503, detail={"code": "problems_judging_unavailable", "message": "현재 이 문제의 채점을 접수할 수 없습니다."},
@@ -74,7 +81,6 @@ def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
         raise HTTPException(422, detail="이 문제에서 사용할 수 있는 언어를 선택해 주세요.")
     submission_id = uuid4().hex
     created = now()
-    db.execute("BEGIN IMMEDIATE")
     pending = db.execute(
         f"SELECT count(*) FROM submissions WHERE account_id=? AND status IN {ACTIVE_SQL}", (viewer.account_id,),
     ).fetchone()[0]
@@ -82,10 +88,10 @@ def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
     if pending >= 8 or global_pending >= 256:
         raise HTTPException(429, detail="채점 대기열이 가득 찼습니다. 완료 후 다시 제출해 주세요.")
     db.execute(
-        """INSERT INTO submissions(id,problem_id,account_id,author_handle,language,source_code,created_at,updated_at,progress_total)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO submissions(id,problem_id,account_id,author_handle,language,source_code,created_at,updated_at,progress_total,problem_revision_id)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
         (submission_id, problem_id, viewer.account_id, public_handle(viewer.handle),
-         body.language, body.source_code, created, created, len(spec["testcases"])),
+         body.language, body.source_code, created, created, len(spec["testcases"]), revision["id"]),
     )
     db.commit()
     result = db.execute(SELECT + " WHERE submissions.id=?", (submission_id,)).fetchone()
@@ -121,6 +127,7 @@ def public_submissions(
     columns = ",".join(f"submissions.{field}" for field in PUBLIC_FIELDS)
     rows = db.execute(
         "SELECT " + columns + """,publications.title AS problem_title,
+            (SELECT number FROM problem_revisions WHERE id=submissions.problem_revision_id) AS problem_revision,
             COALESCE((SELECT operation_id FROM submission_batch_runs
                       WHERE submission_id=submissions.id AND status IN ('waiting','preparing','judging')
                       ORDER BY batch_index LIMIT 1),
@@ -150,6 +157,8 @@ def public_submissions(
         row_estimate = judge_status.estimate(queue, position)[0] if row["status"] == "waiting" and position is not None else None
         items.append({
             **{field: row[field] for field in PUBLIC_FIELDS}, "problem_id": str(row["problem_id"]),
+            "problem_revision_id": str(row["problem_revision_id"]) if row["problem_revision_id"] is not None else None,
+            "problem_revision": row["problem_revision"],
             "author_handle": public_handle(row["author_handle"]),
             "problem_title": row["problem_title"], "estimated_start_seconds": row_estimate,
         })
@@ -187,7 +196,8 @@ def detail(submission_id: str, db: Db, viewer: Member):
     row = db.execute(SELECT + " WHERE submissions.id=? AND submissions.account_id=?", (submission_id, viewer.account_id)).fetchone()
     if not row:
         raise HTTPException(404, detail="내 제출 내역을 찾을 수 없습니다.")
-    return view(row, detail=True)
+    from .rejudging import owner_history
+    return {**view(row, detail=True), "previous_results": owner_history(db,submission_id)}
 
 
 def lease_job():
@@ -195,7 +205,7 @@ def lease_job():
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
-            f"""SELECT submissions.*, publications.digest, publications.document, publications.judge_spec
+            f"""SELECT submissions.id,submissions.problem_id
                FROM submissions JOIN publications ON publications.id=submissions.problem_id
                WHERE submissions.status IN {ACTIVE_SQL} AND next_attempt_at<=? AND lease_until<=?
                ORDER BY next_attempt_at, submissions.created_at LIMIT 1""",
@@ -203,6 +213,15 @@ def lease_job():
         ).fetchone()
         if not row:
             return None
+        revision = revisions.ensure_current_revision(db, row["problem_id"])
+        revisions.pin_legacy_submissions(db, row["problem_id"], revision["id"])
+        row = db.execute(
+            """SELECT submissions.*,revision.digest,revision.document,revision.judge_spec,
+                      revision.number AS problem_revision
+               FROM submissions JOIN problem_revisions AS revision
+                 ON revision.id=submissions.problem_revision_id AND revision.problem_id=submissions.problem_id
+               WHERE submissions.id=?""", (row["id"],),
+        ).fetchone()
         lease_until = timestamp + 300
         db.execute("UPDATE submissions SET lease_until=? WHERE id=?", (lease_until, row["id"]))
         return {**dict(row), "lease_until": lease_until}
@@ -241,14 +260,15 @@ def request_run(job, spec):
     if run_id:
         # Core uses the local submission ID as its idempotency key. Legacy
         # receipts have a different remote ID and must finish with that judge.
-        if run_id == job["id"]:
+        if run_id == (job.get("execution_id") or job["id"]):
             return core_judge.get_run(run_id)
         return upstream.request(f"/runs/{run_id}", params={"account_id": job["account_id"]})
 
     with tempfile.TemporaryFile("w+b") as snapshot:
         write_snapshot(snapshot, job, spec)
         if core_judge.enabled():
-            return core_judge.submit_snapshot(job["id"], snapshot, actor_account_id=job["account_id"])
+            return core_judge.submit_snapshot(job.get("execution_id") or job["id"], snapshot,
+                                              actor_account_id=job.get("execution_actor_id") or job["account_id"])
         return upstream.request(
             "/runs", "POST", timeout=120, params={"account_id": job["account_id"]},
             headers={"Content-Type": "application/zip"}, content=iter(lambda: snapshot.read(1024 * 1024), b""),
@@ -298,7 +318,7 @@ def save_batch(job, spec, batch, run, *, attempted=True):
         aggregate = judge_batches.aggregate(spec, rows)
         next_pending = any(row["status"] == "pending" for row in rows)
         aggregate.update(next_attempt_at=time.time() + (0 if run["status"] in FINAL and next_pending else 3),
-                         run_id=job["id"])
+                         run_id=job.get("execution_id") or job["id"])
         columns = ",".join(f"{key}=?" for key in aggregate)
         db.execute(
             f"UPDATE submissions SET {columns},updated_at=?,lease_until=0 WHERE id=? AND lease_until=?",
@@ -338,7 +358,7 @@ def process_batches(job, spec):
     batch = next((row for row in rows if row["status"] not in FINAL), None)
     if batch is None:
         # Recovery for a worker that stopped after saving all batch receipts.
-        update_job(job, {**judge_batches.aggregate(spec, rows), "run_id": job["id"]})
+        update_job(job, {**judge_batches.aggregate(spec, rows), "run_id": job.get("execution_id") or job["id"]})
         return
     orders = json.loads(batch["case_orders"])
     run = None
@@ -362,7 +382,7 @@ def process_batches(job, spec):
                 )
                 if not result.rowcount:
                     return
-            run = core_judge.submit_snapshot(batch["operation_id"], snapshot, actor_account_id=job["account_id"])
+            run = core_judge.submit_snapshot(batch["operation_id"], snapshot, actor_account_id=job.get("execution_actor_id") or job["account_id"])
     save_batch(job, spec, batch, judge_batches.normalize(run, orders))
 
 
@@ -385,13 +405,13 @@ def process_one():
             # and ICPC evidence policy instead of reusing that operation ID
             # for a newly split/collect-all snapshot.
             try:
-                run = core_judge.get_run(job["id"])
+                run = core_judge.get_run(job.get("execution_id") or job["id"])
             except HTTPException as exc:
                 if exc.status_code != 404:
                     raise
             if run is not None:
                 batched = False
-                job["run_id"] = job["id"]
+                job["run_id"] = job.get("execution_id") or job["id"]
         if batched:
             process_batches(job, spec)
             return True

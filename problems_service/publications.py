@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path as RoutePath, Query,
 from pydantic import BaseModel, EmailStr, Field, TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import core_judge, sso, statistics, upstream
+from . import core_judge, revisions, sso, statistics, upstream
 from .auth import ProblemsUser, require_problems_user, require_reviewer
 from .config import settings
 from .db import connect, get_db, now
@@ -151,7 +151,23 @@ def author_requests(source_problem_id: SourceId, auth=Depends(signed_editor)):
     return {"data": {"requests": [publish_response(row) for row in rows]}}
 
 
+def published_editor_source(db, source_id, *, exclude=-1):
+    # A Contest import keeps its original provenance after an Editor update.
+    # Its approved source-project link must reserve the same public ID too.
+    return db.execute(
+        """SELECT 1 FROM publications WHERE status='approved' AND id!=? AND
+           ((source_kind='editor' AND source_id=?) OR id IN
+             (SELECT problem_id FROM problem_update_requests WHERE source_problem_id=? AND status='approved'))""",
+        (exclude, source_id, source_id),
+    ).fetchone() is not None
+
+
 def prepare_request(path, digest, source_id, revision, author):
+    from .publication_updates import author_access, maybe_update_request
+    update = maybe_update_request(path, digest, source_id, revision, author)
+    if update is not None:
+        return update
+    author_access(author)
     with connect() as db:
         previous = db.execute(
             """SELECT * FROM publications WHERE source_kind='editor' AND source_id=?
@@ -170,6 +186,9 @@ def prepare_request(path, digest, source_id, revision, author):
                                     headers={"Content-Type": "application/zip"},
                                     content=iter(lambda: source.read(CHUNK), b""))
     spec_document = spec["document"]
+    # Initial publications can spend minutes validating the package too. A
+    # suspended account must not gain a new pending request from stale identity.
+    author_access(author)
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
         previous = db.execute(
@@ -180,6 +199,8 @@ def prepare_request(path, digest, source_id, revision, author):
             if previous["author_id"] != author["account_id"]:
                 raise HTTPException(409, detail="같은 개정의 공개 요청이 이미 있습니다.")
             return publish_response(previous)
+        if published_editor_source(db, source_id):
+            raise HTTPException(409, detail="검증 중 원본 문제가 공개되었습니다. 다시 수정 요청을 보내 주세요.")
         replace(path, archive_path(digest))
         cursor = db.execute(
             """INSERT INTO publications
@@ -188,6 +209,7 @@ def prepare_request(path, digest, source_id, revision, author):
             (source_id, revision, digest, author["account_id"], author["handle"], spec_document["title"],
              json.dumps(spec_document, ensure_ascii=False), json.dumps(spec["judge"], ensure_ascii=False), now()),
         )
+        revisions.ensure_current_revision(db, cursor.lastrowid)
         row = db.execute("SELECT * FROM publications WHERE id=?", (cursor.lastrowid,)).fetchone()
         return publish_response(row)
 
@@ -320,6 +342,9 @@ def view(row, *, full=False, review=False, stats=None):
     subtasks = spec.get("subtasks")
     value = {
         "id": id, "title": row["title"], "created_at": row["requested_at"],
+        "revision": row["revision_number"] or 1,
+        "revision_id": str(row["current_revision_id"]) if row["current_revision_id"] is not None else None,
+        "revision_created_at": row["revision_created_at"] or row["reviewed_at"] or row["requested_at"],
         "time_limit_ms": document["time_limit_ms"], "memory_limit_mb": document["memory_limit_mb"],
         "author_name": row["author_name"],
         "score_mode": ("ioi" if subtasks else "acm") if isinstance(subtasks, list) else None,
@@ -372,18 +397,21 @@ def parse_statement(statement, rewrite):
 
 
 def asset_url(row, asset, review):
-    url = f"{str(settings.public_api).rstrip('/')}/problems/{row['id']}/assets/{asset}"
+    version = row["revision_number"] if row["current_revision_id"] is not None else None
+    suffix = f"/revisions/{version}" if version is not None else ""
+    url = f"{str(settings.public_api).rstrip('/')}/problems/{row['id']}{suffix}/assets/{asset}"
     if review and row["status"] != "approved":
         deadline = int(time.time()) + 600
-        url += f"?expires={deadline}&signature={asset_signature(row['id'], asset, deadline)}"
+        url += f"?expires={deadline}&signature={asset_signature(row['id'], asset, deadline, revision=version)}"
     return url
 
 
-def asset_signature(problem_id, asset, deadline):
+def asset_signature(problem_id, asset, deadline, *, revision=None):
     secret = settings.editor_secret.get_secret_value() if settings.editor_secret else ""
     if len(secret) < 32:
         raise HTTPException(503, detail="검토 이미지 설정을 확인해 주세요.")
-    return hmac.new(secret.encode(), f"review-asset:{problem_id}:{asset}:{deadline}".encode(), hashlib.sha256).hexdigest()
+    version = f":revision:{revision}" if revision is not None else ""
+    return hmac.new(secret.encode(), f"review-asset:{problem_id}{version}:{asset}:{deadline}".encode(), hashlib.sha256).hexdigest()
 
 
 @router.get("/problems")
@@ -517,19 +545,40 @@ def image(
     expires: int = 0, signature: Annotated[str | None, Query(pattern=r"^[a-f0-9]{64}$")] = None,
 ):
     row = find_problem(db, problem_id, reviewed=True)
+    revision = db.execute("SELECT * FROM problem_revisions WHERE id=?", (row["current_revision_id"],)).fetchone()
+    document = json.loads(revision["document"] if revision else row["document"])
+    digest = revision["asset_digest"] if revision else row["digest"]
+    return _image_response(row, document, digest, asset_id, expires, signature, immutable=False)
+
+
+@router.get("/problems/{problem_id}/revisions/{revision_number}/assets/{asset_id}")
+def revision_image(
+    problem_id: ProblemId, revision_number: Annotated[int, RoutePath(ge=1)], asset_id: str, db: Db,
+    expires: int = 0, signature: Annotated[str | None, Query(pattern=r"^[a-f0-9]{64}$")] = None,
+):
+    row = find_problem(db, problem_id, reviewed=True)
+    revision = db.execute("SELECT * FROM problem_revisions WHERE problem_id=? AND number=?",
+                          (problem_id, revision_number)).fetchone()
+    if not revision:
+        raise HTTPException(404, detail="이미지 버전을 찾을 수 없습니다.")
+    return _image_response(row, json.loads(revision["document"]), revision["asset_digest"], asset_id,
+                           expires, signature, immutable=True, revision_number=revision_number)
+
+
+def _image_response(row, document, digest, asset_id, expires, signature, *, immutable, revision_number=None):
     approved = row["status"] == "approved"
     if not approved and (
         not signature or expires < time.time()
-        or not hmac.compare_digest(signature, asset_signature(problem_id, asset_id, expires))
+        or not hmac.compare_digest(signature, asset_signature(row["id"], asset_id, expires, revision=revision_number))
     ):
         raise HTTPException(404, detail="공개된 이미지를 찾을 수 없습니다.")
-    asset = json.loads(row["document"]).get("assets", {}).get(asset_id)
+    asset = document.get("assets", {}).get(asset_id)
     if not asset:
         raise HTTPException(404, detail="이미지를 찾을 수 없습니다.")
-    with zipfile.ZipFile(archive_path(row["digest"])) as package:
+    with zipfile.ZipFile(archive_path(digest)) as package:
         content = package.read(asset["path"])
     return Response(content, media_type=asset["mime_type"], headers={
-        "Cache-Control": "public, max-age=86400, immutable" if approved else "private, no-store",
+        "Cache-Control": ("public, max-age=86400, immutable" if immutable else "public, max-age=0, must-revalidate") if approved else "private, no-store",
         "Content-Security-Policy": "sandbox; default-src 'none'",
         "X-Content-Type-Options": "nosniff",
     })
@@ -557,6 +606,11 @@ def review_decision(problem_id: ProblemId, body: Decision, db: Db, reviewer: Rev
     status = "approved" if body.decision == "approve" else "rejected"
     if status == "rejected" and not body.note.strip():
         raise HTTPException(422, detail="반려 사유를 입력해 주세요.")
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    candidate = find_problem(db, problem_id, reviewed=True)
+    if status == "approved" and candidate["source_kind"] == "editor" and published_editor_source(db, candidate["source_id"], exclude=problem_id):
+        raise HTTPException(409, detail="이미 공개된 원본 문제입니다. 에디터에서 기존 문제의 수정 요청을 보내 주세요.")
     result = db.execute(
         """UPDATE publications SET status=?, reviewed_at=?, reviewer_id=?, review_note=?
            WHERE id=? AND status='pending'""",
@@ -564,5 +618,6 @@ def review_decision(problem_id: ProblemId, body: Decision, db: Db, reviewer: Rev
     )
     if result.rowcount != 1:
         raise HTTPException(409, detail="이미 검토를 마쳤거나 존재하지 않는 공개 요청입니다.")
+    revisions.ensure_current_revision(db, problem_id)
     db.commit()
     return view(find_problem(db, problem_id, reviewed=True), full=True, review=True)

@@ -132,7 +132,14 @@ def test_unavailable_problem_does_not_change_workbook_or_leak_after_unpublished(
     assert guest["problem_count"] == 1 and [problem["id"] for problem in guest["problems"]] == ["2"]
 
     init_db()
-    assert client.get(path).json() == guest
+    migrated = client.get(path).json()
+    assert migrated["problems"][0]["revision"] == 1
+    assert migrated["problems"][0]["revision_id"] is not None
+    for item in (migrated, guest):
+        for problem in item["problems"]:
+            for key in ("revision", "revision_id", "revision_created_at"):
+                problem.pop(key, None)
+    assert migrated == guest
 
 
 def test_workbook_favorites_and_reports_remain_public_and_account_scoped(client):

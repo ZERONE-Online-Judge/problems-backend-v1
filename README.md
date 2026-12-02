@@ -55,6 +55,21 @@ python -m uvicorn problems_service.main:app --env-file .env --host 0.0.0.0 --por
 
 ## 공개와 채점
 
+- 공개 문제 번호는 유지하고 변경본은 불변 `problem_revisions`에 보관합니다.
+  지문·채점 패키지·지문 이미지 패키지의 해시를 별도로 저장하므로 채점 자료만
+  바꿔도 과거 지문과 이미지가 유지됩니다. 공개 응답에는 `revision`, `revision_id`,
+  `revision_created_at`이 포함됩니다.
+- 제출 접수는 현재 문제 버전을 같은 쓰기 트랜잭션에서 읽고
+  `submissions.problem_revision_id`로 고정합니다. 대기·채점 중 변경이 있어도
+  원래 버전의 테스트·제한·점수와 분할 계획으로 끝까지 처리합니다.
+  초기화 시 구형 행을 기존 버전으로 고정하며, 기존 작성기에서 NULL로 남긴
+  제출도 관리자가 문제를 바꾸기 전에 고정합니다. 기존 문제셋·질문 연결은 유지합니다.
+- 관리용 서비스 함수는 `revisions.update_statement`와
+  `revisions.replace_validated_package`입니다. 호출자는 권한을 확인하고
+  `expected_revision`, 관리자 ID와 변경 사유를 전달하며 최종 트랜잭션을 소유합니다.
+  패키지 교체의 `validated`는 저장한 ZIP을 Core로 검증한 서버 결과여야 합니다.
+  `preserve_statement=True`는 지문·번역·이미지를 유지하고 채점 자료를 교체합니다.
+  이 함수들은 공개 수정 API나 자동 재채점 권한을 부여하지 않습니다.
 - Editor와 동일하게 ZOJ 문제 패키지는 ZIP·전체 원본 자료 각각 2 GiB,
   개별 파일은 128 MiB까지 받습니다. 공개 전 Core의 패키지 검증을 거칩니다.
   일반 Polygon 가져오기의 16 GiB 원본 한도는 Editor 내부 가져오기 기능이며,
@@ -88,6 +103,33 @@ python -m uvicorn problems_service.main:app --env-file .env --host 0.0.0.0 --por
 - 그룹 관리자는 문제셋에 연결된 연습 일정을 여러 개 생성할 수 있습니다. 순위표에는 연습 시작과 가입 시각 중 늦은 시점부터 종료 전까지의 유효 제출을 집계합니다.
 
 ## 테스트
+
+문제 관리의 private 경로는 `/api/internal/core-admin/problems`입니다. 별도의 Core
+브리지 키와 실제 관리자 SSO 세션·동일한 actor 헤더를 모두 요구하며 매 요청마다
+Core에서 권한을 다시 확인합니다. 지문 조회·수정, 채점 자료 조회·수정, 재채점 권한은
+서로 조회 권한을 부여하지 않습니다. 수정 권한만 있으면 최소 대상 lookup과 본인이
+만든 검증 요청의 상태만 보며 테스트 수량과 원문·파일은 조회할 수 없습니다.
+
+패키지 변경은 JSON proposal 생성 → raw ZIP/파일 전송 → 비동기 Core 검증 → 변경
+확인 → 예상 버전과 변경 사유로 적용하는 순서입니다. ZIP 2 GiB, 개별·출력 파일
+128 MiB, proposal 파일 합계 2 GiB 한도를 지킵니다. 검증 작업과 파일 해시는 DB에
+보관하고 작업자 재시작 시 복구합니다. 검증 성공 전에 공개본을 변경하지 않습니다.
+
+관리자의 기본 패키지 다운로드는 현재 지문·이미지·테스트·제한을 반영한 Editor
+가져오기용 ZIP입니다. Editor snapshot이 없는 기존 패키지도 새 snapshot을 만들고,
+수정본은 `verified=false`로 표시합니다. `original=true`는 보관한 원본 ZIP입니다.
+비공개 테스트는 SHA ID로만 조회하고 미리보기는 256 KiB로 제한합니다.
+
+수동 재채점은 `POST /{problem_id}/rejudge`에 현재 `expected_revision`과 사유를
+보내고 `GET /{problem_id}/rejudge/{request_id}`로 상태를 확인합니다. 새 버전보다
+오래된 제출만 대상으로 고정하며 진행 중인 구버전 실행은 먼저 완료합니다.
+새 실행 ID와 요청한 관리자를 기록하고 기존 판정·점수·Core 작업 ID·분할 결과는
+불변 `submission_attempts`/`submission_attempt_batches`에 보관합니다. 공개 제출
+번호·제출자·코드·최초 제출 시각은 바꾸지 않고 기존 통계에 제출을 중복 추가하지
+않습니다. 원래 제출자는 자신의 제출 상세에서 `previous_results`를 확인합니다.
+일반 제출을 위한 대기 용량을 유지하도록 재채점은 동시에 최대 4개만 시작합니다.
+재채점 조회 권한은 새로 부여하지 않으며 실행 권한만 있으면 본인이 만든 요청의
+처리 상태만 볼 수 있습니다. 테스트 변경 시 재채점은 자동 실행하지 않습니다.
 
 ```sh
 python -m pip install -r requirements.txt pytest

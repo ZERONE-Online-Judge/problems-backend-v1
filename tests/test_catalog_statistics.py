@@ -1,0 +1,114 @@
+import json
+from datetime import datetime, timedelta, timezone
+
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+
+from problems_service.config import settings
+from problems_service.db import connect, init_db
+from problems_service.main import app
+
+
+def test_public_catalog_counts_people_separately_and_ranks_only_judged_public_activity(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings, "core_judge_api_url", None)
+    monkeypatch.setattr(settings, "judge_token", SecretStr("test-bridge-authorization" * 2))
+    init_db()
+    written = datetime.now(timezone.utc)
+    recent = (written - timedelta(days=2)).isoformat()
+    ancient = (written - timedelta(days=60)).isoformat()
+    approved_at = (written - timedelta(days=1)).isoformat()
+    document = {
+        "title": "정렬", "statement": "정렬하세요.", "languages": ["cpp17", "python311", "unsupported"],
+        "default_language": "ko", "translations": {"en": {"title": "Sort", "statement": "Sort."}},
+        "time_limit_ms": 1000, "memory_limit_mb": 128,
+    }
+    judge = {
+        "testcases": [{"input": "secret-test-data"}],
+        "resources": [{"role": "checker", "path": "secret-checker"}],
+        "subtasks": [{"points": 10}],
+        "language_resource_limits": {
+            "python311": {"memory_limit_mb": 448, "disable_auto_adjustment": True, "key": "secret-key"},
+            "unsupported": {"time_limit_ms": 3000},
+        },
+        "effective_language_limits": {
+            "cpp17": {"time_limit_ms": True, "memory_limit_mb": 128, "automatic_adjustment": False},
+            "python311": {
+                "time_limit_ms": 32000, "memory_limit_mb": 448, "automatic_adjustment": True, "key": "secret-key",
+            },
+            "java8": {"time_limit_ms": 3000, "memory_limit_mb": 272, "automatic_adjustment": True},
+        },
+    }
+    publish = """
+        INSERT INTO publications(id, source_kind, source_id, source_revision, digest, author_id, author_name,
+                                 title, document, judge_spec, status, requested_at, reviewed_at)
+        VALUES (?, 'editor', ?, 1, ?, 'secret-author-id', 'author', ?, ?, ?, ?, ?, ?)
+    """
+    with connect() as db:
+        db.executemany(publish, [
+            (1, "one", "pkg-one", "정렬", json.dumps(document), json.dumps(judge), "approved", ancient, approved_at),
+            (2, "two", "pkg-two", "그래프", json.dumps(document), json.dumps(judge), "approved", recent, recent),
+            (3, "three", "pkg-three", "비공개 출제 중", json.dumps(document), json.dumps(judge), "pending", recent, None),
+            (4, "four", "pkg-four", "기존 문제", json.dumps({"time_limit_ms": 1000, "memory_limit_mb": 128}),
+             "{}", "approved", ancient, None),
+        ])
+        submissions = [
+            (1, "alice", "accepted", recent), (1, "alice", "accepted", recent), (1, "alice", "wrong_answer", recent),
+            (1, "bob", "time_limit_exceeded", recent), (1, "carol", "accepted", ancient),
+            (1, "ignored", "waiting", recent), (1, "ignored", "compile_error", recent), (1, "ignored", "system_error", recent),
+            (2, "alice", "wrong_answer", recent), (2, "bob", "runtime_error", recent), (2, "carol", "wrong_answer", recent),
+            (3, "private", "accepted", recent),
+        ]
+        db.executemany(
+            "INSERT INTO submissions(id, problem_id, account_id, language, source_code, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'cpp17', 'secret-submission-code', ?, ?, ?)",
+            [(str(index), pid, user, status, at, at) for index, (pid, user, status, at) in enumerate(submissions)],
+        )
+        db.executemany(
+            "INSERT INTO workbooks (id, author_account_id, author_handle, title, description, visibility, created_at, updated_at) "
+            "VALUES (?, 'secret-owner', 'writer', ?, '', ?, ?, ?)",
+            [("public", "가이드", "public", recent, recent), ("private", "비공개 세트", "private", recent, recent)],
+        )
+        db.executemany(
+            "INSERT INTO workbook_problems VALUES (?, ?, ?)",
+            [("public", 1, 0), ("public", 3, 1), ("private", 1, 0), ("private", 2, 1)],
+        )
+    (tmp_path / "packages" / "pkg-one.zip").touch()
+    client = TestClient(app)
+    detail = client.get("/api/problems/1").json()
+    assert detail["published_at"] == approved_at
+    assert detail["submission_count"] == 5 and detail["accepted_count"] == 3 and detail["acceptance_rate"] == 60
+    assert detail["attempted_count"] == 3 and detail["solved_count"] == 2
+    assert detail["verdict_counts"]["time_limit_exceeded"] == 1
+    assert set(detail["verdict_counts"]).isdisjoint({"compile_error", "waiting", "system_error"})
+    assert detail["score_mode"] == "ioi" and detail["source_kind"] == "editor" and detail["difficulty"] is None
+    assert detail["judging_enabled"] and not client.get("/api/problems/2").json()["judging_enabled"]
+    assert detail["languages"] == ["cpp17", "python311"] and detail["statement_languages"] == ["ko", "en"]
+    assert detail["language_resource_limits"] == {"python311": {"memory_limit_mb": 448, "disable_auto_adjustment": True}}
+    assert detail["effective_language_limits"] == {
+        "python311": {"time_limit_ms": 32000, "memory_limit_mb": 448, "automatic_adjustment": True},
+    }
+    assert client.get("/api/problems/3").status_code == 404
+    empty = client.get("/api/problems/4").json()
+    assert empty["acceptance_rate"] is None and empty["submission_count"] == 0
+    assert empty["languages"] == [] and empty["statement_languages"] == [] and not empty["judging_enabled"]
+    assert empty["effective_language_limits"] == {}
+
+    response = client.get("/api/discovery", params={"days": 30, "limit": 2})
+    data = response.json()
+    assert data["window_days"] == 30
+    assert [row["id"] for row in data["latest_problems"]] == ["1", "2"]
+    assert "effective_language_limits" not in data["latest_problems"][0]
+    assert [row["id"] for row in data["popular_problems"]] == ["1", "2"]
+    assert [row["id"] for row in data["most_missed_problems"]] == ["2", "1"]
+    top = data["popular_problems"][0]
+    assert (top["recent_submission_count"], top["recent_attempted_count"], top["recent_accepted_count"]) == (4, 2, 2)
+    assert top["recent_acceptance_rate"] == 50
+    assert [row["id"] for row in data["popular_workbooks"]] == ["public"]
+    assert data["popular_workbooks"][0]["recent_submission_count"] == 4
+    assert data["popular_workbooks"][0]["problem_count"] == 1
+    assert "secret-" not in response.text and "비공개" not in response.text
+    assert client.get("/api/discovery?days=1").json()["popular_problems"] == []
+    catalog = client.get("/api/problems", params={"sort": "most_missed", "limit": 1, "offset": 1}).json()
+    assert catalog["total"] == 3 and catalog["items"][0]["id"] == "1"
+    assert client.get("/api/problems", params={"sort": "popular", "q": "4"}).json()["items"][0]["id"] == "4"

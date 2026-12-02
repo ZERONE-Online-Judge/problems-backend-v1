@@ -1,0 +1,4 @@
+*
+!requirements.txt
+!problems_service/
+!problems_service/*.py

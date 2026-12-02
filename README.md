@@ -1,0 +1,82 @@
+# ZOJ Problems API
+
+ZOJ Problems의 문제 공개 심사, 문제셋, 제출 이력, 커뮤니티를 제공하는 독립 FastAPI 서비스입니다. Problems SQLite 데이터베이스와 문제 패키지는 서비스 전용 볼륨에 저장합니다.
+
+| 연동 서비스 | 역할 |
+| --- | --- |
+| Core Services | 공통 계정, 로그인 세션, Problems 전용 액세스 토큰과 채점 |
+| Contest API | 기존 연동 모드의 패키지 검증과 채점 |
+| Editor API | 검증을 마친 문제 패키지의 공개 요청과 심사 결과 조회 |
+| Problems 웹 | 문제, 문제셋, 제출, 커뮤니티와 공개 심사 화면 |
+
+## 실행
+
+[.env.example](.env.example)을 `.env`로 복사하고 서비스 주소와 키를 입력합니다.
+
+운영 VM에서는 `PROBLEMS_ENV=production`을 사용합니다. 운영 모드는 공통 SSO·Core Judge와
+각각 다른 SSO·Judge·Editor·Core Admin 키, HTTPS 공개 주소가 없으면 시작하지 않습니다.
+Contest의 계정 DB나 채점 큐로 우회하지 않습니다.
+
+```sh
+docker compose --env-file .env up -d --build
+```
+
+Compose의 `api`는 8073 포트를 사용합니다. 별도 프런트엔드 Compose 파일과 같은 프로젝트로
+실행하면 웹 프록시는 `api:8073`으로 연결할 수 있습니다. Core Admin의 직접 API 호출은
+`PROBLEMS_BIND_ADDRESS`를 VM의 사설망 IP로 지정하고 해당 IP의 8073 포트를 사용합니다.
+SSO·Judge API는 Core VM의 사설망 `/api` 주소를 지정하고, Editor에는
+`EDITOR_PROBLEMS_API_URL=http://<Problems 사설망 IP>:8073/api`와 같은 Editor 브리지 키를 등록합니다.
+문제·패키지·제출·그룹 DB는 `zoj-problems-data` 볼륨에 유지됩니다.
+API의 상태 점검은 외부 서비스 장애로 재시작이 연쇄되지 않도록 이 서비스의 생존 여부만 확인합니다.
+
+```sh
+docker build -t zoj-problems-api .
+docker run --rm --env-file .env -p 8073:8073 \
+  --mount source=zoj-problems-data,target=/data zoj-problems-api
+```
+
+로컬에서 실행하려면 `.env`의 `PROBLEMS_DATA_DIR`을 쓰기 가능한 경로로 지정합니다.
+
+```sh
+python -m pip install -r requirements.txt
+python -m uvicorn problems_service.main:app --env-file .env --host 0.0.0.0 --port 8073
+```
+
+`GET /api/health`에서 API 상태를 확인할 수 있습니다. 로컬 통합 환경에서는 동일한 VPN 호스트의 다른 포트를 쓰고 브라우저의 실제 Problems 웹 주소를 `PROBLEMS_SITE_ORIGIN`으로 등록합니다.
+
+## 서비스 연결
+
+- 독립 모드에서는 `PROBLEMS_CORE_JUDGE_API_URL`에 공용 Judge의 `/api` 주소, `PROBLEMS_CORE_JUDGE_TOKEN`에 Judge의 Problems 전용 키를 지정합니다. 패키지 검증과 신규 제출 실행이 Core Judge에서 처리됩니다. 공통 SSO도 함께 사용하면 새 공개 요청과 제출을 Contest 없이 처리할 수 있습니다.
+- 이전 개발 환경의 기존 채점 모드에서는 `PROBLEMS_JUDGE_API`를 Contest 내부 API의 `/api` 주소로 지정하고 `PROBLEMS_JUDGE_TOKEN`을 Contest의 값과 맞춥니다. 운영 모드는 Core Judge를 필수로 사용합니다. 채점 모드를 전환하기 전에 작업 대기·처리 목록을 비웁니다. 기존 Contest에 이미 등록된 채점 작업은 원래 채점 API에서 마무리되므로, 마감할 때까지 해당 API를 사용할 수 있어야 합니다.
+- `PROBLEMS_EDITOR_SECRET`에는 별도의 32자 이상 키를 설정합니다. Editor의 `EDITOR_PROBLEMS_BRIDGE_SECRET`을 같은 값으로, `EDITOR_PROBLEMS_API_URL`을 Problems의 `/api` 주소로 지정합니다.
+- 공통 SSO 사용 시 `PROBLEMS_SSO_API_URL`과 Problems용 `PROBLEMS_SSO_CLIENT_SECRET`을 지정합니다. Problems 웹의 `/api/auth/general/problems-sso`, `/api/auth/general/problems-logout`, `/api/auth/general/problems-id`는 Problems 백엔드의 같은 경로에 연결합니다. 이 인증 프록시는 `Origin`과 `Cookie`를 전달합니다. 운영 HTTPS에서는 `PROBLEMS_SSO_COOKIE_DOMAIN=.zoj.kr`과 `PROBLEMS_SSO_COOKIE_SECURE=true`를 사용합니다.
+- 이전 개발 환경의 기존 인증 모드에서는 `PROBLEMS_IDENTITY_API`를 Contest의 `/api` 주소로 두고 SSO 설정을 생략할 수 있습니다. 운영 모드는 공통 SSO를 필수로 사용합니다.
+- 웹의 `/problems-api/*`를 Problems의 `/api/*`로 연결하고 `Authorization`을 전달합니다. 공용 로그인 쿠키는 인증 프록시에만 전달합니다. `PROBLEMS_PUBLIC_API`는 지문 이미지용 브라우저 접근 주소입니다. 별도 API 오리진을 쓰면 `PROBLEMS_CORS_ORIGINS`에 웹 오리진을 등록합니다.
+
+## 공개와 채점
+
+- 공개 요청은 Editor가 서명한 `zoj-problem` v1 패키지와 소스 리비전에 연결합니다. 중복 요청은 같은 요청 상태를 돌려줍니다.
+- 서비스 관리자의 심사 후 공개 문제 번호와 상세가 활성화됩니다. 비공개 테스트, 출제 코드, 비공개 첨부 자료는 공개 응답에서 제외합니다.
+- 인증된 출제자는 `GET /api/me/publications`에서 자신이 Editor로 보낸 요청과 검토 의견을 확인합니다.
+- 정답 비교기를 포함한 표준 입출력 문제를 지원합니다. 활성 테스트는 문제당 최대 1,000개이며 서브태스크 점수는 테스트 판정으로 계산합니다.
+- Core에서 검증한 새 패키지는 언어별 기본 시간·메모리 제한과 자동 보정 적용 여부를 제공합니다. 기존 패키지는 저장된 명시 설정만 제공합니다.
+- 제출과 결과는 Problems DB에 기록합니다. 채점기에 일시적으로 연결할 수 없으면 Problems 대기열에서 재시도합니다.
+- 공개 문제의 전체 제출 현황은 `GET /api/public/submissions`에서 조회합니다. `problem_id`, `submission_id`, `handle`, `language`, `status` 필터와 `limit`·`offset`을 지원합니다. 제출 당시 공개 아이디와 판정·시간·메모리를 보여줍니다. 제출 코드는 해당 제출자의 상세 화면에서 볼 수 있습니다.
+- 채점 시작 예상 시간은 Core의 현재 대기열 순서와 가용 슬롯, 최근 30분 동안 측정한 실행 시간으로 계산합니다. 연결 불가, 배정 일시 정지, 데이터 부족 상태에서는 예상 시간 없이 현재 상태를 표시합니다.
+
+## 문제 탐색과 그룹
+
+- `GET /api/problems`에서 제목·번호 검색과 최신·인기·오답 많은 순 정렬을 제공합니다. 시도·정답 인원은 계정별로 한 번만 세고, 제출 정답률은 채점 결과가 나온 제출을 기준으로 계산합니다. 대기·진행 중인 제출과 컴파일·시스템 오류는 집계에서 제외합니다.
+- `GET /api/problems/{id}/records`는 실행 시간·메모리·코드 길이별로 계정당 최고 제출을 조회합니다. 점수제 문제는 점수를 우선 비교합니다.
+- `GET /api/discovery`는 지정 기간의 제출 수와 정답 외 제출 수로 문제를 찾습니다. 인기 문제셋은 즐겨찾기 수와 최근 수록 문제 제출을 반영합니다.
+- 그룹 초대는 SSO 아이디나 이메일로 찾은 계정의 그룹 초대함에 등록합니다. 그룹별 문제셋·진행 현황·게시판은 그룹 공개 설정과 멤버 권한에 따라 제공됩니다.
+- 그룹 관리자는 문제셋에 연결된 연습 일정을 여러 개 생성할 수 있습니다. 순위표에는 연습 시작과 가입 시각 중 늦은 시점부터 종료 전까지의 유효 제출을 집계합니다.
+
+## 테스트
+
+```sh
+python -m pip install -r requirements.txt pytest
+python -m pytest -q
+```
+
+Contest와 실제 채점·공개 연동을 검증하는 테스트는 Contest 백엔드 레포에 있습니다. 이 저장소의 테스트는 공통 SSO 연동, 커뮤니티 권한, 문제셋 공개 조건을 독립적으로 검증합니다.

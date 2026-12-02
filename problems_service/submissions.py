@@ -1,0 +1,318 @@
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import shutil
+import tempfile
+import time
+import zipfile
+from datetime import datetime, timedelta, timezone
+from sqlite3 import Connection
+from typing import Annotated
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field
+
+from . import core_judge, judge_status, upstream
+from .auth import ProblemsUser, require_problems_user
+from .db import connect, get_db, now
+from .publications import SOURCE_NAMES, ProblemId, archive_path, can_judge, find_problem, programming_languages
+
+
+router = APIRouter()
+log = logging.getLogger(__name__)
+Db = Annotated[Connection, Depends(get_db)]
+Member = Annotated[ProblemsUser, Depends(require_problems_user)]
+ACTIVE = ("waiting", "preparing", "judging")
+FINAL = {
+    "accepted", "wrong_answer", "compile_error", "runtime_error", "time_limit_exceeded",
+    "memory_limit_exceeded", "output_limit_exceeded", "system_error",
+}
+ACTIVE_SQL = "('waiting','preparing','judging')"
+CODE_LIMIT = 1024 * 1024
+SELECT = "SELECT submissions.*, publications.title AS problem_title FROM submissions JOIN publications ON publications.id=submissions.problem_id"
+PUBLIC_FIELDS = (
+    "id", "problem_id", "author_handle", "language", "status", "created_at", "updated_at",
+    "runtime_ms", "memory_kb", "score", "progress_current", "progress_total",
+)
+PUBLIC_JOIN = " FROM submissions JOIN publications ON publications.id=submissions.problem_id"
+HANDLE = re.compile(r"[a-z0-9_.]{3,24}")
+
+
+class Source(BaseModel):
+    language: str = Field(min_length=1, max_length=30)
+    source_code: str = Field(min_length=1, max_length=CODE_LIMIT)
+
+
+def public_handle(value):
+    return value if value and HANDLE.fullmatch(value) else None
+
+
+def view(row, *, detail=False):
+    public = dict(row)
+    for key in ("account_id", "author_handle", "lease_until", "next_attempt_at", "run_id"):
+        public.pop(key, None)
+    if not detail:
+        public.pop("source_code")
+    public["problem_id"] = str(public["problem_id"])
+    return public
+
+
+@router.post("/problems/{problem_id}/submissions", status_code=202)
+def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
+    if not body.source_code.strip() or len(body.source_code.encode()) > CODE_LIMIT:
+        raise HTTPException(422, detail="1 MiB 이하의 소스 코드를 입력해 주세요.")
+    problem = find_problem(db, problem_id)
+    document = json.loads(problem["document"])
+    languages = programming_languages(document)
+    spec = json.loads(problem["judge_spec"])
+    if not can_judge(problem, spec, languages):
+        raise HTTPException(
+            503, detail={"code": "problems_judging_unavailable", "message": "현재 이 문제의 채점을 접수할 수 없습니다."},
+        )
+    if body.language not in languages:
+        raise HTTPException(422, detail="이 문제에서 사용할 수 있는 언어를 선택해 주세요.")
+    submission_id = uuid4().hex
+    created = now()
+    db.execute("BEGIN IMMEDIATE")
+    pending = db.execute(
+        f"SELECT count(*) FROM submissions WHERE account_id=? AND status IN {ACTIVE_SQL}", (viewer.account_id,),
+    ).fetchone()[0]
+    global_pending = db.execute(f"SELECT count(*) FROM submissions WHERE status IN {ACTIVE_SQL}").fetchone()[0]
+    if pending >= 8 or global_pending >= 256:
+        raise HTTPException(429, detail="채점 대기열이 가득 찼습니다. 완료 후 다시 제출해 주세요.")
+    db.execute(
+        """INSERT INTO submissions(id,problem_id,account_id,author_handle,language,source_code,created_at,updated_at,progress_total)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (submission_id, problem_id, viewer.account_id, public_handle(viewer.handle),
+         body.language, body.source_code, created, created, len(spec["testcases"])),
+    )
+    db.commit()
+    result = db.execute(SELECT + " WHERE submissions.id=?", (submission_id,)).fetchone()
+    return view(result, detail=True)
+
+
+@router.get("/public/submissions")
+def public_submissions(
+    db: Db, response: Response,
+    submission_id: Annotated[str | None, Query(pattern=r"^[a-fA-F0-9]{32}$")] = None,
+    problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    handle: Annotated[str | None, Query(max_length=24, pattern=r"^[A-Za-z0-9_.]{1,24}$")] = None,
+    language: Annotated[str | None, Query(max_length=30)] = None,
+    status: Annotated[str | None, Query(max_length=30)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 30, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+):
+    if language is not None and language not in SOURCE_NAMES:
+        raise HTTPException(422, detail="지원하는 제출 언어를 선택해 주세요.")
+    if status is not None and status not in FINAL and status not in ACTIVE:
+        raise HTTPException(422, detail="지원하는 제출 상태를 선택해 주세요.")
+    conditions = ["publications.status='approved'"]
+    values = []
+    for field, value in (("id", submission_id.lower() if submission_id else None),
+                         ("problem_id", problem_id), ("author_handle", handle.lower() if handle else None),
+                         ("language", language), ("status", status)):
+        if value is not None:
+            conditions.append(f"submissions.{field}=?")
+            values.append(value)
+    where = " WHERE " + " AND ".join(conditions)
+    queue = judge_status.snapshot()
+    db.execute("BEGIN")
+    total = db.execute("SELECT count(*)" + PUBLIC_JOIN + where, values).fetchone()[0]
+    columns = ",".join(f"submissions.{field}" for field in PUBLIC_FIELDS)
+    rows = db.execute(
+        "SELECT " + columns + ",publications.title AS problem_title,(submissions.run_id=submissions.id) AS recorded_in_core"
+        + PUBLIC_JOIN + where + " ORDER BY submissions.created_at DESC, submissions.id DESC LIMIT ? OFFSET ?",
+        (*values, limit, offset),
+    ).fetchall()
+    counts = db.execute(f"""
+        SELECT count(*) FILTER (WHERE submissions.status='waiting') AS waiting_count,
+               count(*) FILTER (WHERE submissions.status IN ('preparing','judging')) AS active_count,
+               count(*) FILTER (WHERE submissions.status='waiting' AND submissions.run_id IS NULL) AS pending_dispatch
+        {PUBLIC_JOIN} WHERE publications.status='approved' AND submissions.status IN {ACTIVE_SQL}
+    """).fetchone()
+
+    ahead = queue.waiting_count + counts["pending_dispatch"] if queue else 0
+    time_to_start, reason = judge_status.estimate(queue, ahead)
+    items = []
+    for row in rows:
+        position = queue.waiting_positions.get(row["id"]) if queue and row["recorded_in_core"] else None
+        row_estimate = judge_status.estimate(queue, position)[0] if row["status"] == "waiting" and position is not None else None
+        items.append({
+            **{field: row[field] for field in PUBLIC_FIELDS}, "problem_id": str(row["problem_id"]),
+            "author_handle": public_handle(row["author_handle"]),
+            "problem_title": row["problem_title"], "estimated_start_seconds": row_estimate,
+        })
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "items": items, "total": total,
+        "queue": {"waiting_count": max(counts["waiting_count"], queue.waiting_count) if queue else counts["waiting_count"],
+                  "active_count": queue.active_count if queue else counts["active_count"],
+                  "online_nodes": queue.online_nodes if queue else None,
+                  "free_slots": queue.free_slots if queue else None,
+                  "estimated_start_seconds": time_to_start, "estimate_reason": reason},
+    }
+
+
+@router.get("/submissions")
+def history(
+    db: Db, viewer: Member, problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+):
+    where = " WHERE submissions.account_id=?"
+    values = [viewer.account_id]
+    if problem_id is not None:
+        where += " AND submissions.problem_id=?"
+        values.append(problem_id)
+    total = db.execute("SELECT count(*) FROM submissions" + where, values).fetchone()[0]
+    rows = db.execute(
+        SELECT + where + " ORDER BY submissions.created_at DESC, submissions.id DESC LIMIT ? OFFSET ?",
+        (*values, limit, offset),
+    ).fetchall()
+    return {"items": [view(row) for row in rows], "total": total}
+
+
+@router.get("/submissions/{submission_id}")
+def detail(submission_id: str, db: Db, viewer: Member):
+    row = db.execute(SELECT + " WHERE submissions.id=? AND submissions.account_id=?", (submission_id, viewer.account_id)).fetchone()
+    if not row:
+        raise HTTPException(404, detail="내 제출 내역을 찾을 수 없습니다.")
+    return view(row, detail=True)
+
+
+def lease_job():
+    timestamp = time.time()
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            f"""SELECT submissions.*, publications.digest, publications.document, publications.judge_spec
+               FROM submissions JOIN publications ON publications.id=submissions.problem_id
+               WHERE submissions.status IN {ACTIVE_SQL} AND next_attempt_at<=? AND lease_until<=?
+               ORDER BY next_attempt_at, submissions.created_at LIMIT 1""",
+            (timestamp, timestamp),
+        ).fetchone()
+        if not row:
+            return None
+        lease_until = timestamp + 300
+        db.execute("UPDATE submissions SET lease_until=? WHERE id=?", (lease_until, row["id"]))
+        return {**dict(row), "lease_until": lease_until}
+
+
+def write_snapshot(target, job, spec):
+    document = json.loads(job["document"])
+    code = job["source_code"].encode()
+    code_sha = hashlib.sha256(code).hexdigest()
+    testcase_paths = {case["input_sha"]: case["input"] for case in spec["testcases"]}
+    testcase_paths.update({case["answer_sha"]: case["output"] for case in spec["testcases"]})
+    data_paths = {**testcase_paths, **{item["sha256"]: item["path"] for item in spec["resources"]}}
+    manifest = {
+        "format": "zoj-editor-judge-v1",
+        "operation_id": job["id"],
+        "project_id": hashlib.sha256(("problems:" + str(job["problem_id"])).encode()).hexdigest()[:32],
+        "context_hash": job["digest"],
+        "source": {"name": SOURCE_NAMES[job["language"]], "language": job["language"], "sha256": code_sha},
+        "time_limit_ms": document["time_limit_ms"], "memory_limit_mb": document["memory_limit_mb"],
+        "language_resource_limits": spec["language_resource_limits"],
+        "scoring_mode": "ioi" if spec["subtasks"] else "icpc", "collect_all_results": bool(spec["subtasks"]),
+        "testcases": [{key: value for key, value in case.items() if key not in ("input", "output")} for case in spec["testcases"]],
+        "resources": [{key: value for key, value in item.items() if key != "path"} for item in spec["resources"]],
+    }
+    # Fixed ZIP metadata makes retries byte-identical for the judge's operation ID.
+    with zipfile.ZipFile(archive_path(job["digest"])) as package, zipfile.ZipFile(target, "w") as snapshot:
+        snapshot.writestr(zipfile.ZipInfo("manifest.json"), json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+        snapshot.writestr(zipfile.ZipInfo(f"blobs/{code_sha}"), code)
+        for sha, path in sorted(data_paths.items()):
+            if sha != code_sha:
+                with package.open(path) as source, snapshot.open(zipfile.ZipInfo(f"blobs/{sha}"), "w") as destination:
+                    shutil.copyfileobj(source, destination, length=1024 * 1024)
+    target.seek(0)
+
+
+def points_for(spec, run):
+    subtasks = spec["subtasks"]
+    status = run["status"]
+    if not subtasks or status not in FINAL or status == "system_error":
+        return None
+    if status == "compile_error":
+        return 0
+    outcomes = {case["index"]: case["status"] for case in run.get("testcase_results", [])}
+    expected = {case["index"] for case in spec["testcases"]}
+    if set(outcomes) != expected or "system_error" in outcomes.values():
+        raise ValueError("Incomplete judging evidence")
+    return sum(group["points"] for group in subtasks
+               if all(outcomes[index] == "accepted" for index in group["testcase_orders"]))
+
+
+def update_job(job, updates):
+    columns = ", ".join(f"{key}=?" for key in updates)
+    with connect() as db:
+        db.execute(
+            f"UPDATE submissions SET {columns}, updated_at=?, lease_until=0 WHERE id=? AND lease_until=?",
+            (*updates.values(), now(), job["id"], job["lease_until"]),
+        )
+
+
+def request_run(job, spec):
+    run_id = job["run_id"]
+    if run_id:
+        # Core uses the local submission ID as its idempotency key. Legacy
+        # receipts have a different remote ID and must finish with that judge.
+        if run_id == job["id"]:
+            return core_judge.get_run(run_id)
+        return upstream.request(f"/runs/{run_id}", params={"account_id": job["account_id"]})
+
+    with tempfile.TemporaryFile("w+b") as snapshot:
+        write_snapshot(snapshot, job, spec)
+        if core_judge.enabled():
+            return core_judge.submit_snapshot(job["id"], snapshot, actor_account_id=job["account_id"])
+        return upstream.request(
+            "/runs", "POST", timeout=120, params={"account_id": job["account_id"]},
+            headers={"Content-Type": "application/zip"}, content=iter(lambda: snapshot.read(1024 * 1024), b""),
+        )
+
+
+def process_one():
+    job = lease_job()
+    if not job:
+        return False
+    if datetime.fromisoformat(job["created_at"]) < datetime.now(timezone.utc) - timedelta(hours=2):
+        update_job(job, {"status": "system_error", "message": "채점 요청 시간이 초과되었습니다. 다시 제출해 주세요."})
+        return True
+    spec = json.loads(job["judge_spec"])
+    try:
+        run = request_run(job, spec)
+        status = "waiting" if run["status"] == "uploading" else run["status"]
+        if status not in FINAL and status not in ACTIVE:
+            status = "system_error"
+        progress = run["progress_current"]
+        update_job(job, {
+            "status": status, "run_id": run["id"], "next_attempt_at": time.time() + 3,
+            "progress_current": job["progress_current"] if progress is None else progress,
+            "progress_total": run["progress_total"] or job["progress_total"],
+            "runtime_ms": run["runtime_ms"], "memory_kb": run["memory_kb"],
+            "score": points_for(spec, run), "message": run.get("message") if status == "compile_error" else None,
+        })
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            update_job(job, {"next_attempt_at": time.time() + 10})
+        else:
+            update_job(job, {"status": "system_error", "message": "채점 요청을 처리할 수 없습니다. 다시 제출해 주세요."})
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        log.warning("Problems judge request failed: submission %s", job["id"])
+        update_job(job, {"status": "system_error", "message": "채점 요청을 처리할 수 없습니다. 다시 제출해 주세요."})
+    return True
+
+
+async def dispatch(stop: asyncio.Event):
+    while not stop.is_set():
+        try:
+            processed = await asyncio.to_thread(process_one)
+            if processed:
+                continue
+        except Exception:
+            log.exception("Problems judge dispatcher could not access its queue")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=1)
+        except TimeoutError:
+            pass

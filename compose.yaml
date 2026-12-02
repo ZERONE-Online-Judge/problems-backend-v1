@@ -1,0 +1,40 @@
+name: zoj-problems
+
+services:
+  api:
+    image: ${PROBLEMS_API_IMAGE:-zoj-problems-api:local}
+    build: .
+    restart: unless-stopped
+    init: true
+    environment:
+      PROBLEMS_ENV: production
+      PROBLEMS_RELEASE_SHA: ${PROBLEMS_BACKEND_REVISION:-development}
+      PROBLEMS_DATA_DIR: /data
+      PROBLEMS_SITE_ORIGIN: ${PROBLEMS_SITE_ORIGIN:-https://problems.zoj.kr}
+      PROBLEMS_PUBLIC_API: ${PROBLEMS_PUBLIC_API:-https://problems.zoj.kr/problems-api}
+      PROBLEMS_CORS_ORIGINS: ${PROBLEMS_CORS_ORIGINS:-https://problems.zoj.kr}
+      PROBLEMS_SSO_API_URL: ${PROBLEMS_SSO_API_URL:?Set PROBLEMS_SSO_API_URL}
+      PROBLEMS_SSO_CLIENT_SECRET: ${PROBLEMS_SSO_CLIENT_SECRET:?Set PROBLEMS_SSO_CLIENT_SECRET}
+      PROBLEMS_SSO_COOKIE_DOMAIN: ${PROBLEMS_SSO_COOKIE_DOMAIN:-.zoj.kr}
+      PROBLEMS_SSO_COOKIE_SECURE: "true"
+      PROBLEMS_CORE_JUDGE_API_URL: ${PROBLEMS_CORE_JUDGE_API_URL:?Set PROBLEMS_CORE_JUDGE_API_URL}
+      PROBLEMS_CORE_JUDGE_TOKEN: ${PROBLEMS_CORE_JUDGE_TOKEN:?Set PROBLEMS_CORE_JUDGE_TOKEN}
+      PROBLEMS_CORE_JUDGE_CA_FILE: /etc/zoj-judge-tls/ca.crt
+      PROBLEMS_EDITOR_SECRET: ${PROBLEMS_EDITOR_SECRET:?Set PROBLEMS_EDITOR_SECRET}
+      PROBLEMS_CORE_ADMIN_TOKEN: ${PROBLEMS_CORE_ADMIN_TOKEN:?Set PROBLEMS_CORE_ADMIN_TOKEN}
+    ports:
+      - ${PROBLEMS_BIND_ADDRESS:-127.0.0.1}:${PROBLEMS_API_PORT:-8073}:8073
+    volumes:
+      - problems-data:/data
+      - ${PROBLEMS_CORE_JUDGE_CA_HOST_FILE:-/etc/zoj-judge-tls/ca.crt}:/etc/zoj-judge-tls/ca.crt:ro
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8073/api/health', timeout=3)"]
+      interval: 15s
+      timeout: 4s
+      retries: 4
+      start_period: 10s
+    stop_grace_period: 150s
+
+volumes:
+  problems-data:
+    name: ${PROBLEMS_DATA_VOLUME:-zoj-problems-data}

@@ -1,0 +1,91 @@
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Config(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="PROBLEMS_", extra="ignore", hide_input_in_errors=True)
+
+    env: Literal["development", "production"] = "development"
+    release_sha: str = Field(default="development", pattern=r"^(?:development|[0-9a-f]{40})$")
+    data_dir: Path = Path("./problems-data")
+    sso_api_url: AnyHttpUrl | None = None
+    sso_client_secret: SecretStr | None = None
+    core_admin_token: SecretStr | None = None
+    sso_cookie_domain: str | None = None
+    sso_cookie_secure: bool = False
+    site_origin: str = "https://problems.zoj.kr"
+    identity_api: AnyHttpUrl = "http://127.0.0.1:8100/api"
+    judge_api: AnyHttpUrl = "http://127.0.0.1:8100/api"
+    judge_token: SecretStr | None = None
+    core_judge_api_url: AnyHttpUrl | None = None
+    core_judge_token: SecretStr | None = None
+    core_judge_ca_file: Path | None = None
+    editor_secret: SecretStr | None = None
+    public_api: AnyHttpUrl = "http://127.0.0.1:8073/api"
+    cors_origins: str = "http://localhost:5173"
+
+    @field_validator("core_judge_ca_file", mode="before")
+    @classmethod
+    def optional_ca_file(cls, value):
+        return None if value in {None, ""} else value
+
+    @model_validator(mode="after")
+    def validate_sso(self):
+        secret = self.sso_client_secret.get_secret_value() if self.sso_client_secret else ""
+        if self.sso_api_url is not None or secret:
+            url = self.sso_api_url
+            if (url is None or len(secret) < 32 or (url.path or "").rstrip("/") != "/api"
+                    or url.username is not None or url.password is not None or url.query is not None or url.fragment is not None):
+                raise ValueError("Set a shared SSO API URL ending in /api and a dedicated Problems secret of at least 32 characters")
+        return self
+
+    @model_validator(mode="after")
+    def validate_core_judge(self):
+        url = self.core_judge_api_url
+        token = self.core_judge_token.get_secret_value() if self.core_judge_token else ""
+        if url is None and not token:
+            return self
+        if (
+            url is None or len(token) < 32 or (url.path or "").rstrip("/") != "/api"
+            or url.username is not None or url.password is not None
+            or url.query is not None or url.fragment is not None
+        ):
+            raise ValueError("Set a Core judge API URL ending in /api and a dedicated token of at least 32 characters")
+        return self
+
+    @model_validator(mode="after")
+    def validate_production(self):
+        if self.env != "production":
+            return self
+        if self.sso_api_url is None or self.core_judge_api_url is None:
+            raise ValueError("Production Problems requires shared SSO and Core Judge; Contest fallback is disabled")
+        if self.core_judge_api_url.scheme != "https":
+            raise ValueError("Production Core Judge requires verified HTTPS")
+        if self.core_judge_ca_file is not None and not self.core_judge_ca_file.is_file():
+            raise ValueError("The configured Core Judge CA file must exist")
+        keys = (self.sso_client_secret, self.core_judge_token, self.editor_secret, self.core_admin_token)
+        values = [key.get_secret_value() if key else "" for key in keys]
+        if any(len(value) < 32 for value in values) or len(set(values)) != len(values):
+            raise ValueError("Production needs different SSO, Core Judge, Editor bridge and Core Admin secrets of at least 32 characters")
+        site = urlsplit(self.site_origin)
+        api = urlsplit(str(self.public_api))
+        if (site.scheme != "https" or not site.hostname or site.username is not None or site.password is not None
+                or site.path not in {"", "/"} or site.query or site.fragment
+                or any(character.isspace() or character == "\\" for character in self.site_origin)):
+            raise ValueError("Production needs a fixed HTTPS Problems site origin without a path")
+        if api.scheme != "https" or not api.hostname or api.username is not None or api.password is not None or api.query or api.fragment:
+            raise ValueError("Production needs a fixed HTTPS browser API URL")
+        domain = self.sso_cookie_domain.lstrip(".").lower() if self.sso_cookie_domain else ""
+        if not self.sso_cookie_secure or not domain or (site.hostname != domain and not site.hostname.endswith("." + domain)):
+            raise ValueError("Production needs secure SSO cookies and a cookie domain covering the Problems site")
+        allowed = [origin.strip().rstrip("/") for origin in self.cors_origins.split(",") if origin.strip()]
+        if self.site_origin.rstrip("/") not in allowed or "*" in allowed:
+            raise ValueError("Production CORS must explicitly include the Problems HTTPS site origin")
+        return self
+
+
+settings = Config()

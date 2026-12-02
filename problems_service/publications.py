@@ -1,0 +1,568 @@
+import base64
+import hashlib
+import hmac
+import json
+import re
+import tempfile
+import threading
+import time
+import zipfile
+from os import replace
+from pathlib import Path
+from sqlite3 import Connection
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Path as RoutePath, Query, Request, Response
+from pydantic import BaseModel, EmailStr, Field, TypeAdapter, ValidationError
+from starlette.concurrency import run_in_threadpool
+
+from . import core_judge, sso, statistics, upstream
+from .auth import ProblemsUser, require_problems_user, require_reviewer
+from .config import settings
+from .db import connect, get_db, now
+
+
+router = APIRouter()
+Db = Annotated[Connection, Depends(get_db)]
+ProblemId = Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
+Reviewer = Annotated[ProblemsUser, Depends(require_reviewer)]
+SourceId = Annotated[str, Query(pattern=r"^[a-f0-9]{32}$")]
+META = re.compile(r"^\s*<!--ZOJ_META:(.*?)-->\s*", re.S)
+ASSET = re.compile(r"asset://(asset-[0-9]+)")
+MAX_PACKAGE = 512 * 1024**2
+CHUNK = 1024 * 1024
+UPLOADS = threading.BoundedSemaphore(2)
+EMAIL = TypeAdapter(EmailStr)
+EDITOR_PATH = "/editor/problems/publication-requests"
+SOURCE_NAMES = {
+    "cpp17": "main.cpp", "c99": "main.c", "python311": "main.py",
+    "python313": "main.py", "pypy3": "main.py", "java8": "Main.java", "kotlin": "Main.kt",
+}
+STATEMENT_LANGUAGE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,99}$")
+CatalogSort = Literal["latest", "popular", "most_missed"]
+PUBLISHED_ORDER = "COALESCE(julianday(p.reviewed_at), julianday(p.requested_at)) DESC, p.id DESC"
+
+
+class Decision(BaseModel):
+    decision: Literal["approve", "reject"]
+    note: str = Field(default="", max_length=2000)
+
+
+def archive_path(digest):
+    return settings.data_dir / "packages" / (digest + ".zip")
+
+
+def signed_editor(request: Request):
+    secret = settings.editor_secret.get_secret_value() if settings.editor_secret else ""
+    if len(secret) < 32:
+        raise HTTPException(503, detail={"code": "editor_bridge_disabled", "message": "Editor 연동이 설정되지 않았습니다."})
+    stamp = request.headers.get("x-editor-timestamp", "")
+    nonce = request.headers.get("x-editor-nonce", "")
+    identity = request.headers.get("x-editor-identity", "")
+    digest = request.headers.get("x-editor-content-sha256", "")
+    signature = request.headers.get("x-editor-signature", "")
+    invalid = HTTPException(401, detail={"code": "editor_signature_invalid", "message": "Editor 요청을 인증할 수 없습니다."})
+    if (not re.fullmatch(r"\d{10}", stamp) or abs(int(stamp) - time.time()) > 90
+            or not re.fullmatch(r"[a-f0-9]{32}", nonce)
+            or not re.fullmatch(r"[a-f0-9]{64}", digest) or not re.fullmatch(r"[a-f0-9]{64}", signature)
+            or not 1 <= len(identity) <= 512):
+        raise invalid
+    path = request.url.path + ("?" + request.url.query if request.url.query else "")
+    payload = "\n".join(("zoj-editor-problems-v1", request.method, path, stamp, nonce, identity, digest))
+    expected = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        raise invalid
+    try:
+        email = base64.b64decode(identity + "=" * (-len(identity) % 4), altchars=b"-_", validate=True).decode()
+        email = str(EMAIL.validate_python(email)).lower()
+    except (ValueError, UnicodeError, ValidationError):
+        raise invalid
+    with connect() as db:
+        db.execute("DELETE FROM editor_nonces WHERE expires_at < ?", (int(time.time()),))
+        result = db.execute("INSERT OR IGNORE INTO editor_nonces VALUES (?,?)", (nonce, int(time.time()) + 180))
+        if result.rowcount != 1:
+            raise HTTPException(401, detail={"code": "editor_signature_replayed", "message": "이미 처리한 Editor 요청입니다."})
+    return email, digest
+
+
+def publish_response(row):
+    return {
+        "id": str(row["id"]), "title": row["title"], "status": row["status"],
+        "source_revision": row["source_revision"], "created_at": row["requested_at"],
+        "review_note": row["review_note"],
+        "problem_id": str(row["id"]) if row["status"] == "approved" else None,
+    }
+
+
+@router.get("/me/publications")
+def my_publications(
+    db: Db,
+    viewer: Annotated[ProblemsUser, Depends(require_problems_user)],
+    limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0),
+):
+    scope = "WHERE source_kind = 'editor' AND author_id = ?"
+    total = db.execute("SELECT count(*) FROM publications " + scope, (viewer.account_id,)).fetchone()[0]
+    rows = db.execute(
+        "SELECT * FROM publications " + scope + " ORDER BY id DESC LIMIT ? OFFSET ?",
+        (viewer.account_id, limit, offset),
+    ).fetchall()
+    return {
+        "items": [
+            {**publish_response(row), "source_problem_id": row["source_id"]}
+            for row in rows
+        ],
+        "total": total,
+    }
+
+
+def publishing_account(email):
+    if not sso.enabled():
+        return upstream.request("/author", "POST", json={"email": email})
+    try:
+        author = sso.call("accounts/by-email", {"email": email})
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        author = None
+    if not author or not author.get("handle"):
+        raise HTTPException(409, detail={
+            "code": "problems_handle_required", "message": "ZOJ 아이디를 먼저 등록해 주세요.",
+        })
+    return author
+
+
+@router.get(EDITOR_PATH)
+def author_requests(source_problem_id: SourceId, auth=Depends(signed_editor)):
+    email, digest = auth
+    if digest != hashlib.sha256(b"").hexdigest():
+        raise HTTPException(401, detail="요청 본문이 서명과 일치하지 않습니다.")
+    try:
+        author = publishing_account(email)
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            return {"data": {"requests": []}}
+        raise
+    with connect() as db:
+        rows = db.execute(
+            """SELECT * FROM publications WHERE source_kind='editor' AND source_id=? AND author_id=?
+               ORDER BY id DESC LIMIT 100""", (source_problem_id, author["account_id"]),
+        ).fetchall()
+    return {"data": {"requests": [publish_response(row) for row in rows]}}
+
+
+def prepare_request(path, digest, source_id, revision, author):
+    with connect() as db:
+        previous = db.execute(
+            """SELECT * FROM publications WHERE source_kind='editor' AND source_id=?
+                AND source_revision=? AND digest=?""", (source_id, revision, digest),
+        ).fetchone()
+    if previous:
+        if previous["author_id"] != author["account_id"]:
+            raise HTTPException(409, detail="같은 개정의 공개 요청이 이미 있습니다.")
+        return publish_response(previous)
+
+    with path.open("rb") as source:
+        if core_judge.enabled():
+            spec = core_judge.validate_package(source)
+        else:
+            spec = upstream.request("/package/validate", "POST", timeout=120,
+                                    headers={"Content-Type": "application/zip"},
+                                    content=iter(lambda: source.read(CHUNK), b""))
+    spec_document = spec["document"]
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        previous = db.execute(
+            """SELECT * FROM publications WHERE source_kind='editor' AND source_id=?
+                AND source_revision=? AND digest=?""", (source_id, revision, digest),
+        ).fetchone()
+        if previous:
+            if previous["author_id"] != author["account_id"]:
+                raise HTTPException(409, detail="같은 개정의 공개 요청이 이미 있습니다.")
+            return publish_response(previous)
+        replace(path, archive_path(digest))
+        cursor = db.execute(
+            """INSERT INTO publications
+               (source_kind,source_id,source_revision,digest,author_id,author_name,title,document,judge_spec,requested_at)
+               VALUES ('editor',?,?,?,?,?,?,?,?,?)""",
+            (source_id, revision, digest, author["account_id"], author["handle"], spec_document["title"],
+             json.dumps(spec_document, ensure_ascii=False), json.dumps(spec["judge"], ensure_ascii=False), now()),
+        )
+        row = db.execute("SELECT * FROM publications WHERE id=?", (cursor.lastrowid,)).fetchone()
+        return publish_response(row)
+
+
+@router.post(EDITOR_PATH, status_code=202)
+async def request_publication(
+    request: Request, source_problem_id: SourceId,
+    source_revision: Annotated[int, Query(ge=0, le=2**31 - 1)], auth=Depends(signed_editor),
+):
+    email, expected = auth
+    if request.headers.get("content-type", "").split(";")[0] != "application/zip":
+        raise HTTPException(415, detail="검증된 ZOJ ZIP을 전송해 주세요.")
+    if not UPLOADS.acquire(blocking=False):
+        raise HTTPException(429, detail="문제 공개 요청을 처리 중입니다. 잠시 후 다시 시도하세요.")
+    try:
+        author = await run_in_threadpool(publishing_account, email)
+        with tempfile.TemporaryDirectory(dir=settings.data_dir / "packages") as directory:
+            path = Path(directory) / "upload.zip"
+            digest = hashlib.sha256()
+            size = 0
+            with path.open("wb") as target:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > MAX_PACKAGE:
+                        raise HTTPException(413, detail="ZOJ ZIP은 512 MiB까지 전송할 수 있습니다.")
+                    digest.update(chunk)
+                    await run_in_threadpool(target.write, chunk)
+            if not hmac.compare_digest(digest.hexdigest(), expected):
+                raise HTTPException(401, detail="ZIP이 서명한 내용과 일치하지 않습니다.")
+            result = await run_in_threadpool(
+                prepare_request, path, expected, source_problem_id, source_revision, author,
+            )
+            return {"data": result}
+    finally:
+        UPLOADS.release()
+
+
+def programming_languages(document):
+    languages = document.get("languages")
+    if not isinstance(languages, list):
+        return []
+    return list(dict.fromkeys(code for code in languages if isinstance(code, str) and code in SOURCE_NAMES))
+
+
+def language_resource_limits(spec, languages):
+    stored = spec.get("language_resource_limits")
+    if not isinstance(stored, dict):
+        return {}
+    limits = {}
+    for language in languages:
+        setting = stored.get(language)
+        if not isinstance(setting, dict):
+            continue
+        cleaned = {
+            field: setting[field]
+            for field, low, high in (("time_limit_ms", 100, 10000), ("memory_limit_mb", 16, 1024))
+            if type(setting.get(field)) is int and low <= setting[field] <= high
+        }
+        if type(setting.get("disable_auto_adjustment")) is bool:
+            cleaned["disable_auto_adjustment"] = setting["disable_auto_adjustment"]
+        if cleaned:
+            limits[language] = cleaned
+    return limits
+
+
+def effective_language_limits(spec, languages):
+    stored = spec.get("effective_language_limits")
+    if not isinstance(stored, dict):
+        return {}
+    limits = {}
+    for language in languages:
+        setting = stored.get(language)
+        if not isinstance(setting, dict):
+            continue
+        time = setting.get("time_limit_ms")
+        memory = setting.get("memory_limit_mb")
+        automatic = setting.get("automatic_adjustment")
+        if (
+            type(time) is int and 100 <= time <= 2**31 - 1
+            and type(memory) is int and 16 <= memory <= 2**31 - 1
+            and type(automatic) is bool
+        ):
+            limits[language] = {"time_limit_ms": time, "memory_limit_mb": memory, "automatic_adjustment": automatic}
+    return limits
+
+
+def configured_judge():
+    token = settings.core_judge_token if core_judge.enabled() else settings.judge_token
+    return token is not None and len(token.get_secret_value()) >= 32
+
+
+def can_judge(row, spec, languages):
+    if row["status"] != "approved" or not languages or not configured_judge():
+        return False
+    cases, resources = spec.get("testcases"), spec.get("resources")
+    return (
+        isinstance(cases, list) and bool(cases) and isinstance(resources, list)
+        and isinstance(spec.get("subtasks"), list) and isinstance(spec.get("language_resource_limits"), dict)
+        and any(isinstance(item, dict) and item.get("role") == "checker" for item in resources)
+        and archive_path(row["digest"]).is_file()
+    )
+
+
+def view(row, *, full=False, review=False, stats=None):
+    document = json.loads(row["document"])
+    spec = json.loads(row["judge_spec"])
+    media = document.get("assets", {})
+    id = str(row["id"])
+
+    def rewrite(text):
+        return ASSET.sub(lambda m: asset_url(row, m[1], review) if m[1] in media else m[0], text)
+
+    languages = programming_languages(document)
+    default_language = document.get("default_language")
+    translations = document.get("translations")
+    translations = {
+        language: item for language, item in translations.items()
+        if STATEMENT_LANGUAGE.fullmatch(language) and isinstance(item, dict)
+    } if isinstance(translations, dict) else {}
+    statement_languages = [
+        language for language, item in translations.items() if isinstance(item.get("statement"), str) and item["statement"].strip()
+    ]
+    if (
+        isinstance(default_language, str) and STATEMENT_LANGUAGE.fullmatch(default_language)
+        and isinstance(document.get("statement"), str) and document["statement"].strip()
+        and default_language not in statement_languages
+    ):
+        statement_languages.insert(0, default_language)
+    counts = dict.fromkeys(("submission_count", "accepted_count", "attempted_count", "solved_count"), 0) | (stats or {})
+    subtasks = spec.get("subtasks")
+    value = {
+        "id": id, "title": row["title"], "created_at": row["requested_at"],
+        "time_limit_ms": document["time_limit_ms"], "memory_limit_mb": document["memory_limit_mb"],
+        "author_name": row["author_name"],
+        "score_mode": ("ioi" if subtasks else "acm") if isinstance(subtasks, list) else None,
+        "source_kind": row["source_kind"] if row["source_kind"] in {"editor", "contest"} else None,
+        "published_at": (row["reviewed_at"] or row["requested_at"]) if row["status"] == "approved" else None,
+        "difficulty": None,
+        "languages": languages, "statement_languages": statement_languages,
+        "judging_enabled": can_judge(row, spec, languages),
+        **counts,
+        "acceptance_rate": statistics.acceptance_rate(counts["submission_count"], counts["accepted_count"]),
+    }
+    if "recent_submission_count" in row.keys():
+        value.update({key: row[key] for key in ("recent_submission_count", "recent_accepted_count", "recent_attempted_count")})
+        value["recent_acceptance_rate"] = statistics.acceptance_rate(row["recent_submission_count"], row["recent_accepted_count"])
+    if review:
+        value.update(status=row["status"], requested_at=row["requested_at"],
+                     reviewed_at=row["reviewed_at"], review_note=row["review_note"], source_revision=row["source_revision"])
+    if full:
+        value.update(parse_statement(document.get("statement") or "", rewrite))
+        value["default_language"] = default_language
+        value["statement_translations"] = {
+            language: {"title": item.get("title") or "", **parse_statement(item.get("statement") or "", rewrite)}
+            for language, item in translations.items()
+        }
+        value["language_resource_limits"] = language_resource_limits(spec, languages)
+        value["effective_language_limits"] = effective_language_limits(spec, languages)
+    return value
+
+
+def parse_statement(statement, rewrite):
+    metadata = {}
+    match = META.match(statement)
+    if match:
+        try:
+            value = json.loads(match[1])
+            if isinstance(value, dict):
+                metadata = value
+        except ValueError:
+            pass
+        statement = statement[match.end():]
+    examples = metadata.get("examples")
+    return {
+        "description": rewrite(statement), "input": rewrite(str(metadata.get("inputDescription") or "")),
+        "output": rewrite(str(metadata.get("outputDescription") or "")), "note": rewrite(str(metadata.get("note") or "")),
+        "examples": [
+            {key: rewrite(str(item.get(key) or "")) for key in ("input", "output", "note")}
+            for item in examples if isinstance(item, dict)
+        ] if isinstance(examples, list) else [],
+    }
+
+
+def asset_url(row, asset, review):
+    url = f"{str(settings.public_api).rstrip('/')}/problems/{row['id']}/assets/{asset}"
+    if review and row["status"] != "approved":
+        deadline = int(time.time()) + 600
+        url += f"?expires={deadline}&signature={asset_signature(row['id'], asset, deadline)}"
+    return url
+
+
+def asset_signature(problem_id, asset, deadline):
+    secret = settings.editor_secret.get_secret_value() if settings.editor_secret else ""
+    if len(secret) < 32:
+        raise HTTPException(503, detail="검토 이미지 설정을 확인해 주세요.")
+    return hmac.new(secret.encode(), f"review-asset:{problem_id}:{asset}:{deadline}".encode(), hashlib.sha256).hexdigest()
+
+
+@router.get("/problems")
+def catalog(
+    db: Db, q: Annotated[str, Query(max_length=120)] = "",
+    limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+    sort: CatalogSort = "latest", days: Annotated[int, Query(ge=1, le=365)] = 30,
+):
+    term = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    where = " AND (p.title LIKE ? ESCAPE '\\' OR CAST(p.id AS TEXT)=?)"
+    arguments = (term, q.strip())
+    db.execute("BEGIN")
+    total = db.execute("SELECT count(*) FROM publications AS p WHERE p.status = 'approved'" + where, arguments).fetchone()[0]
+    rows = catalog_rows(db, sort=sort, period=statistics.window(days), where=where,
+                        arguments=arguments, limit=limit, offset=offset)
+    return {"items": summaries(db, rows), "total": total}
+
+
+def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), ranked_only=False):
+    eligible = " WHERE p.status = 'approved'" + where
+    fields, cte, join, parameters = "p.*", "", "", ()
+    ordering = PUBLISHED_ORDER
+    if sort != "latest":
+        cte, join, parameters = statistics.RECENT, " LEFT JOIN recent AS r ON r.problem_id = p.id", period
+        fields += ", " + ", ".join(
+            f"COALESCE(r.{metric}, 0) AS {metric}"
+            for metric in ("recent_submission_count", "recent_accepted_count", "recent_attempted_count")
+        )
+        misses = "COALESCE(r.recent_submission_count - r.recent_accepted_count, 0)"
+        if sort == "popular":
+            if ranked_only:
+                eligible += " AND r.recent_submission_count > 0"
+            ordering = "recent_submission_count DESC, recent_attempted_count DESC, " + ordering
+        else:
+            if ranked_only:
+                eligible += f" AND {misses} > 0"
+            ordering = (
+                f"{misses} DESC, 1.0 * r.recent_accepted_count / r.recent_submission_count ASC NULLS LAST, "
+                + ordering
+            )
+    rows = db.execute(
+        f"{cte} SELECT {fields} FROM publications AS p{join}{eligible} ORDER BY {ordering} LIMIT ? OFFSET ?",
+        (*parameters, *arguments, limit, offset),
+    )
+    return rows.fetchall()
+
+
+def summaries(db, rows):
+    counts = statistics.problem_statistics(db, [row["id"] for row in rows])
+    return [view(row, stats=counts.get(row["id"])) for row in rows]
+
+
+def find_problem(db, problem_id, *, reviewed=False):
+    row = db.execute("SELECT * FROM publications WHERE id=?", (problem_id,)).fetchone()
+    if row is None or (not reviewed and row["status"] != "approved"):
+        raise HTTPException(404, detail="문제를 찾을 수 없습니다.")
+    return row
+
+
+@router.get("/problems/random")
+def random_problem(db: Db):
+    row = db.execute(
+        "SELECT id FROM publications WHERE status = 'approved' ORDER BY RANDOM() LIMIT 1"
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, detail="공개된 문제가 없습니다.")
+    return {"id": str(row["id"])}
+
+
+@router.get("/problems/{problem_id}")
+def detail(problem_id: ProblemId, db: Db):
+    db.execute("BEGIN")
+    row = find_problem(db, problem_id)
+    counts = statistics.problem_statistics(db, [problem_id])
+    return {
+        **view(row, full=True, stats=counts.get(problem_id)),
+        "verdict_counts": statistics.verdict_counts(db, problem_id),
+    }
+
+
+@router.get("/problems/{problem_id}/records")
+def records(
+    problem_id: ProblemId,
+    db: Db,
+    sort: Literal["runtime", "memory", "length"] = "runtime",
+    language: Annotated[str | None, Query(max_length=30)] = None,
+    limit: int = Query(default=20, ge=1, le=50),
+    offset: int = Query(default=0, ge=0, le=2**31 - 1),
+):
+    db.execute("BEGIN")
+    problem = find_problem(db, problem_id)
+    if language is not None and language not in SOURCE_NAMES:
+        raise HTTPException(422, detail="지원하는 제출 언어를 선택해 주세요.")
+    scored = bool(json.loads(problem["judge_spec"]).get("subtasks"))
+    eligible = (
+        f"status IN {statistics.JUDGED_SQL} AND score IS NOT NULL"
+        if scored else "status = 'accepted'"
+    )
+    metric = {"runtime": "runtime_ms", "memory": "memory_kb", "length": "source_bytes"}[sort]
+    order = ("score DESC, " if scored else "") + f"{metric} ASC NULLS LAST, created_at ASC, id ASC"
+    args = (problem_id,) if language is None else (problem_id, language)
+    condition = "AND language = ?" if language is not None else ""
+    author = "length(author_handle) BETWEEN 3 AND 24 AND author_handle NOT GLOB '*[^a-z0-9_.]*'"
+    rows = db.execute(
+        f"""
+        WITH qualifying AS (
+            SELECT id, account_id, author_handle, language, score, runtime_ms,
+                   memory_kb, length(CAST(source_code AS BLOB)) AS source_bytes, created_at
+            FROM submissions
+            WHERE problem_id = ? AND {author} AND {eligible} {condition}
+        ), ranked AS (
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY {order}) AS personal_rank
+            FROM qualifying
+        )
+        SELECT author_handle, language, score, runtime_ms, memory_kb, source_bytes, created_at
+        FROM ranked WHERE personal_rank = 1 ORDER BY {order} LIMIT ? OFFSET ?
+        """,
+        (*args, limit, offset),
+    ).fetchall()
+    total = db.execute(
+        f"""SELECT COUNT(DISTINCT account_id) FROM submissions
+            WHERE problem_id = ? AND {author} AND {eligible} {condition}""",
+        args,
+    ).fetchone()[0]
+    return {"items": [dict(row) for row in rows], "total": total}
+
+
+@router.get("/problems/{problem_id}/assets/{asset_id}")
+def image(
+    problem_id: ProblemId, asset_id: str, db: Db,
+    expires: int = 0, signature: Annotated[str | None, Query(pattern=r"^[a-f0-9]{64}$")] = None,
+):
+    row = find_problem(db, problem_id, reviewed=True)
+    approved = row["status"] == "approved"
+    if not approved and (
+        not signature or expires < time.time()
+        or not hmac.compare_digest(signature, asset_signature(problem_id, asset_id, expires))
+    ):
+        raise HTTPException(404, detail="공개된 이미지를 찾을 수 없습니다.")
+    asset = json.loads(row["document"]).get("assets", {}).get(asset_id)
+    if not asset:
+        raise HTTPException(404, detail="이미지를 찾을 수 없습니다.")
+    with zipfile.ZipFile(archive_path(row["digest"])) as package:
+        content = package.read(asset["path"])
+    return Response(content, media_type=asset["mime_type"], headers={
+        "Cache-Control": "public, max-age=86400, immutable" if approved else "private, no-store",
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+@router.get("/reviews")
+def reviews(
+    db: Db, reviewer: Reviewer,
+    status: Literal["pending", "approved", "rejected"] = "pending",
+    limit: Annotated[int, Query(ge=1, le=30)] = 15, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+):
+    rows = db.execute(
+        "SELECT * FROM publications WHERE status=? ORDER BY id DESC LIMIT ? OFFSET ?", (status, limit, offset),
+    ).fetchall()
+    return {"items": [view(row, full=True, review=True) for row in rows]}
+
+
+@router.get("/reviews/{problem_id}")
+def review_detail(problem_id: ProblemId, db: Db, reviewer: Reviewer):
+    return view(find_problem(db, problem_id, reviewed=True), full=True, review=True)
+
+
+@router.post("/reviews/{problem_id}")
+def review_decision(problem_id: ProblemId, body: Decision, db: Db, reviewer: Reviewer):
+    status = "approved" if body.decision == "approve" else "rejected"
+    if status == "rejected" and not body.note.strip():
+        raise HTTPException(422, detail="반려 사유를 입력해 주세요.")
+    result = db.execute(
+        """UPDATE publications SET status=?, reviewed_at=?, reviewer_id=?, review_note=?
+           WHERE id=? AND status='pending'""",
+        (status, now(), reviewer.account_id, body.note.strip(), problem_id),
+    )
+    if result.rowcount != 1:
+        raise HTTPException(409, detail="이미 검토를 마쳤거나 존재하지 않는 공개 요청입니다.")
+    db.commit()
+    return view(find_problem(db, problem_id, reviewed=True), full=True, review=True)

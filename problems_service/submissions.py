@@ -34,10 +34,12 @@ SELECT = """SELECT submissions.*,COALESCE(revision.title,publications.title) AS 
                    revision.number AS problem_revision
             FROM submissions JOIN publications ON publications.id=submissions.problem_id
             LEFT JOIN problem_revisions AS revision ON revision.id=submissions.problem_revision_id"""
-PUBLIC_FIELDS = (
-    "id", "problem_id", "author_handle", "language", "status", "created_at", "updated_at",
-    "runtime_ms", "memory_kb", "score", "progress_current", "progress_total", "problem_revision_id",
+SUBMISSION_FIELDS = (
+    "id", "problem_id", "language", "status", "created_at", "updated_at", "execution_started_at",
+    "runtime_ms", "memory_kb", "score",
 )
+PUBLIC_FIELDS = (*SUBMISSION_FIELDS, "author_handle")
+OWNER_FIELDS = (*SUBMISSION_FIELDS, "problem_title", "problem_revision")
 PUBLIC_JOIN = " FROM submissions JOIN publications ON publications.id=submissions.problem_id"
 HANDLE = re.compile(r"[a-z0-9_.]{3,24}")
 
@@ -52,14 +54,16 @@ def public_handle(value):
 
 
 def view(row, *, detail=False):
-    public = dict(row)
-    for key in ("account_id", "author_handle", "lease_until", "next_attempt_at", "run_id", "execution_id", "execution_actor_id"):
-        public.pop(key, None)
-    if not detail:
-        public.pop("source_code")
+    # Public and owner responses are intentional projections. Future internal
+    # worker columns must not disclose testcase counts or execution receipts.
+    public = {key: row[key] for key in OWNER_FIELDS if key in row.keys()}
+    if detail:
+        public["source_code"] = row["source_code"]
+        public["message"] = row["message"] if row["status"] == "compile_error" else None
     public["problem_id"] = str(public["problem_id"])
-    if public.get("problem_revision_id") is not None:
-        public["problem_revision_id"] = str(public["problem_revision_id"])
+    if public["status"] in ACTIVE:
+        for key in ("runtime_ms", "memory_kb", "score"):
+            public[key] = None
     return public
 
 
@@ -155,13 +159,16 @@ def public_submissions(
     for row in rows:
         position = queue.waiting_positions.get(row["core_operation_id"]) if queue and row["core_operation_id"] else None
         row_estimate = judge_status.estimate(queue, position)[0] if row["status"] == "waiting" and position is not None else None
-        items.append({
+        item = {
             **{field: row[field] for field in PUBLIC_FIELDS}, "problem_id": str(row["problem_id"]),
-            "problem_revision_id": str(row["problem_revision_id"]) if row["problem_revision_id"] is not None else None,
             "problem_revision": row["problem_revision"],
             "author_handle": public_handle(row["author_handle"]),
             "problem_title": row["problem_title"], "estimated_start_seconds": row_estimate,
-        })
+        }
+        if row["status"] in ACTIVE:
+            for key in ("runtime_ms", "memory_kb", "score"):
+                item[key] = None
+        items.append(item)
     response.headers["Cache-Control"] = "no-store"
     return {
         "items": items, "total": total,

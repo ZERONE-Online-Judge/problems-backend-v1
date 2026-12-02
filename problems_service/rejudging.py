@@ -128,7 +128,7 @@ def owner_history(db, submission_id):
             JOIN problem_revisions AS revision ON revision.id=attempt.problem_revision_id
             WHERE submission_id=? ORDER BY attempt.id DESC""", (submission_id,)).fetchall()
     return [{"problem_revision":row["number"],**{key:value for key,value in json.loads(row["receipt"]).items()
-              if key in {"status","progress_current","progress_total","runtime_ms","memory_kb","score","created_at","updated_at","execution_started_at"}}}
+              if key in {"status","runtime_ms","memory_kb","score","created_at","updated_at","execution_started_at"}}}
             for row in rows]
 
 

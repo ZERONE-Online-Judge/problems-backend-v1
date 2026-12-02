@@ -119,10 +119,11 @@ def test_submit_reads_and_validates_under_the_writer_transaction(problem, monkey
         return original_find(db, *args, **kwargs)
     monkeypatch.setattr(submissions, "find_problem", locked)
     result = submit()
-    assert result["problem_revision_id"] is not None and result["problem_revision"] == 1
+    assert "problem_revision_id" not in result and result["problem_revision"] == 1
     revision = change_statement(statement="Updated after submission")
     with connect() as db:
         job = dict(db.execute("SELECT * FROM submissions WHERE id=?", (result["id"],)).fetchone())
+        assert job["problem_revision_id"] is not None
         assert job["problem_revision_id"] != revision["id"]
     leased = submissions.lease_job()
     assert leased["problem_revision"] == 1 and "Original" in leased["document"]

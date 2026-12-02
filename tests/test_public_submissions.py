@@ -1,9 +1,10 @@
 from fastapi.testclient import TestClient
 
-from problems_service import judge_status, submissions
+from problems_service import auth, judge_status, submissions
 from problems_service.config import settings
 from problems_service.db import connect, init_db, now
 from problems_service.main import app
+from test_revisions import problem
 
 
 def queue(**changes):
@@ -98,7 +99,9 @@ def test_status_feed_filters_public_rows_and_hides_private_fields(monkeypatch, t
         assert by_id[finished]["runtime_ms"] == 40 and by_id[finished]["memory_kb"] == 1234
         for item in by_id.values():
             assert item["problem_id"] == "1"
-            assert {"account_id", "display_name", "email", "source_code", "message", "run_id", "lease_until"}.isdisjoint(item)
+            assert {"account_id", "display_name", "email", "source_code", "message", "run_id", "lease_until",
+                    "execution_id", "execution_actor_id", "problem_revision_id", "progress_current", "progress_total"}.isdisjoint(item)
+            assert "execution_started_at" in item
         assert "private" not in response.text
         filters = {"handle": "TEST_USER", "language": "python311", "status": "accepted", "problem_id": 1}
         assert [row["id"] for row in browser.get(path, params=filters).json()["items"]] == [finished]
@@ -107,3 +110,78 @@ def test_status_feed_filters_public_rows_and_hides_private_fields(monkeypatch, t
         assert browser.get(path, params={"status": "invented"}).status_code == 422
         assert browser.get(path, params={"language": "invented"}).status_code == 422
         assert browser.get(f"/api/submissions/{queued}").status_code == 401
+
+
+def test_all_participant_submission_responses_hide_case_progress_and_internal_receipts(problem, monkeypatch):
+    import json
+    from uuid import uuid4
+
+    viewer = auth.ProblemsUser(account_id=str(uuid4()),handle="member")
+    monkeypatch.setitem(app.dependency_overrides,auth.require_problems_user,lambda:viewer)
+    monkeypatch.setattr(judge_status,"snapshot",lambda:None)
+    browser=TestClient(app)
+    created=browser.post("/api/problems/1/submissions",json={"language":"python311","source_code":"print(1)"})
+    assert created.status_code==202,created.text
+    submission=created.json()
+    identifier=submission["id"]
+    assert submission["status"]=="waiting" and submission["execution_started_at"] is None
+    assert submission["source_code"]=="print(1)"
+
+    stamp=now()
+    with connect() as db:
+        # Simulate future worker columns as well as today's private fields.
+        # A new internal column must never become a public API by default.
+        db.execute("ALTER TABLE submissions ADD COLUMN testcase_results TEXT")
+        db.execute("ALTER TABLE submissions ADD COLUMN progress_percent REAL")
+        db.execute("""UPDATE submissions SET status='judging',progress_current=1,progress_total=2,
+                    progress_percent=50,testcase_results=?,execution_started_at=?,runtime_ms=77,memory_kb=88,score=99,
+                    execution_id=?,execution_actor_id='private-manager-id' WHERE id=?""",
+                   (json.dumps({"private-marker":"secret-test-input"}),stamp,uuid4().hex,identifier))
+        revision=db.execute("SELECT problem_revision_id FROM submissions WHERE id=?", (identifier,)).fetchone()[0]
+        request_id=uuid4().hex
+        db.execute("INSERT INTO rejudge_requests VALUES(?,1,?,'private-manager-id','private reason','completed',?,?)",
+                   (request_id,revision,stamp,stamp))
+        historical={"status":"accepted","progress_current":2,"progress_total":2,"progress_percent":100,
+                    "runtime_ms":4,"memory_kb":12,"score":100,"created_at":stamp,"updated_at":stamp,
+                    "execution_started_at":stamp,"run_id":"private-run-id","execution_actor_id":"private-manager-id",
+                    "testcase_results":[{"index":1,"input":"secret-test-input"}],"batches":[{"case_orders":[1,2]}],
+                    "snapshot":{"private-marker":"secret-test-input"}}
+        db.execute("""INSERT INTO submission_attempts(submission_id,execution_id,actor_id,problem_revision_id,receipt,archived_at,rejudge_request_id)
+                      VALUES(?,?,?,?,?,?,?)""",
+                   (identifier,uuid4().hex,viewer.account_id,revision,json.dumps(historical),stamp,request_id))
+
+    detail=browser.get("/api/submissions/"+identifier)
+    own=browser.get("/api/submissions")
+    public=browser.get("/api/public/submissions")
+    for response in (created,detail,own,public):
+        assert response.status_code in {200,202},response.text
+        def assert_projection(value):
+            if isinstance(value,dict):
+                assert {"progress_current","progress_total","progress_percent","testcase_results","batches","snapshot",
+                        "problem_revision_id","account_id","execution_id","execution_actor_id","run_id","core_operation_id"}.isdisjoint(value)
+                for item in value.values():
+                    assert_projection(item)
+            elif isinstance(value,list):
+                for item in value:
+                    assert_projection(item)
+        assert_projection(response.json())
+        assert "secret-test-input" not in response.text
+        assert "private-manager-id" not in response.text
+    for item in (detail.json(),own.json()["items"][0],public.json()["items"][0]):
+        assert item["status"]=="judging" and item["execution_started_at"]==stamp
+        assert all(item[key] is None for key in ("runtime_ms","memory_kb","score"))
+    assert detail.json()["previous_results"][0]["score"]==100
+    assert detail.json()["previous_results"][0]["execution_started_at"]==stamp
+    assert "source_code" not in own.json()["items"][0] and "source_code" not in public.json()["items"][0]
+
+    with connect() as db:
+        assert tuple(db.execute("SELECT progress_current,progress_total FROM submissions WHERE id=?",(identifier,)).fetchone())==(1,2)
+        assert json.loads(db.execute("SELECT receipt FROM submission_attempts").fetchone()[0])["progress_total"]==2
+        db.execute("UPDATE submissions SET status='accepted',runtime_ms=7,memory_kb=19,score=100,updated_at=? WHERE id=?",(stamp,identifier))
+    finished=browser.get("/api/submissions/"+identifier).json()
+    assert (finished["runtime_ms"],finished["memory_kb"],finished["score"])==(7,19,100)
+
+    monkeypatch.setitem(app.dependency_overrides,auth.require_problems_user,
+                        lambda:auth.ProblemsUser(account_id=str(uuid4()),handle="someone_else"))
+    assert browser.get("/api/submissions/"+identifier).status_code==404
+    assert browser.get("/api/submissions").json()=={"items":[],"total":0}

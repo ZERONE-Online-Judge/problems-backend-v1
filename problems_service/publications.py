@@ -39,7 +39,7 @@ SOURCE_NAMES = {
     "python313": "main.py", "pypy3": "main.py", "java8": "Main.java", "kotlin": "Main.kt",
 }
 STATEMENT_LANGUAGE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,99}$")
-CatalogSort = Literal["latest", "popular", "most_missed"]
+CatalogSort = Literal["number", "latest", "popular", "most_missed"]
 PUBLISHED_ORDER = "COALESCE(julianday(p.reviewed_at), julianday(p.requested_at)) DESC, p.id DESC"
 
 
@@ -418,7 +418,7 @@ def asset_signature(problem_id, asset, deadline, *, revision=None):
 def catalog(
     db: Db, q: Annotated[str, Query(max_length=120)] = "",
     limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
-    sort: CatalogSort = "latest", days: Annotated[int, Query(ge=1, le=365)] = 30,
+    sort: CatalogSort = "number", days: Annotated[int, Query(ge=1, le=365)] = 30,
 ):
     term = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     where = " AND (p.title LIKE ? ESCAPE '\\' OR CAST(p.id AS TEXT)=?)"
@@ -433,8 +433,8 @@ def catalog(
 def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), ranked_only=False):
     eligible = " WHERE p.status = 'approved'" + where
     fields, cte, join, parameters = "p.*", "", "", ()
-    ordering = PUBLISHED_ORDER
-    if sort != "latest":
+    ordering = "p.id ASC" if sort == "number" else PUBLISHED_ORDER
+    if sort in {"popular", "most_missed"}:
         cte, join, parameters = statistics.RECENT, " LEFT JOIN recent AS r ON r.problem_id = p.id", period
         fields += ", " + ", ".join(
             f"COALESCE(r.{metric}, 0) AS {metric}"

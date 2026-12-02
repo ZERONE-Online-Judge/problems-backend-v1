@@ -51,6 +51,7 @@ def test_public_catalog_counts_people_separately_and_ranks_only_judged_public_ac
             (3, "three", "pkg-three", "비공개 출제 중", json.dumps(document), json.dumps(judge), "pending", recent, None),
             (4, "four", "pkg-four", "기존 문제", json.dumps({"time_limit_ms": 1000, "memory_limit_mb": 128}),
              "{}", "approved", ancient, None),
+            (10, "ten", "pkg-ten", "정렬 큰 번호", json.dumps(document), json.dumps(judge), "approved", ancient, ancient),
         ])
         submissions = [
             (1, "alice", "accepted", recent), (1, "alice", "accepted", recent), (1, "alice", "wrong_answer", recent),
@@ -109,6 +110,18 @@ def test_public_catalog_counts_people_separately_and_ranks_only_judged_public_ac
     assert data["popular_workbooks"][0]["problem_count"] == 1
     assert "secret-" not in response.text and "비공개" not in response.text
     assert client.get("/api/discovery?days=1").json()["popular_problems"] == []
+    numbered = client.get("/api/problems").json()
+    assert numbered["total"] == 4
+    assert [row["id"] for row in numbered["items"]] == ["1", "2", "4", "10"]
+    assert all("recent_submission_count" not in row for row in numbered["items"])
+    assert [row["id"] for row in client.get("/api/problems", params={"sort": "number"}).json()["items"]] == ["1", "2", "4", "10"]
+    page = client.get("/api/problems", params={"limit": 2, "offset": 1}).json()
+    assert page["total"] == 4 and [row["id"] for row in page["items"]] == ["2", "4"]
+    assert [row["id"] for row in client.get("/api/problems", params={"q": "정렬"}).json()["items"]] == ["1", "10"]
+    assert [row["id"] for row in client.get("/api/problems", params={"q": "10"}).json()["items"]] == ["10"]
+    assert client.get("/api/problems", params={"q": "3"}).json() == {"items": [], "total": 0}
+    latest = client.get("/api/problems", params={"sort": "latest"}).json()
+    assert [row["id"] for row in latest["items"]] == ["1", "2", "10", "4"]
     catalog = client.get("/api/problems", params={"sort": "most_missed", "limit": 1, "offset": 1}).json()
-    assert catalog["total"] == 3 and catalog["items"][0]["id"] == "1"
+    assert catalog["total"] == 4 and catalog["items"][0]["id"] == "1"
     assert client.get("/api/problems", params={"sort": "popular", "q": "4"}).json()["items"][0]["id"] == "4"

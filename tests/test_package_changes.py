@@ -140,6 +140,30 @@ def test_replacement_addition_deletion_and_judge_changes_are_synchronized(contex
     assert tests["3"]["answer_sha"] == sha(b"20\n")
 
 
+@pytest.mark.parametrize("time_ms,memory_mb", [(250, 4), (15000, 4), (15000, 1024)])
+def test_editor_base_limit_edits_roundtrip_without_rounding(context, time_ms, memory_mb):
+    revision, _ = native(context, snapshot=True)
+    output = context / "limits.zip"
+    changes.build_candidate_package(output, revision,
+        changes={"time_limit_ms": time_ms, "memory_limit_mb": memory_mb}, uploaded_files={})
+    manifest, saved = read(output)
+    for field, expected in (("time_limit_ms", time_ms), ("memory_limit_mb", memory_mb)):
+        assert manifest["problem"][field] == saved["document"]["info"][field] == expected
+
+
+@pytest.mark.parametrize("change", [{"time_limit_ms": 99}, {"time_limit_ms": 15001},
+    {"memory_limit_mb": 3}, {"memory_limit_mb": 1025},
+    {"language_resource_limits": {"cpp17": {"time_limit_ms": 15000}}},
+    {"language_resource_limits": {"cpp17": {"memory_limit_mb": 4}}}])
+def test_limit_expansion_keeps_invalid_base_and_language_limits_rejected(context, change):
+    revision, _ = native(context, snapshot=True)
+    output = context / "out.zip"
+    output.write_bytes(b"existing")
+    with pytest.raises(ValueError):
+        changes.build_candidate_package(output, revision, changes=change, uploaded_files={})
+    assert output.read_bytes() == b"existing"
+
+
 @pytest.mark.parametrize("change", [{"unsupported": True}, {"testcases": {"delete": [1, 2]}},
     {"testcases": {"delete": [99]}}, {"testcases": {"replace": [{"index": 1, "input_slot": "missing"}]}},
     {"languages": []}, {"time_limit_ms": True}, {"language_resource_limits": {"cpp17": {"extra": 1}}}])

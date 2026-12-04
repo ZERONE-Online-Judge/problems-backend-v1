@@ -389,7 +389,7 @@ def _build_candidate_package(destination: Path, revision: dict, *, changes: dict
                                                for code, item in document.get("translations", {}).items()})
         for key in ("time_limit_ms", "memory_limit_mb"):
             if key in changes:
-                problem[key] = integer(changes[key], 100 if key == "time_limit_ms" else 16, 10000 if key == "time_limit_ms" else 1024)
+                problem[key] = integer(changes[key], 100 if key == "time_limit_ms" else 4, 15000 if key == "time_limit_ms" else 1024)
         if "languages" in changes:
             value = changes["languages"]
             if not isinstance(value, list) or not value or any(not isinstance(v, str) for v in value) or len(set(value)) != len(value) or any(v not in LANGUAGES for v in value):

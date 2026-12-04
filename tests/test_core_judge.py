@@ -1,3 +1,4 @@
+from problems_service.judge_catalog import CATALOG_ID, CATALOG_DIGEST
 import hashlib
 import json
 import time
@@ -170,7 +171,7 @@ def test_legacy_run_receipt_still_polls_original_backend(configured, monkeypatch
 
     monkeypatch.setattr(upstream, "request", legacy)
     assert submissions.request_run(
-        {"id": uuid4().hex, "run_id": run_id, "account_id": "owner"}, {},
+        {"id": uuid4().hex, "run_id": run_id, "account_id": "owner", "language":"python311", "language_catalog":CATALOG_ID, "language_catalog_digest":CATALOG_DIGEST}, {},
     ) == {"id": run_id, "status": "judging"}
 
 

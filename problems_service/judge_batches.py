@@ -1,3 +1,4 @@
+from .submission_catalog import require_current as require_current_catalog, wire as assignment_profile
 """Editor-compatible bounded snapshots and complete-suite result reduction.
 
 The package is immutable. A persisted batch contains original testcase indexes;
@@ -77,6 +78,7 @@ def plan(job, spec):
 
 
 def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None):
+    require_current_catalog(job)
     document = json.loads(job["document"])
     code = job["source_code"].encode()
     if len(code) > MAX_SOURCE_BYTES:
@@ -89,7 +91,7 @@ def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None):
     subset = {**spec, "testcases": cases}
     paths = data_paths(subset)
     manifest = {
-        "format": "zoj-editor-judge-v1", "operation_id": operation_id or job.get("execution_id") or job["id"],
+        "format": "zoj-editor-judge-v1", **assignment_profile(job["language"]), "operation_id": operation_id or job.get("execution_id") or job["id"],
         "project_id": hashlib.sha256(("problems:" + str(job["problem_id"])).encode()).hexdigest()[:32],
         "context_hash": job["digest"],
         "source": {"name": SOURCE_NAMES[job["language"]], "language": job["language"], "sha256": code_sha},

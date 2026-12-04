@@ -133,7 +133,7 @@ def test_unavailable_problem_does_not_change_workbook_or_leak_after_unpublished(
 
     init_db()
     migrated = client.get(path).json()
-    assert migrated["problems"][0]["revision"] == 1
+    assert migrated["problems"][0]["revision"] == 2
     assert migrated["problems"][0]["revision_id"] is not None
     for item in (migrated, guest):
         for problem in item["problems"]:

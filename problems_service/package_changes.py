@@ -23,12 +23,26 @@ MAX_FILE = 128 * 1024**2
 MAX_MANIFEST = 8 * 1024**2
 MAX_ENTRIES = 20_000
 CHUNK = 1024**2
-LANGUAGES = {"cpp17", "c99", "python311", "python313", "pypy3", "java8", "kotlin"}
+from .judge_catalog import ACTIVE_LANGUAGES, PROFILES, CATALOG_ID, CATALOG_DIGEST, canonical_language, migrate_languages, migrate_limit_keys
+LANGUAGES = set(ACTIVE_LANGUAGES)
 FIELDS = {"time_limit_ms", "memory_limit_mb", "languages", "language_resource_limits", "subtasks", "testcases"}
 RESERVED = {"testlib.h", "editor.json", "problem.xml", "TESTLIB-LICENSE", "program", "editor-project.json",
             *("std-" + name + ".cpp" for name in ("wcmp", "fcmp", "ncmp", "rcmp4", "rcmp6", "rcmp9"))}
 META = re.compile(r"^\s*<!--ZOJ_META:(.*?)-->\s*", re.S)
 ASSET = re.compile(r"asset://(asset-\d+)")
+
+
+def inferred_source_language(name):
+    # An extension identifies a family, never a precise version. Preserve the
+    # established family defaults and read their extensions from the catalog.
+    families = ("c99", "cpp17", "python311", "java8", "kotlin", "javascript",
+                "typescript", "csharp", "go", "rust2024")
+    extensions = {PROFILES[language]["sourceExtension"]: language for language in families}
+    extensions.update({".cpp": "cpp17", ".cxx": "cpp17", ".c++": "cpp17"})
+    extension = Path(name).suffix
+    if extension == ".C":
+        return "cpp17"
+    return extensions.get(extension.lower(), "text")
 
 
 def encoded(value):
@@ -151,8 +165,14 @@ def editor_snapshot(manifest, old, payloads, number):
     doc["info"].update(name=problem["title"], time_limit_ms=problem["time_limit_ms"], memory_limit_mb=problem["memory_limit_mb"])
     doc["info"]["points_enabled"] = any(item.get("subtasks") for item in manifest["testcase_sets"])
     doc["info"]["checker_percent"] = False
-    doc["language_resource_limits"] = {("python3" if key in {"python311", "python313"} else key): value
-                                        for key, value in problem.get("language_resource_limits", {}).items()}
+    doc["catalog_id"], doc["catalog_digest"] = CATALOG_ID, CATALOG_DIGEST
+    doc["language_resource_limits"] = migrate_limit_keys(problem.get("language_resource_limits", {}))
+    for section in ("files", "solutions"):
+        for source in doc[section].values():
+            source["language"] = canonical_language(source["language"])
+            policy = source.get("resource_policy")
+            if isinstance(policy, dict) and isinstance(policy.get("languages"), list):
+                policy["languages"] = migrate_languages(policy["languages"])
     by_sha = {item["sha256"]: item for item in payloads.values()}
     for field in ("files", "solutions"):
         if any(item.get("sha256") not in by_sha for item in doc[field].values()):
@@ -162,9 +182,17 @@ def editor_snapshot(manifest, old, payloads, number):
     def source_file(asset, kind, *, solution=False):
         payload = payloads[asset["file"]]
         target = doc["solutions" if solution else "files"]
-        known = next((name for name, item in target.items() if item["sha256"] == payload["sha256"]
-                      and (solution or item["kind"] == kind)), None)
+        language = canonical_language(asset.get("source_language"))
+        if language and language not in ACTIVE_LANGUAGES and language != "text":
+            raise ValueError("Editor에서 지원하는 소스 언어를 명시해 주세요.")
+        matching = [name for name,item in target.items() if item["sha256"] == payload["sha256"]
+                    and (solution or item["kind"] == kind)]
+        original_name = asset["original_filename"]
+        known = original_name if original_name in matching else next((name for name in matching
+                    if not language or target[name]["language"] == language), None)
         if known:
+            if language:
+                target[known]["language"] = language
             return known
         raw = asset["original_filename"]
         if kind == "resource" and (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", raw) or ".." in raw):
@@ -173,8 +201,7 @@ def editor_snapshot(manifest, old, payloads, number):
         while name in used:
             name = "imported_" + str(len(used) + 1) + "_" + hashlib.sha256(name.encode()).hexdigest()[:8] + Path(raw).suffix[:12]
         used.add(name)
-        language = {"python311": "python3", "python313": "python3"}.get(asset.get("source_language"), asset.get("source_language"))
-        language = language or {".cpp": "cpp17", ".c": "c99", ".py": "python3", ".java": "java8", ".kt": "kotlin"}.get(Path(name).suffix, "text")
+        language = language or inferred_source_language(name)
         item = {"name": name, "kind": kind, "language": language, "sha256": payload["sha256"], "size": payload["size"]}
         if solution:
             item["tag"] = "MA" if asset["category"] == "package-files/main-solution" else {

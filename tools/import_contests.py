@@ -23,6 +23,7 @@ from problems_service import core_judge, publications, sso, workbooks
 from problems_service.auth import ProblemsUser
 from problems_service.config import settings
 from problems_service.db import connect, now
+from problems_service.judge_catalog import LEGACY_LANGUAGES
 
 AUTHORIZED = {
     "33c0009c-9219-4bb8-93ad-0b7dd092fe70": "2026 HEPC",
@@ -63,7 +64,7 @@ class SourceProblem(Strict):
     package_path: Path
     package_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     source_url: str
-    expected_languages: list[str] = Field(min_length=1, max_length=7)
+    expected_languages: list[str] = Field(min_length=1, max_length=len(LEGACY_LANGUAGES))
     expected_score_mode: str = Field(pattern=r"^(icpc|ioi)$")
     expected_testcases: StrictInt = Field(ge=1, le=1000)
     division_id: UUID | None = None

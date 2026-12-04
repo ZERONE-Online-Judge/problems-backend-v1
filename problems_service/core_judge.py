@@ -73,7 +73,8 @@ def validate_package(package: BinaryIO):
     value = request("/package/validate", "POST", timeout=300, inbound=package)
     if not isinstance(value.get("document"), dict) or not isinstance(value.get("judge"), dict):
         raise upstream_failure()
-    return value
+    from .catalog_migration import normalize_spec
+    return normalize_spec(value)
 
 
 def normalize_run(run: dict, submission_id: str, fetch_result: Callable[[], dict]):

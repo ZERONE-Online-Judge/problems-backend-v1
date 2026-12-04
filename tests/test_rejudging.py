@@ -153,8 +153,9 @@ def test_active_target_index_migration_preserves_a_queued_execution(completed):
     with connect() as db:
         assert db.execute("SELECT target_revision_id FROM rejudge_items").fetchone()[0]==target["id"]
         assert db.execute("SELECT count(*) FROM submission_attempts").fetchone()[0]==1
-        revisions.update_statement(db,1,expected_revision=2,changes={"statement":"Newer"},actor="m",reason="r")
-    newer=enqueue(expected=3)
+        current = revisions.ensure_current_revision(db,1)["number"]
+        revisions.update_statement(db,1,expected_revision=current,changes={"statement":"Newer"},actor="m",reason="r")
+    newer=enqueue(expected=current+1)
     with connect() as db:
         assert rejudging.receipt(db,newer)["total"]==1
         assert db.execute("PRAGMA foreign_key_check").fetchall()==[]

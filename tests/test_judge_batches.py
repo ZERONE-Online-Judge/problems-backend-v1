@@ -1,3 +1,4 @@
+from problems_service.judge_catalog import CATALOG_ID, CATALOG_DIGEST
 import asyncio
 import hashlib
 import json
@@ -39,7 +40,7 @@ def suite(monkeypatch, tmp_path):
             cases.append(case)
     spec = {"testcases": cases, "resources": [], "language_resource_limits": {}, "subtasks": []}
     document = {"time_limit_ms": 1000, "memory_limit_mb": 64}
-    job = {"id": uuid4().hex, "problem_id": 1, "account_id": str(uuid4()), "language": "python311",
+    job = {"language_catalog": CATALOG_ID, "language_catalog_digest": CATALOG_DIGEST, "id": uuid4().hex, "problem_id": 1, "account_id": str(uuid4()), "language": "python311",
            "digest": digest, "source_code": "print(1)", "document": json.dumps(document)}
     with connect() as db:
         db.execute("""INSERT INTO publications(id,source_kind,source_id,source_revision,digest,author_id,

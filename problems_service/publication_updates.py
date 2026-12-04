@@ -154,6 +154,8 @@ def prepare_update(path, digest, source_id, source_revision, author, target, exp
             raise HTTPException(409, "공개 문제가 변경되었습니다. 현재 버전을 다시 확인해 주세요.")
     with path.open("rb") as package:
         validated = core_judge.validate_package(package)
+        from .catalog_migration import normalize_spec
+        validated = normalize_spec(validated)
     # Uploading and validation can take minutes. Do not retain an operator's
     # old grants or suspension state from before the upload.
     access = author_access(author)

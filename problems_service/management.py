@@ -432,6 +432,8 @@ def process_validation():
             raise ValueError("전송한 ZIP의 무결성을 확인할 수 없습니다.")
         with candidate.open("rb") as source:
             validated = core_judge.validate_package(source)
+            from .catalog_migration import normalize_spec
+            validated = normalize_spec(validated)
         before, after = json.loads(revision["document"]), validated["document"]
         from .publication_updates import change_diff
         content_changed = (not row["preserve_statement"] and

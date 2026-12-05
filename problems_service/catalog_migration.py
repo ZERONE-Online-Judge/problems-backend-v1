@@ -4,6 +4,48 @@ import json
 from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, ACTIVE_LANGUAGES, canonical_language, migrate_languages, migrate_limit_keys, runtime_profile_id
 
 
+LEGACY_DEFAULT_LANGUAGES = frozenset(("cpp17", "python311", "java8", "c99", "pypy3", "kotlin"))
+
+
+def _legacy_defaults(value):
+    return (isinstance(value, list) and len(value) == len(LEGACY_DEFAULT_LANGUAGES)
+            and all(isinstance(item, str) for item in value)
+            and frozenset(value) == LEGACY_DEFAULT_LANGUAGES)
+
+
+def inherited_contest_default(db, publication, current, spec):
+    """Recognize the old import default, never an authored language restriction.
+
+    The first catalog migration stamped imported default-six lists as current.
+    Only its unchanged, two-revision import chain qualifies for this repair.
+    Explicit subsets, resource overrides and all manager edits remain intact.
+    """
+    document, judge = spec["document"], spec["judge"]
+    if (publication["source_kind"] != "contest" or current["actor"] != "system:catalog"
+            or current["number"] != 2 or not _legacy_defaults(document.get("languages"))
+            or document.get("catalog_digest") != CATALOG_DIGEST
+            or judge.get("language_resource_limits") != {}):
+        return False
+    imported = document.get("contest_import")
+    source = json.loads(current["source"]).get("package_source", {})
+    sources = imported.get("sources") if isinstance(imported, dict) else None
+    if (not isinstance(sources, list) or not sources
+            or any(not isinstance(item, dict) or not _legacy_defaults(item.get("expected_languages")) for item in sources)
+            or not isinstance(source, dict) or source.get("catalog_migrated_from") != "legacy-v1"):
+        return False
+    if db.execute("SELECT 1 FROM problem_revision_audit WHERE problem_id=? LIMIT 1",
+                  (publication["id"],)).fetchone():
+        return False
+    history = db.execute("SELECT number,document,judge_spec FROM problem_revisions WHERE problem_id=? ORDER BY number",
+                         (publication["id"],)).fetchall()
+    if len(history) != 2 or history[0]["number"] != 1:
+        return False
+    baseline, baseline_judge = json.loads(history[0]["document"]), json.loads(history[0]["judge_spec"])
+    return (_legacy_defaults(baseline.get("languages"))
+            and not baseline.get("catalog_id")
+            and baseline_judge.get("language_resource_limits") == {})
+
+
 def normalize_spec(value):
     result = deepcopy(value)
     document, judge = result["document"], result["judge"]
@@ -31,6 +73,14 @@ def migrate_publications(db):
         current = revisions.ensure_current_revision(db, publication["id"])
         original = {"document": json.loads(current["document"]), "judge": json.loads(current["judge_spec"])}
         migrated = normalize_spec(original)
+        if inherited_contest_default(db, publication, current, original):
+            migrated["document"]["languages"] = list(ACTIVE_LANGUAGES)
+            revisions._publish(db, publication, current, title=current["title"],
+                document=migrated["document"], judge_spec=migrated["judge"],
+                digest=current["digest"], asset_digest=current["asset_digest"],
+                actor="system:catalog-defaults", reason="문제집 기본 제출 언어 확장 · " + CATALOG_ID,
+                source={"default_languages_expanded_from": original["document"]["languages"]})
+            continue
         if migrated == original:
             continue
         revision = revisions._insert(db, publication, number=current["number"] + 1,

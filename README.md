@@ -91,7 +91,31 @@ python -m uvicorn problems_service.main:app --env-file .env --host 0.0.0.0 --por
 - 정답 비교기를 포함한 표준 입출력 문제를 지원합니다. 활성 테스트는 문제당 최대 1,000개이며 서브태스크 점수는 테스트 판정으로 계산합니다.
 - Core에서 검증한 새 패키지는 언어별 기본 시간·메모리 제한과 자동 보정 적용 여부를 제공합니다. 기존 패키지는 저장된 명시 설정만 제공합니다.
 - 제출과 결과는 Problems DB에 기록합니다. 채점기에 일시적으로 연결할 수 없으면 Problems 대기열에서 재시도합니다.
-- 공개 문제의 전체 제출 현황은 `GET /api/public/submissions`에서 조회합니다. `problem_id`, `submission_id`, `handle`, `language`, `status` 필터와 `limit`·`offset`을 지원합니다. 제출 당시 공개 아이디와 판정·시간·메모리를 보여줍니다. 제출 코드는 해당 제출자의 상세 화면에서 볼 수 있습니다.
+- 제출 번호 `submission_number`는 각 문제에서 1부터 증가합니다. 기존 기록은
+  최초 도입 시 `created_at`, 내부 ID 순으로 부여합니다. 별도 `submission_sharing`과
+  문제별 고수위 counter에 저장하므로 이전 환경의 원본 제출·판정은 수정하지 않고,
+  제출 삭제나 서비스 재시작 후에도 이미 부여한 번호를 재사용하지 않습니다.
+- `POST /api/problems/{id}/submissions`의 `code_public`은 명시적인 boolean이며 기본은
+  비공개입니다. 이전 제출도 모두 비공개로 시작합니다. 코드 열람은 본인, 실제
+  `problems.judge.view` 권한이 있는 운영자, 또는 해당 문제를 정답/만점으로 푼
+  계정이 공개 제출을 읽을 때만 허용합니다. 만점은 각 제출의 고정 리비전 기준으로
+  판단하며 시스템 오류·컴파일 오류나 진행 중 점수로 열람 권한을 얻지 않습니다.
+- 공개 문제의 전체 제출 메타데이터는 `GET /api/public/submissions`에서 조회합니다.
+  `problem_id`, `submission_id`, `submission_number`, `handle`, `language`, `status` 필터와
+  `limit`·`offset`을 지원합니다. `submission_id`는 기존 내부 UUID 또는 표시 번호를
+  받으며, 표시 번호만 지정하면 여러 문제의 같은 번호가 나올 수 있습니다.
+- 문제 안의 제출 목록 `GET /api/problems/{id}/submissions`는 로그인이 필요합니다.
+  `scope=mine|all`, 아이디·언어·결과·표시 번호와 페이지 필터를 지원합니다.
+  목록은 소스·테스트 수량·채점 증거를 포함하지 않고 공개 여부와
+  `is_own`, `can_view_source`, `source_access_reason`을 반환합니다.
+  `GET /api/submissions/{id}`는 매 요청마다 열람 권한을 확인하며 권한 없으면 403,
+  없는 제출이면 404를 반환합니다. 타인에게 원본 컴파일 로그나 과거 판정 이력은
+  전달하지 않습니다. 로그인한 응답과 코드에는 `private, no-store`를 적용합니다.
+- 문제 목록·상세·탐색·문제셋의 문제에는 선택적 사용자 인증으로
+  `my_status`(미제출·진행 중·오답·정답), `has_solved`, `my_score`를 제공합니다.
+  과거 최고 점수의 분모 `my_score_max`와 현재 문제의 총점 `max_score`를 구분하여
+  리비전 변경으로 과거 점수를 재계산하지 않습니다. 익명 응답의 `my_status`는
+  null이며 잘못된 사용자 토큰을 조용히 익명으로 전환하지 않습니다.
 - 채점 시작 예상 시간은 Core의 현재 대기열 순서와 가용 슬롯, 최근 30분 동안 측정한 실행 시간으로 계산합니다. 연결 불가, 배정 일시 정지, 데이터 부족 상태에서는 예상 시간 없이 현재 상태를 표시합니다.
 
 ## 문제 탐색과 그룹

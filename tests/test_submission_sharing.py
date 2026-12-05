@@ -1,0 +1,324 @@
+"""Source access, local numbering and per-user catalog state boundaries."""
+import concurrent.futures
+import hashlib
+import json
+import sqlite3
+from uuid import uuid4
+
+from fastapi import HTTPException, Request
+from fastapi.testclient import TestClient
+import pytest
+
+from problems_service import auth, judge_status, revisions, submission_sharing, submissions
+from problems_service.config import settings
+from problems_service.db import connect, init_db, now
+from problems_service.main import app
+from test_revisions import problem
+
+
+@pytest.fixture
+def sharing(problem, monkeypatch):
+    users = {
+        key: auth.ProblemsUser(account_id=key,handle=key)
+        for key in ('author','reader','other','manager','content_manager')
+    }
+    users['manager'] = users['manager'].model_copy(update={
+        'can_access_admin':True,'permissions':['problems.judge.view']})
+    users['content_manager'] = users['content_manager'].model_copy(update={
+        'can_access_admin':True,'permissions':['problems.content.view']})
+    def identify(request: Request):
+        value = users.get(request.headers.get('authorization','').removeprefix('Bearer '))
+        if value is None:
+            raise HTTPException(401,'로그인이 필요합니다.')
+        return value
+    def optional(request: Request):
+        return identify(request) if request.headers.get('authorization') else None
+    monkeypatch.setitem(app.dependency_overrides,auth.require_problems_user,identify)
+    monkeypatch.setitem(app.dependency_overrides,auth.optional_problems_user,optional)
+    monkeypatch.setitem(app.dependency_overrides,auth.fetch_identity,identify)
+    monkeypatch.setattr(judge_status,'snapshot',lambda:None)
+    return TestClient(app),users
+
+
+def headers(user):
+    return {'Authorization':'Bearer '+user}
+
+
+def create(browser, user='author', *, public=False, problem_id=1, source='print("private-source-marker")'):
+    response = browser.post(f'/api/problems/{problem_id}/submissions',headers=headers(user),json={
+        'language':'python311','source_code':source,'code_public':public})
+    assert response.status_code==202,response.text
+    return response.json()
+
+
+def finish(identifier, status='accepted', score=100):
+    with connect() as db:
+        db.execute('UPDATE submissions SET status=?,score=?,updated_at=? WHERE id=?',
+                   (status,score,now(),identifier))
+
+
+def another_problem(identifier=2):
+    with connect() as db:
+        row = dict(db.execute('SELECT * FROM publications WHERE id=1').fetchone())
+        row.update(id=identifier,source_id='fixture-'+str(identifier),current_revision_id=None,
+                   revision_number=None,revision_created_at=None)
+        columns = ','.join(row)
+        db.execute(f'INSERT INTO publications({columns}) VALUES({",".join("?" for _ in row)})',tuple(row.values()))
+
+
+def test_private_by_default_and_boolean_option_is_explicit(sharing):
+    browser,_ = sharing
+    result = browser.post('/api/problems/1/submissions',headers=headers('author'),json={
+        'language':'python311','source_code':'print(1)'})
+    assert result.status_code==202
+    assert result.json()['code_public'] is False and result.json()['submission_number']==1
+    assert result.json()['can_view_source'] is True and result.json()['source_access_reason']=='owner'
+    for value in ('true','false',1,None,[]):
+        rejected = browser.post('/api/problems/1/submissions',headers=headers('author'),json={
+            'language':'python311','source_code':'print(1)','code_public':value})
+        assert rejected.status_code==422
+    public = create(browser,public=True)
+    assert public['code_public'] is True and public['submission_number']==2
+
+
+def test_public_code_needs_a_solved_requester_and_private_code_remains_private(sharing):
+    browser,_ = sharing
+    public = create(browser,public=True)
+    private = create(browser)
+    assert browser.get('/api/submissions/'+public['id']).status_code==401
+    for identifier in (public['id'],private['id']):
+        blocked = browser.get('/api/submissions/'+identifier,headers=headers('reader'))
+        assert blocked.status_code==403 and 'private-source-marker' not in blocked.text
+        assert 'no-store' in blocked.headers['cache-control']
+    own = browser.get('/api/submissions/'+private['id'],headers=headers('author'))
+    assert own.status_code==200 and own.json()['source_access_reason']=='owner'
+    assert 'private-source-marker' in own.json()['source_code']
+    solved = create(browser,'reader')
+    finish(solved['id'])
+    shared = browser.get('/api/submissions/'+public['id'],headers=headers('reader'))
+    assert shared.status_code==200 and shared.json()['source_access_reason']=='public'
+    assert shared.json()['can_view_source'] is True and shared.json()['is_own'] is False
+    assert shared.json()['previous_results']==[] and shared.json()['message'] is None
+    assert browser.get('/api/submissions/'+private['id'],headers=headers('reader')).status_code==403
+    assert browser.get('/api/submissions/'+'0'*32,headers=headers('reader')).status_code==404
+
+
+def test_winning_another_problem_or_partial_or_untrusted_result_does_not_unlock(sharing):
+    browser,_ = sharing
+    public = create(browser,public=True)
+    another_problem()
+    other = create(browser,'reader',problem_id=2)
+    finish(other['id'])
+    attempt = create(browser,'reader')
+    for status,score in (('wrong_answer',80),('system_error',100),('compile_error',100),('judging',100)):
+        finish(attempt['id'],status,score)
+        assert browser.get('/api/submissions/'+public['id'],headers=headers('reader')).status_code==403
+    # IOI full score may coexist with an unscored testcase's non-AC verdict.
+    finish(attempt['id'],'wrong_answer',100)
+    assert browser.get('/api/submissions/'+public['id'],headers=headers('reader')).status_code==200
+
+
+def test_source_access_uses_pinned_revision_points_not_current_problem_points(sharing):
+    browser,_ = sharing
+    public = create(browser,public=True)
+    solved = create(browser,'reader')
+    finish(solved['id'],'wrong_answer',100)
+    with connect() as db:
+        before = revisions.ensure_current_revision(db,1)
+        spec = json.loads(before['judge_spec'])
+        spec['subtasks'][0]['points']=200
+        revisions._publish(db,dict(db.execute('SELECT * FROM publications WHERE id=1').fetchone()),before,
+            title=before['title'],document=json.loads(before['document']),judge_spec=spec,digest=before['digest'],
+            asset_digest=before['asset_digest'],actor='manager',reason='Fixture scoring revision',source={})
+    assert browser.get('/api/submissions/'+public['id'],headers=headers('reader')).status_code==200
+    item = browser.get('/api/problems/1',headers=headers('reader')).json()
+    assert item['my_status']=='accepted' and item['my_score']==100 and item['my_score_max']==100 and item['max_score']==200
+
+
+def test_only_explicit_live_judge_view_management_permission_bypasses_code_privacy(sharing,monkeypatch):
+    browser,_ = sharing
+    private = create(browser)
+    allowed = browser.get('/api/submissions/'+private['id'],headers=headers('manager'))
+    assert allowed.status_code==200 and allowed.json()['source_access_reason']=='operator'
+    assert browser.get('/api/submissions/'+private['id'],headers=headers('content_manager')).status_code==403
+    # Exercise actual token introspection so a revoked grant cannot survive a
+    # previously successful request or a caller-supplied identity header.
+    monkeypatch.delitem(app.dependency_overrides,auth.require_problems_user)
+    monkeypatch.delitem(app.dependency_overrides,auth.fetch_identity)
+    monkeypatch.setattr(auth.sso,'enabled',lambda:True)
+    grants = ['problems.judge.view']
+    calls = []
+    def identity(action,body):
+        calls.append((action,body))
+        return {'account_id':'manager','handle':'manager','can_access_admin':True,
+                'permissions':list(grants),'is_service_master':True}
+    monkeypatch.setattr(auth.sso,'call',identity)
+    assert browser.get('/api/submissions/'+private['id'],headers=headers('manager')).status_code==200
+    grants.clear()
+    denied = browser.get('/api/submissions/'+private['id'],headers={**headers('manager'),
+        'X-Core-Admin-Actor':'manager','X-Core-Admin-Session':'forged','X-Permissions':'problems.judge.view'})
+    assert denied.status_code==403
+    assert len(calls)==2 and all(action=='access-token/introspect'for action,_ in calls)
+
+
+def test_problem_feeds_are_authenticated_scoped_paginated_and_never_contain_source(sharing):
+    browser,_ = sharing
+    another_problem()
+    a = create(browser,public=True)
+    b = create(browser,'reader')
+    c = create(browser)
+    create(browser,'other',problem_id=2)
+    assert browser.get('/api/problems/1/submissions').status_code==401
+    all_rows = browser.get('/api/problems/1/submissions?scope=all&limit=2',headers=headers('reader'))
+    assert all_rows.status_code==200,all_rows.text
+    assert all_rows.json()['total']==3
+    items = all_rows.json()['items']
+    assert [row['submission_number']for row in items]==[3,2]
+    assert [row['is_own']for row in items]==[False,True]
+    assert all(row['problem_id']=='1'for row in items)
+    assert items[1]['can_view_source'] is True
+    remaining = browser.get('/api/problems/1/submissions?offset=2&limit=2',headers=headers('reader')).json()
+    assert [row['id']for row in remaining['items']]==[a['id']]
+    assert remaining['items'][0]['source_access_reason']=='solve_required'
+    mine = browser.get('/api/problems/1/submissions?scope=mine',headers=headers('reader')).json()
+    assert [row['id']for row in mine['items']]==[b['id']]
+    assert browser.get('/api/problems/1/submissions?scope=mine&handle=author',headers=headers('reader')).json()['total']==0
+    filtered = browser.get('/api/problems/1/submissions?handle=author&language=python311&status=waiting',headers=headers('reader')).json()
+    assert {row['id']for row in filtered['items']}=={a['id'],c['id']}
+    for response in (all_rows,browser.get('/api/submissions',headers=headers('reader')),browser.get('/api/public/submissions')):
+        assert 'source_code' not in response.text and 'private-source-marker' not in response.text
+        assert 'account_id' not in response.text and 'testcase_results' not in response.text
+    assert 'private, no-store'==all_rows.headers['cache-control']
+    for suffix in ('scope=invalid','offset=-1','limit=101','status=anything','language=anything'):
+        assert browser.get('/api/problems/1/submissions?'+suffix,headers=headers('reader')).status_code==422
+
+
+def test_public_feed_has_source_availability_but_never_the_source(sharing):
+    browser,_ = sharing
+    public = create(browser,public=True)
+    own = create(browser,'reader')
+    finish(own['id'])
+    anonymous = browser.get('/api/public/submissions').json()['items']
+    assert all(row['can_view_source'] is False and row['source_access_reason']=='sign_in_required'for row in anonymous)
+    signed = browser.get('/api/public/submissions',headers=headers('reader'))
+    shared = next(row for row in signed.json()['items']if row['id']==public['id'])
+    assert shared['code_public'] and shared['can_view_source'] and not shared['is_own']
+    assert 'source_code' not in signed.text and 'private-source-marker' not in signed.text
+    assert signed.headers['cache-control']=='private, no-store'
+
+
+def test_catalog_progress_is_per_account_and_pending_does_not_look_wrong(sharing):
+    browser,_ = sharing
+    assert browser.get('/api/problems/1').json()['my_status'] is None
+    assert browser.get('/api/problems/1',headers=headers('invalid-token')).status_code==401
+    assert browser.get('/api/problems/1',headers=headers('author')).json()['my_status']=='unsubmitted'
+    attempt = create(browser)
+    assert browser.get('/api/problems/1',headers=headers('author')).json()['my_status']=='pending'
+    finish(attempt['id'],'wrong_answer',70)
+    own = browser.get('/api/problems/1',headers=headers('author'))
+    assert own.json()['my_status']=='wrong_answer' and own.json()['my_score']==70
+    assert own.headers['cache-control']=='private, no-store'
+    other = browser.get('/api/problems/1',headers=headers('reader'))
+    assert other.json()['my_status']=='unsubmitted' and other.json()['my_score'] is None
+    listed = browser.get('/api/problems',headers=headers('author')).json()['items'][0]
+    discovered = browser.get('/api/discovery',headers=headers('author')).json()['latest_problems'][0]
+    assert listed['my_status']==discovered['my_status']=='wrong_answer'
+    finish(attempt['id'])
+    assert browser.get('/api/problems/1',headers=headers('author')).json()['has_solved'] is True
+    assert browser.get('/api/problems/1').json()['my_status'] is None
+
+
+def test_concurrent_submissions_get_a_problem_local_contiguous_sequence(sharing):
+    _,_users = sharing
+    another_problem()
+    def one(index):
+        with connect() as db:
+            return submissions.submit(1 if index%2 else 2,submissions.Source(language='python311',source_code='print(1)'),db,
+                auth.ProblemsUser(account_id=str(uuid4()),handle='concurrent'))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8)as pool:
+        rows = list(pool.map(one,range(32)))
+    for problem_id in ('1','2'):
+        selected = [row['submission_number']for row in rows if row['problem_id']==problem_id]
+        assert sorted(selected)==list(range(1,17))
+    with connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM submissions').fetchone()[0]==32
+        assert db.execute('SELECT COUNT(*) FROM submission_sharing').fetchone()[0]==32
+
+
+def test_number_is_not_recycled_after_deletion_or_restart(sharing):
+    browser,_ = sharing
+    first,second = create(browser),create(browser)
+    with connect() as db:
+        db.execute('DELETE FROM submissions WHERE id=?',(second['id'],))
+    init_db()
+    third = create(browser)
+    assert [first['submission_number'],second['submission_number'],third['submission_number']]==[1,2,3]
+    with connect() as db:
+        with pytest.raises(sqlite3.IntegrityError,match='immutable'):
+            db.execute('UPDATE submission_sharing SET submission_number=20 WHERE submission_id=?',(first['id'],))
+        with pytest.raises(sqlite3.IntegrityError,match='cannot move'):
+            db.execute('UPDATE submissions SET id=? WHERE id=?',(uuid4().hex,first['id']))
+        with pytest.raises(sqlite3.IntegrityError,match='cannot decrease'):
+            db.execute('UPDATE problem_submission_counters SET next_number=1 WHERE problem_id=1')
+
+
+def test_metadata_backfill_is_deterministic_private_and_preserves_legacy_receipts(sharing):
+    _,_users = sharing
+    another_problem()
+    stamp = '2026-11-01T00:00:00+00:00'
+    with connect() as db:
+        revisions.ensure_current_revision(db,1)
+        revisions.ensure_current_revision(db,2)
+        db.execute('DROP TRIGGER assign_problem_submission_number')
+        db.execute('DROP TRIGGER submission_sharing_identity_insert')
+        db.execute('DROP TRIGGER submission_sharing_number_immutable')
+        db.execute('DROP TABLE submission_sharing')
+        db.execute('DROP TABLE problem_submission_counters')
+        for identifier,pid in [('c'*32,1),('a'*32,1),('b'*32,2)]:
+            revision = db.execute('SELECT current_revision_id FROM publications WHERE id=?',(pid,)).fetchone()[0]
+            db.execute('''INSERT INTO submissions(id,problem_id,account_id,language,source_code,status,
+                language_catalog,language_catalog_digest,created_at,updated_at,problem_revision_id)
+                VALUES(?,?,?,'cpp17','legacy-source','accepted','legacy-v1',NULL,?,?,?)''',
+                (identifier,pid,'historic',stamp,stamp,revision))
+        before = [dict(row)for row in db.execute('SELECT * FROM submissions ORDER BY id')]
+    init_db()
+    init_db()
+    with connect() as db:
+        assert [dict(row)for row in db.execute('SELECT * FROM submissions ORDER BY id')]==before
+        values = [tuple(row)for row in db.execute('SELECT submission_id,problem_id,submission_number,code_public FROM submission_sharing ORDER BY problem_id,submission_number')]
+        assert values==[('a'*32,1,1,0),('c'*32,1,2,0),('b'*32,2,1,0)]
+        with pytest.raises(sqlite3.IntegrityError,match='legacy_submission_immutable'):
+            db.execute("UPDATE submissions SET source_code='changed' WHERE id=?",('a'*32,))
+
+
+def test_submission_number_filters_accept_human_numbers_without_replacing_internal_ids(sharing):
+    browser,_ = sharing
+    another_problem()
+    first = create(browser)
+    second = create(browser,'reader')
+    other = create(browser,'other',problem_id=2)
+    human = browser.get('/api/public/submissions?submission_id=1').json()
+    assert {row['id']for row in human['items']}=={first['id'],other['id']}
+    scoped = browser.get('/api/public/submissions?submission_number=1&problem_id=1').json()
+    assert [row['id']for row in scoped['items']]==[first['id']]
+    internal = browser.get('/api/public/submissions?submission_id='+second['id']).json()
+    assert [row['id']for row in internal['items']]==[second['id']]
+    scoped_private = browser.get('/api/problems/1/submissions?submission_number=2',headers=headers('reader')).json()
+    assert [row['id']for row in scoped_private['items']]==[second['id']]
+    assert browser.get('/api/public/submissions?submission_id=0').status_code==422
+    for query in ('submission_id=9223372036854775808','submission_id=99999999999999999999',
+                  'submission_number=9223372036854775808','submission_id=1&submission_number=2'):
+        assert browser.get('/api/public/submissions?'+query).status_code==422
+
+
+def test_an_unversioned_partial_verdict_cannot_borrow_the_current_full_score(sharing):
+    browser,_ = sharing
+    public = create(browser,public=True)
+    unknown = create(browser,'reader')
+    finish(unknown['id'],'wrong_answer',100)
+    with connect() as db:
+        db.execute('UPDATE submissions SET problem_revision_id=NULL WHERE id=?',(unknown['id'],))
+    assert browser.get('/api/submissions/'+public['id'],headers=headers('reader')).status_code==403
+    # A stored AC itself is trusted even if a historical revision is unknown.
+    finish(unknown['id'],'accepted',None)
+    assert browser.get('/api/submissions/'+public['id'],headers=headers('reader')).status_code==200

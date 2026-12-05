@@ -18,8 +18,8 @@ from fastapi import APIRouter, Depends, HTTPException, Path as RoutePath, Query,
 from pydantic import BaseModel, EmailStr, Field, TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from . import core_judge, revisions, sso, statistics, upstream
-from .auth import ProblemsUser, require_problems_user, require_reviewer
+from . import core_judge, revisions, sso, statistics, submission_sharing, upstream
+from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
 from .config import settings
 from .db import connect, get_db, now
 
@@ -317,7 +317,7 @@ def can_judge(row, spec, languages):
     )
 
 
-def view(row, *, full=False, review=False, stats=None):
+def view(row, *, full=False, review=False, stats=None, progress=None):
     document = json.loads(row["document"])
     spec = json.loads(row["judge_spec"])
     media = document.get("assets", {})
@@ -355,6 +355,9 @@ def view(row, *, full=False, review=False, stats=None):
         "source_kind": row["source_kind"] if row["source_kind"] in {"editor", "contest"} else None,
         "published_at": (row["reviewed_at"] or row["requested_at"]) if row["status"] == "approved" else None,
         "difficulty": None,
+        "max_score": submission_sharing.maximum_score(spec),
+        "my_status": None, "my_score": None, "my_score_max": None, "has_solved": False,
+        **(progress or {}),
         "languages": languages, "statement_languages": statement_languages,
         "judging_enabled": can_judge(row, spec, languages),
         **counts,
@@ -423,6 +426,7 @@ def catalog(
     db: Db, q: Annotated[str, Query(max_length=120)] = "",
     limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
     sort: CatalogSort = "number", days: Annotated[int, Query(ge=1, le=365)] = 30,
+    viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None,
 ):
     term = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     where = " AND (p.title LIKE ? ESCAPE '\\' OR CAST(p.id AS TEXT)=?)"
@@ -431,7 +435,7 @@ def catalog(
     total = db.execute("SELECT count(*) FROM publications AS p WHERE p.status = 'approved'" + where, arguments).fetchone()[0]
     rows = catalog_rows(db, sort=sort, period=statistics.window(days), where=where,
                         arguments=arguments, limit=limit, offset=offset)
-    return {"items": summaries(db, rows), "total": total}
+    return {"items": summaries(db, rows, viewer=viewer), "total": total}
 
 
 def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), ranked_only=False):
@@ -463,9 +467,11 @@ def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), r
     return rows.fetchall()
 
 
-def summaries(db, rows):
-    counts = statistics.problem_statistics(db, [row["id"] for row in rows])
-    return [view(row, stats=counts.get(row["id"])) for row in rows]
+def summaries(db, rows, *, viewer=None):
+    ids = [row["id"] for row in rows]
+    counts = statistics.problem_statistics(db, ids)
+    progress = submission_sharing.personal_progress(db, ids, viewer)
+    return [view(row, stats=counts.get(row["id"]), progress=progress.get(row["id"])) for row in rows]
 
 
 def find_problem(db, problem_id, *, reviewed=False):
@@ -486,12 +492,14 @@ def random_problem(db: Db):
 
 
 @router.get("/problems/{problem_id}")
-def detail(problem_id: ProblemId, db: Db):
+def detail(problem_id: ProblemId, db: Db,
+           viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None):
     db.execute("BEGIN")
     row = find_problem(db, problem_id)
     counts = statistics.problem_statistics(db, [problem_id])
     return {
-        **view(row, full=True, stats=counts.get(problem_id)),
+        **view(row, full=True, stats=counts.get(problem_id),
+               progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id)),
         "verdict_counts": statistics.verdict_counts(db, problem_id),
     }
 

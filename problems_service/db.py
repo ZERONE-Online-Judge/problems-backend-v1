@@ -266,6 +266,9 @@ def init_db():
         for row in db.execute("SELECT id FROM publications").fetchall():
             revision = ensure_current_revision(db, row["id"])
             pin_legacy_submissions(db, row["id"], revision["id"])
+        from .submission_sharing import init_sharing
+        init_sharing(db)
+        db.execute("CREATE INDEX IF NOT EXISTS submission_account_problem ON submissions(account_id,problem_id)")
         from .catalog_migration import migrate_publications, protect_records
         migrate_publications(db)
         protect_records(db)

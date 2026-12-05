@@ -9,14 +9,14 @@ import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from sqlite3 import Connection
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
-from . import core_judge, judge_batches, judge_status, revisions, upstream
-from .auth import ProblemsUser, require_problems_user
+from . import core_judge, judge_batches, judge_status, revisions, submission_sharing, upstream
+from .auth import ProblemsUser, optional_problems_user, require_problems_user
 from .db import connect, get_db, now
 from .publications import SOURCE_NAMES, ProblemId, can_judge, find_problem, programming_languages
 
@@ -33,29 +33,33 @@ FINAL = {
 ACTIVE_SQL = "('waiting','preparing','judging')"
 CODE_LIMIT = 1024 * 1024
 SELECT = """SELECT submissions.*,COALESCE(revision.title,publications.title) AS problem_title,
-                   revision.number AS problem_revision
+                   revision.number AS problem_revision,
+                   sharing.submission_number,COALESCE(sharing.code_public,0) AS code_public
             FROM submissions JOIN publications ON publications.id=submissions.problem_id
-            LEFT JOIN problem_revisions AS revision ON revision.id=submissions.problem_revision_id"""
+            LEFT JOIN problem_revisions AS revision ON revision.id=submissions.problem_revision_id
+            LEFT JOIN submission_sharing AS sharing ON sharing.submission_id=submissions.id"""
 SUBMISSION_FIELDS = (
     "id", "problem_id", "language", "language_catalog", "language_catalog_digest", "status", "created_at", "updated_at", "execution_started_at",
-    "runtime_ms", "memory_kb", "score",
+    "runtime_ms", "memory_kb", "score", "submission_number",
 )
 PUBLIC_FIELDS = (*SUBMISSION_FIELDS, "author_handle")
 OWNER_FIELDS = (*SUBMISSION_FIELDS, "problem_title", "problem_revision")
-PUBLIC_JOIN = " FROM submissions JOIN publications ON publications.id=submissions.problem_id"
+PUBLIC_JOIN = (" FROM submissions JOIN publications ON publications.id=submissions.problem_id"
+               + submission_sharing.SHARING_JOIN)
 HANDLE = re.compile(r"[a-z0-9_.]{3,24}")
 
 
 class Source(BaseModel):
     language: str = Field(min_length=1, max_length=30)
     source_code: str = Field(min_length=1, max_length=CODE_LIMIT)
+    code_public: bool = Field(default=False, strict=True)
 
 
 def public_handle(value):
     return value if value and HANDLE.fullmatch(value) else None
 
 
-def view(row, *, detail=False):
+def view(row, *, detail=False, viewer=None, solved=False):
     # Public and owner responses are intentional projections. Future internal
     # worker columns must not disclose testcase counts or execution receipts.
     public = {key: row[key] for key in OWNER_FIELDS if key in row.keys()}
@@ -63,6 +67,9 @@ def view(row, *, detail=False):
         public["source_code"] = row["source_code"]
         public["message"] = row["message"] if row["status"] == "compile_error" else None
     public.update(language_metadata(row))
+    public.update(submission_sharing.source_access(row, viewer, solved=solved))
+    if "author_handle" in row.keys():
+        public["author_handle"] = public_handle(row["author_handle"])
     public["problem_id"] = str(public["problem_id"])
     if public["status"] in ACTIVE:
         for key in ("runtime_ms", "memory_kb", "score"):
@@ -100,15 +107,18 @@ def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
         (submission_id, problem_id, viewer.account_id, public_handle(viewer.handle),
          body.language, body.source_code, created, created, len(spec["testcases"]), revision["id"], CATALOG_ID, CATALOG_DIGEST),
     )
+    db.execute("UPDATE submission_sharing SET code_public=? WHERE submission_id=?", (int(body.code_public),submission_id))
     db.commit()
     result = db.execute(SELECT + " WHERE submissions.id=?", (submission_id,)).fetchone()
-    return view(result, detail=True)
+    return view(result, detail=True, viewer=viewer)
 
 
 @router.get("/public/submissions")
 def public_submissions(
     db: Db, response: Response,
-    submission_id: Annotated[str | None, Query(pattern=r"^[a-fA-F0-9]{32}$")] = None,
+    viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None,
+    submission_id: Annotated[str | None, Query(pattern=r"^(?:[a-fA-F0-9]{32}|[0-9]{1,19})$")] = None,
+    submission_number: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     handle: Annotated[str | None, Query(max_length=24, pattern=r"^[A-Za-z0-9_.]{1,24}$")] = None,
     language: Annotated[str | None, Query(max_length=30)] = None,
@@ -121,7 +131,16 @@ def public_submissions(
         raise HTTPException(422, detail="지원하는 제출 상태를 선택해 주세요.")
     conditions = ["publications.status='approved'"]
     values = []
-    for field, value in (("id", submission_id.lower() if submission_id else None),
+    number_filter = int(submission_id) if submission_id and len(submission_id) != 32 else submission_number
+    if submission_id and len(submission_id) != 32 and submission_number is not None and number_filter != submission_number:
+        raise HTTPException(422,detail="제출 번호 필터가 서로 다릅니다.")
+    if number_filter is not None:
+        if not 1 <= number_filter <= 2**63-1:
+            raise HTTPException(422,detail="제출 번호를 확인해 주세요.")
+        conditions.append("sharing.submission_number=?")
+        values.append(number_filter)
+    uuid_filter = submission_id.lower() if submission_id and len(submission_id) == 32 else None
+    for field, value in (("id", uuid_filter),
                          ("problem_id", problem_id), ("author_handle", handle.lower() if handle else None),
                          ("language", language), ("status", status)):
         if value is not None:
@@ -131,7 +150,8 @@ def public_submissions(
     queue = judge_status.snapshot()
     db.execute("BEGIN")
     total = db.execute("SELECT count(*)" + PUBLIC_JOIN + where, values).fetchone()[0]
-    columns = ",".join(f"submissions.{field}" for field in PUBLIC_FIELDS)
+    columns = ",".join(f"submissions.{field}" for field in PUBLIC_FIELDS if field != "submission_number")
+    columns += ",submissions.account_id," + submission_sharing.SHARING_COLUMNS
     rows = db.execute(
         "SELECT " + columns + """,publications.title AS problem_title,
             (SELECT number FROM problem_revisions WHERE id=submissions.problem_revision_id) AS problem_revision,
@@ -158,6 +178,7 @@ def public_submissions(
 
     ahead = queue.waiting_count + counts["pending_dispatch"] if queue else 0
     time_to_start, reason = judge_status.estimate(queue, ahead)
+    progress = submission_sharing.personal_progress(db, [row["problem_id"] for row in rows], viewer)
     items = []
     for row in rows:
         position = queue.waiting_positions.get(row["core_operation_id"]) if queue and row["core_operation_id"] else None
@@ -167,6 +188,7 @@ def public_submissions(
             "problem_revision": row["problem_revision"],
             "author_handle": public_handle(row["author_handle"]),
             "problem_title": row["problem_title"], "estimated_start_seconds": row_estimate,
+            **submission_sharing.source_access(row, viewer, solved=progress.get(row["problem_id"],{}).get("has_solved",False)),
         }
         if row["status"] in ACTIVE:
             for key in ("runtime_ms", "memory_kb", "score"):
@@ -198,16 +220,65 @@ def history(
         SELECT + where + " ORDER BY submissions.created_at DESC, submissions.id DESC LIMIT ? OFFSET ?",
         (*values, limit, offset),
     ).fetchall()
-    return {"items": [view(row) for row in rows], "total": total}
+    return {"items": [view(row, viewer=viewer) for row in rows], "total": total}
+
+
+@router.get("/problems/{problem_id}/submissions")
+def problem_history(
+    problem_id: ProblemId, db: Db, viewer: Member,
+    scope: Literal["mine", "all"] = "all",
+    submission_number: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    handle: Annotated[str | None, Query(max_length=24, pattern=r"^[A-Za-z0-9_.]{1,24}$")] = None,
+    language: Annotated[str | None, Query(max_length=30)] = None,
+    status: Annotated[str | None, Query(max_length=30)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+):
+    find_problem(db,problem_id)
+    if language is not None and language not in SOURCE_NAMES:
+        raise HTTPException(422, detail="지원하는 제출 언어를 선택해 주세요.")
+    if status is not None and status not in FINAL and status not in ACTIVE:
+        raise HTTPException(422, detail="지원하는 제출 상태를 선택해 주세요.")
+    conditions,values = ["submissions.problem_id=?"],[problem_id]
+    if submission_number is not None:
+        conditions.append("sharing.submission_number=?")
+        values.append(submission_number)
+    if scope == "mine":
+        conditions.append("submissions.account_id=?")
+        values.append(viewer.account_id)
+    for field,value in (("author_handle",handle.lower() if handle else None),("language",language),("status",status)):
+        if value is not None:
+            conditions.append(f"submissions.{field}=?")
+            values.append(value)
+    where = " WHERE " + " AND ".join(conditions)
+    db.execute("BEGIN")
+    total = db.execute("SELECT count(*) FROM submissions"+submission_sharing.SHARING_JOIN+where,values).fetchone()[0]
+    rows = db.execute(SELECT+where+" ORDER BY sharing.submission_number DESC LIMIT ? OFFSET ?",(*values,limit,offset)).fetchall()
+    solved = submission_sharing.personal_progress(db,[problem_id],viewer)[problem_id]["has_solved"]
+    return {"items":[view(row,viewer=viewer,solved=solved)for row in rows],"total":total}
 
 
 @router.get("/submissions/{submission_id}")
 def detail(submission_id: str, db: Db, viewer: Member):
-    row = db.execute(SELECT + " WHERE submissions.id=? AND submissions.account_id=?", (submission_id, viewer.account_id)).fetchone()
+    db.execute("BEGIN")
+    row = db.execute(SELECT + " WHERE submissions.id=?", (submission_id,)).fetchone()
     if not row:
-        raise HTTPException(404, detail="내 제출 내역을 찾을 수 없습니다.")
+        raise HTTPException(404, detail="제출 내역을 찾을 수 없습니다.")
+    if row["account_id"] != viewer.account_id and not submission_sharing.can_manage_sources(viewer):
+        find_problem(db,row["problem_id"])
+    solved = submission_sharing.personal_progress(db,[row["problem_id"]],viewer)[row["problem_id"]]["has_solved"]
+    access = submission_sharing.source_access(row,viewer,solved=solved)
+    if not access["can_view_source"]:
+        raise HTTPException(403,detail={"code":"submission_source_forbidden","message":
+            "문제를 맞힌 후 공개된 제출 코드만 볼 수 있습니다."})
+    result = view(row,detail=True,viewer=viewer,solved=solved)
     from .rejudging import owner_history
-    return {**view(row, detail=True), "previous_results": owner_history(db,submission_id)}
+    if access["is_own"] or access["source_access_reason"] == "operator":
+        result["previous_results"] = owner_history(db,submission_id)
+    else:
+        result["message"] = None
+        result["previous_results"] = []
+    return result
 
 
 def lease_job():

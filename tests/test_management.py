@@ -143,7 +143,7 @@ def test_package_proposal_is_atomic_idempotent_and_preserves_identity(setup,monk
     assert response.status_code==200,response.text
     assert response.json()["data"]["revision_detail"]["number"]==2
     assert client.post(path+"/apply",json=body).json()==response.json()
-    public=client.get("/api/problems/1").json()
+    public=client.get("/api/problems/1",headers={"Authorization":""}).json()
     assert public["title"]=="Original" and public["revision"]==2
     with connect() as db:
         assert db.execute("SELECT count(*) FROM publications").fetchone()[0]==1
@@ -164,7 +164,7 @@ def test_content_change_needs_additional_permission_at_apply_time(setup,monkeypa
     assert client.post(path+"/apply",json={"expected_revision":1,"reason":"r"}).status_code==403
     access["permissions"].add("problems.content.update")
     assert client.post(path+"/apply",json={"expected_revision":1,"reason":"r"}).status_code==200
-    assert client.get("/api/problems/1").json()["title"]=="Replacement"
+    assert client.get("/api/problems/1",headers={"Authorization":""}).json()["title"]=="Replacement"
 
 
 @pytest.mark.parametrize("replace_image", [False, True])
@@ -206,7 +206,7 @@ def test_stale_proposal_cannot_overwrite_a_newer_statement(setup,monkeypatch):
     validate(client,path,monkeypatch)
     assert client.patch(BASE+"/1/statement",json={"expected_revision":1,"reason":"先 수정","changes":{"statement":"newer"}}).status_code==200
     assert client.post(path+"/apply",json={"expected_revision":1,"reason":"r"}).status_code==409
-    assert client.get("/api/problems/1").json()["description"]=="newer"
+    assert client.get("/api/problems/1",headers={"Authorization":""}).json()["description"]=="newer"
     with connect() as db:
         assert db.execute("SELECT count(*) FROM problem_revisions").fetchone()[0]==2
 
@@ -294,7 +294,7 @@ def test_management_worker_builds_judge_and_case_candidates_and_exports_current_
     assert management.process_validation()
     assert client.get(path).json()["data"]["status"]=="validated"
     assert client.post(path+"/apply",json={"expected_revision":1,"reason":"제한 수정"}).status_code==200
-    assert client.get("/api/problems/1").json()["time_limit_ms"]==2000
+    assert client.get("/api/problems/1",headers={"Authorization":""}).json()["time_limit_ms"]==2000
     path=propose(client,expected_revision=2,kind="testcase",changes={"testcases":{"replace":[{"index":1,"input_slot":"input"}],"delete":[2],
                  "add":[{"input_slot":"added_input","output_slot":"added_output"}]}})
     for slot,body in (("input",b"9\n"),("added_input",b"10\n"),("added_output",b"20\n")):

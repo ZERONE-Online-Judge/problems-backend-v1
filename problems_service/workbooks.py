@@ -243,7 +243,7 @@ def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
     ).fetchone())
     result = {
         **_summary(row, _can_edit(db, row, viewer), row["id"] in favorites),
-        "has_reported": has_reported, "problems": problem_summaries(db, problems),
+        "has_reported": has_reported, "problems": problem_summaries(db, problems, viewer=viewer),
     }
     if viewer and viewer.handle:
         result["my_progress"] = _my_progress(db, row["id"], viewer)

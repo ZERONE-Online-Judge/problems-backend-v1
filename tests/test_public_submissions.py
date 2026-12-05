@@ -183,5 +183,5 @@ def test_all_participant_submission_responses_hide_case_progress_and_internal_re
 
     monkeypatch.setitem(app.dependency_overrides,auth.require_problems_user,
                         lambda:auth.ProblemsUser(account_id=str(uuid4()),handle="someone_else"))
-    assert browser.get("/api/submissions/"+identifier).status_code==404
+    assert browser.get("/api/submissions/"+identifier).status_code==403
     assert browser.get("/api/submissions").json()=={"items":[],"total":0}

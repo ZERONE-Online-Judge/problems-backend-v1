@@ -1,3 +1,4 @@
+from .temporary_workspaces import directory as temporary_directory
 import base64
 import hashlib
 import hmac
@@ -7,6 +8,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from .package_reader import open_package
 from os import replace
 from pathlib import Path
 from sqlite3 import Connection
@@ -228,7 +230,7 @@ async def request_publication(
         raise HTTPException(429, detail="문제 공개 요청을 처리 중입니다. 잠시 후 다시 시도하세요.")
     try:
         author = await run_in_threadpool(publishing_account, email)
-        with tempfile.TemporaryDirectory(dir=settings.data_dir / "packages") as directory:
+        with temporary_directory() as directory:
             path = Path(directory) / "upload.zip"
             digest = hashlib.sha256()
             size = 0
@@ -577,7 +579,7 @@ def _image_response(row, document, digest, asset_id, expires, signature, *, immu
     asset = document.get("assets", {}).get(asset_id)
     if not asset:
         raise HTTPException(404, detail="이미지를 찾을 수 없습니다.")
-    with zipfile.ZipFile(archive_path(digest)) as package:
+    with open_package(archive_path(digest)) as package:
         content = package.read(asset["path"])
     return Response(content, media_type=asset["mime_type"], headers={
         "Cache-Control": ("public, max-age=86400, immutable" if immutable else "public, max-age=0, must-revalidate") if approved else "private, no-store",

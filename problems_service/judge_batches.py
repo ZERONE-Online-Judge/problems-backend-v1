@@ -9,6 +9,7 @@ import hashlib
 import json
 import shutil
 import zipfile
+from .package_reader import open_package
 
 from .publications import SOURCE_NAMES, archive_path
 
@@ -38,7 +39,7 @@ def plan(job, spec):
         raise ValueError("Source code exceeds 1 MiB")
     code_sha = hashlib.sha256(code).hexdigest()
     paths = data_paths(spec)
-    with zipfile.ZipFile(archive_path(job["digest"])) as package:
+    with open_package(archive_path(job["digest"])) as package:
         sizes = {sha: package.getinfo(path).file_size for sha, path in paths.items()}
     if any(size > MAX_FILE_BYTES for size in sizes.values()):
         raise ValueError("A judge data file exceeds 128 MiB")
@@ -106,7 +107,7 @@ def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None):
     raw_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
     if len(raw_manifest) > MAX_MANIFEST_BYTES:
         raise ValueError("Judge manifest exceeds 2 MiB")
-    with zipfile.ZipFile(archive_path(job["digest"])) as package:
+    with open_package(archive_path(job["digest"])) as package:
         sizes = {sha: package.getinfo(path).file_size for sha, path in paths.items() if sha != code_sha}
         if any(size > MAX_FILE_BYTES for size in sizes.values()) or sum(sizes.values()) + len(code) > MAX_CONTENT_BYTES:
             raise ValueError("Judge batch exceeds the Editor data limits")

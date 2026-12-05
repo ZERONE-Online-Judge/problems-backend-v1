@@ -15,6 +15,7 @@ import re
 import stat
 import tempfile
 import zipfile
+from .package_reader import open_package
 
 from .publications import archive_path
 
@@ -69,7 +70,7 @@ class Native:
             with path.open("rb") as original:
                 if hashlib.file_digest(original, "sha256").hexdigest() != path.stem:
                     raise ValueError("보존된 원본 ZIP의 무결성 검사가 실패했습니다.")
-        self.zip = stack.enter_context(zipfile.ZipFile(path))
+        self.zip = stack.enter_context(open_package(path))
         infos = self.zip.infolist()
         if len(infos) > MAX_ENTRIES or sum(i.file_size for i in infos) > MAX_UNPACKED:
             raise ValueError("문제 ZIP의 파일 수 또는 압축 해제 크기가 한도를 초과했습니다.")

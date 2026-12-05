@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,6 +15,8 @@ from .db import init_db
 @asynccontextmanager
 async def lifespan(app):
     await asyncio.to_thread(init_db)
+    from .temporary_workspaces import recover
+    await asyncio.to_thread(recover)
     stop = asyncio.Event()
     worker = asyncio.create_task(submissions.dispatch(stop))
     proposal_worker = asyncio.create_task(management.dispatch(stop))
@@ -37,6 +40,16 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, exc: RequestValidationError):
+    # Raw invalid input may contain unpaired Unicode surrogates. Echoing it
+    # makes JSONResponse itself fail to encode a valid 422 error response.
+    return JSONResponse({"detail": [
+        {key: item[key] for key in ("type", "loc", "msg") if key in item}
+        for item in exc.errors()
+    ]}, status_code=422)
 
 @app.middleware("http")
 async def private_responses(request: Request, call_next):

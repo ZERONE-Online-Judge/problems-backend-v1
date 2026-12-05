@@ -1,6 +1,8 @@
 """Private, session-authorized management of stable published problems."""
 
 import asyncio
+from contextlib import ExitStack
+from .temporary_workspaces import directory as temporary_directory
 import codecs
 import hashlib
 import json
@@ -15,6 +17,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 from urllib.parse import quote
 import zipfile
+from .package_reader import open_package
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
@@ -169,7 +172,7 @@ def testcases(problem_id: Pid, db: Db, actor: Judge,
               limit: int = Query(default=100,ge=1,le=1000), offset: int = Query(default=0,ge=0)):
     revision = current(db, problem_id)
     cases = json.loads(revision["judge_spec"])["testcases"]
-    with zipfile.ZipFile(publications.archive_path(revision["digest"])) as package:
+    with open_package(publications.archive_path(revision["digest"])) as package:
         def item(case):
             value = {"index": case["index"]}
             for field, sha in (("input", "input_sha"),("output", "answer_sha")):
@@ -192,7 +195,7 @@ def file(problem_id: Pid, file_id: str, db: Db, actor: Judge, preview: bool = Fa
     if not path:
         raise HTTPException(404, "파일을 찾을 수 없습니다.")
     package_path = publications.archive_path(selected["digest"])
-    with zipfile.ZipFile(package_path) as package:
+    with open_package(package_path) as package:
         info = package.getinfo(path)
         if info.file_size > MAX_FILE:
             raise HTTPException(413, "파일이 개별 파일 한도를 초과합니다.")
@@ -207,7 +210,7 @@ def file(problem_id: Pid, file_id: str, db: Db, actor: Judge, preview: bool = Fa
             return {"data": {"id": file_id, "size": info.file_size, "content": "" if binary else text,
                              "binary": binary, "truncated": info.file_size > PREVIEW}}
     def stream():
-        with zipfile.ZipFile(package_path) as package, package.open(path) as source:
+        with open_package(package_path) as package, package.open(path) as source:
             while chunk := source.read(1024**2):
                 yield chunk
     return StreamingResponse(stream(), media_type="application/octet-stream", headers={
@@ -233,13 +236,10 @@ def download_package(problem_id: Pid, db: Db, actor: Judge, original: bool = Fal
     directory.mkdir(mode=0o700, exist_ok=True)
     target = directory / f"{revision['id']}-{revision['document_digest']}.zip"
     if not target.exists():
-        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as staged:
-            temporary = Path(staged.name)
-        try:
+        with temporary_directory() as work:
+            temporary = work/"export.zip"
             build_candidate_package(temporary, dict(revision), changes={}, uploaded_files={})
             os.replace(temporary, target)
-        finally:
-            temporary.unlink(missing_ok=True)
     return FileResponse(target, media_type="application/zip", filename=f"problem-{problem_id}-r{revision['number']}.zoj.zip")
 
 
@@ -310,6 +310,7 @@ async def upload(request, problem_id, proposal_id, actor, *, slot=None):
     if not publications.UPLOADS.acquire(blocking=False):
         raise HTTPException(429, "파일 전송을 처리 중입니다. 잠시 후 다시 시도해 주세요.")
     temporary = None
+    stage = ExitStack()
     try:
         with connect() as db:
             row = proposal_row(db,problem_id,proposal_id)
@@ -318,7 +319,8 @@ async def upload(request, problem_id, proposal_id, actor, *, slot=None):
             if (slot is None) != (row["kind"] == "package"):
                 raise HTTPException(422, "변경 요청에 맞는 파일을 전송해 주세요.")
         directory = proposal_directory(proposal_id)
-        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as destination:
+        work = stage.enter_context(temporary_directory())
+        with tempfile.NamedTemporaryFile(dir=work, delete=False) as destination:
             temporary = Path(destination.name)
             digest, size = hashlib.sha256(), 0
             async for chunk in request.stream():
@@ -350,9 +352,14 @@ async def upload(request, problem_id, proposal_id, actor, *, slot=None):
         with connect() as db:
             return {"data": receipt(proposal_row(db,problem_id,proposal_id),db,actor)}
     finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-        publications.UPLOADS.release()
+        try:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        finally:
+            try:
+                stage.close()
+            finally:
+                publications.UPLOADS.release()
 
 
 @router.put("/{problem_id}/proposals/{proposal_id}/package")
@@ -417,8 +424,11 @@ def process_validation():
         revision = dict(db.execute("SELECT * FROM problem_revisions WHERE id=?", (row["expected_revision"],)).fetchone())
         uploaded_files = {item["slot"]:proposal_directory(row["id"])/item["digest"] for item in db.execute("SELECT * FROM problem_proposal_files WHERE proposal_id=?", (row["id"],))}
     directory = proposal_directory(row["id"])
-    candidate = directory / ("candidate-" + uuid4().hex + ".zip")
+    stage = ExitStack()
+    candidate = None
     try:
+        work = stage.enter_context(temporary_directory())
+        candidate = work/"candidate.zip"
         if row["kind"] == "package":
             shutil.copyfile(directory/row["upload_digest"],candidate)
         else:
@@ -432,6 +442,8 @@ def process_validation():
             raise ValueError("전송한 ZIP의 무결성을 확인할 수 없습니다.")
         with candidate.open("rb") as source:
             validated = core_judge.validate_package(source)
+            from .catalog_migration import normalize_spec
+            validated = normalize_spec(validated)
         before, after = json.loads(revision["document"]), validated["document"]
         from .publication_updates import change_diff
         content_changed = (not row["preserve_statement"] and
@@ -442,17 +454,19 @@ def process_validation():
                 "testcases_after":len(validated["judge"]["testcases"])}
         destination = publications.archive_path(digest)
         if not destination.exists():
-            with tempfile.NamedTemporaryFile(dir=destination.parent,delete=False) as source:
-                temporary = Path(source.name)
-                with candidate.open("rb") as inbound:
-                    shutil.copyfileobj(inbound,source,1024**2)
+            temporary = None
             try:
+                with tempfile.NamedTemporaryFile(dir=work,delete=False) as source:
+                    temporary = Path(source.name)
+                    with candidate.open("rb") as inbound:
+                        shutil.copyfileobj(inbound,source,1024**2)
                 try:
                     os.link(temporary,destination)
                 except FileExistsError:
                     pass
             finally:
-                temporary.unlink(missing_ok=True)
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
         with destination.open("rb") as source:
             if hashlib.file_digest(source,"sha256").hexdigest() != digest:
                 raise ValueError("저장한 ZIP의 무결성을 확인할 수 없습니다.")
@@ -472,7 +486,11 @@ def process_validation():
             db.execute("UPDATE problem_change_proposals SET status=?,error=?,next_attempt_at=?,lease_until=0,updated_at=? WHERE id=? AND lease_until=?",
                        ("validating" if transient else "failed", "공용 검증 서버에 연결하지 못했습니다." if transient else message, time.time()+10,now(),row["id"],lease))
     finally:
-        candidate.unlink(missing_ok=True)
+        try:
+            if candidate is not None:
+                candidate.unlink(missing_ok=True)
+        finally:
+            stage.close()
     return True
 
 

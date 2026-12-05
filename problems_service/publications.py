@@ -1,3 +1,4 @@
+from .temporary_workspaces import directory as temporary_directory
 import base64
 import hashlib
 import hmac
@@ -7,6 +8,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from .package_reader import open_package
 from os import replace
 from pathlib import Path
 from sqlite3 import Connection
@@ -34,10 +36,10 @@ CHUNK = 1024 * 1024
 UPLOADS = threading.BoundedSemaphore(2)
 EMAIL = TypeAdapter(EmailStr)
 EDITOR_PATH = "/editor/problems/publication-requests"
-SOURCE_NAMES = {
-    "cpp17": "main.cpp", "c99": "main.c", "python311": "main.py",
-    "python313": "main.py", "pypy3": "main.py", "java8": "Main.java", "kotlin": "Main.kt",
-}
+from .judge_catalog import ACTIVE_LANGUAGES, LEGACY_LANGUAGES, source_filename
+SOURCE_NAMES = {language: source_filename(language) for language in ACTIVE_LANGUAGES}
+SOURCE_NAMES.update({"python3":"Main.py", "c17":"Main.c", "java17":"Main.java"})
+
 STATEMENT_LANGUAGE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,99}$")
 CatalogSort = Literal["number", "latest", "popular", "most_missed"]
 PUBLISHED_ORDER = "COALESCE(julianday(p.reviewed_at), julianday(p.requested_at)) DESC, p.id DESC"
@@ -185,6 +187,8 @@ def prepare_request(path, digest, source_id, revision, author):
             spec = upstream.request("/package/validate", "POST", timeout=120,
                                     headers={"Content-Type": "application/zip"},
                                     content=iter(lambda: source.read(CHUNK), b""))
+    from .catalog_migration import normalize_spec
+    spec = normalize_spec(spec)
     spec_document = spec["document"]
     # Initial publications can spend minutes validating the package too. A
     # suspended account must not gain a new pending request from stale identity.
@@ -226,7 +230,7 @@ async def request_publication(
         raise HTTPException(429, detail="문제 공개 요청을 처리 중입니다. 잠시 후 다시 시도하세요.")
     try:
         author = await run_in_threadpool(publishing_account, email)
-        with tempfile.TemporaryDirectory(dir=settings.data_dir / "packages") as directory:
+        with temporary_directory() as directory:
             path = Path(directory) / "upload.zip"
             digest = hashlib.sha256()
             size = 0
@@ -251,7 +255,7 @@ def programming_languages(document):
     languages = document.get("languages")
     if not isinstance(languages, list):
         return []
-    return list(dict.fromkeys(code for code in languages if isinstance(code, str) and code in SOURCE_NAMES))
+    return list(dict.fromkeys(code for code in languages if isinstance(code, str) and code in ACTIVE_LANGUAGES))
 
 
 def language_resource_limits(spec, languages):
@@ -575,7 +579,7 @@ def _image_response(row, document, digest, asset_id, expires, signature, *, immu
     asset = document.get("assets", {}).get(asset_id)
     if not asset:
         raise HTTPException(404, detail="이미지를 찾을 수 없습니다.")
-    with zipfile.ZipFile(archive_path(digest)) as package:
+    with open_package(archive_path(digest)) as package:
         content = package.read(asset["path"])
     return Response(content, media_type=asset["mime_type"], headers={
         "Cache-Control": ("public, max-age=86400, immutable" if immutable else "public, max-age=0, must-revalidate") if approved else "private, no-store",

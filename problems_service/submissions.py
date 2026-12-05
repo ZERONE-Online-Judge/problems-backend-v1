@@ -1,3 +1,5 @@
+from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, ACTIVE_LANGUAGES
+from .submission_catalog import metadata as language_metadata, current as current_catalog, require_current as require_current_catalog
 import asyncio
 import json
 import logging
@@ -35,7 +37,7 @@ SELECT = """SELECT submissions.*,COALESCE(revision.title,publications.title) AS 
             FROM submissions JOIN publications ON publications.id=submissions.problem_id
             LEFT JOIN problem_revisions AS revision ON revision.id=submissions.problem_revision_id"""
 SUBMISSION_FIELDS = (
-    "id", "problem_id", "language", "status", "created_at", "updated_at", "execution_started_at",
+    "id", "problem_id", "language", "language_catalog", "language_catalog_digest", "status", "created_at", "updated_at", "execution_started_at",
     "runtime_ms", "memory_kb", "score",
 )
 PUBLIC_FIELDS = (*SUBMISSION_FIELDS, "author_handle")
@@ -60,6 +62,7 @@ def view(row, *, detail=False):
     if detail:
         public["source_code"] = row["source_code"]
         public["message"] = row["message"] if row["status"] == "compile_error" else None
+    public.update(language_metadata(row))
     public["problem_id"] = str(public["problem_id"])
     if public["status"] in ACTIVE:
         for key in ("runtime_ms", "memory_kb", "score"):
@@ -81,7 +84,7 @@ def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
         raise HTTPException(
             503, detail={"code": "problems_judging_unavailable", "message": "현재 이 문제의 채점을 접수할 수 없습니다."},
         )
-    if body.language not in languages:
+    if body.language not in ACTIVE_LANGUAGES or body.language not in languages:
         raise HTTPException(422, detail="이 문제에서 사용할 수 있는 언어를 선택해 주세요.")
     submission_id = uuid4().hex
     created = now()
@@ -92,10 +95,10 @@ def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
     if pending >= 8 or global_pending >= 256:
         raise HTTPException(429, detail="채점 대기열이 가득 찼습니다. 완료 후 다시 제출해 주세요.")
     db.execute(
-        """INSERT INTO submissions(id,problem_id,account_id,author_handle,language,source_code,created_at,updated_at,progress_total,problem_revision_id)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        """INSERT INTO submissions(id,problem_id,account_id,author_handle,language,source_code,created_at,updated_at,progress_total,problem_revision_id,language_catalog,language_catalog_digest)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (submission_id, problem_id, viewer.account_id, public_handle(viewer.handle),
-         body.language, body.source_code, created, created, len(spec["testcases"]), revision["id"]),
+         body.language, body.source_code, created, created, len(spec["testcases"]), revision["id"], CATALOG_ID, CATALOG_DIGEST),
     )
     db.commit()
     result = db.execute(SELECT + " WHERE submissions.id=?", (submission_id,)).fetchone()
@@ -160,7 +163,7 @@ def public_submissions(
         position = queue.waiting_positions.get(row["core_operation_id"]) if queue and row["core_operation_id"] else None
         row_estimate = judge_status.estimate(queue, position)[0] if row["status"] == "waiting" and position is not None else None
         item = {
-            **{field: row[field] for field in PUBLIC_FIELDS}, "problem_id": str(row["problem_id"]),
+            **{field: row[field] for field in PUBLIC_FIELDS}, **language_metadata(row), "problem_id": str(row["problem_id"]),
             "problem_revision": row["problem_revision"],
             "author_handle": public_handle(row["author_handle"]),
             "problem_title": row["problem_title"], "estimated_start_seconds": row_estimate,
@@ -214,7 +217,7 @@ def lease_job():
         row = db.execute(
             f"""SELECT submissions.id,submissions.problem_id
                FROM submissions JOIN publications ON publications.id=submissions.problem_id
-               WHERE submissions.status IN {ACTIVE_SQL} AND next_attempt_at<=? AND lease_until<=?
+               WHERE submissions.status IN {ACTIVE_SQL} AND submissions.language_catalog='{CATALOG_ID}' AND submissions.language_catalog_digest='{CATALOG_DIGEST}' AND next_attempt_at<=? AND lease_until<=?
                ORDER BY next_attempt_at, submissions.created_at LIMIT 1""",
             (timestamp, timestamp),
         ).fetchone()
@@ -254,6 +257,7 @@ def points_for(spec, run):
 
 
 def update_job(job, updates):
+    require_current_catalog(job)
     columns = ", ".join(f"{key}=?" for key in updates)
     with connect() as db:
         db.execute(
@@ -263,6 +267,7 @@ def update_job(job, updates):
 
 
 def request_run(job, spec):
+    require_current_catalog(job)
     run_id = job["run_id"]
     if run_id:
         # Core uses the local submission ID as its idempotency key. Legacy
@@ -289,6 +294,7 @@ def batch_rows(db, submission_id):
 
 
 def prepare_batches(job, spec):
+    require_current_catalog(job)
     with connect() as db:
         rows = batch_rows(db, job["id"])
     if rows:
@@ -311,6 +317,7 @@ def prepare_batches(job, spec):
 
 def save_batch(job, spec, batch, run, *, attempted=True):
     """Commit the receipt and parent progress together under the original lease."""
+    require_current_catalog(job)
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT lease_until FROM submissions WHERE id=?", (job["id"],)).fetchone()

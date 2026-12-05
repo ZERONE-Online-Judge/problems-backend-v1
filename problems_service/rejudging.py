@@ -1,3 +1,5 @@
+from .submission_catalog import current as current_catalog, metadata as language_metadata
+from .judge_catalog import CATALOG_ID, CATALOG_DIGEST
 """Bounded manual rejudging with immutable previous execution receipts."""
 
 import asyncio
@@ -41,15 +43,20 @@ def enqueue(db, problem_id, *, expected_revision, actor, reason):
         return existing["id"]
     # Capture the target set once. A submission already pinned to this revision
     # is never run again, and overlapping requests cannot start it twice.
-    rows = db.execute("""SELECT submissions.id FROM submissions
+    rows = db.execute("""SELECT submissions.id,submissions.language,submissions.language_catalog,submissions.language_catalog_digest FROM submissions
              JOIN problem_revisions AS revision ON revision.id=submissions.problem_revision_id
              WHERE submissions.problem_id=? AND revision.number<?
                AND NOT EXISTS(SELECT 1 FROM rejudge_items WHERE submission_id=submissions.id
                               AND target_revision_id=? AND status IN ('waiting','running'))""",
              (problem_id,target["number"],target["id"])).fetchall()
     identifier,timestamp=uuid4().hex,now()
+    skipped_legacy = sum(not current_catalog(row) for row in rows)
+    rows = [row for row in rows if current_catalog(row)]
+    if not rows and skipped_legacy:
+        raise HTTPException(409, detail={"code":"legacy_submission_immutable", "message":"선택한 제출은 이전 채점 환경의 기록으로 보존되며 재채점할 수 없습니다.", "skipped_legacy":skipped_legacy})
     db.execute("INSERT INTO rejudge_requests VALUES(?,?,?,?,?,?,?,?)",
                (identifier,problem_id,target["id"],actor,reason.strip(),"queued" if rows else "completed",timestamp,timestamp))
+    db.execute("INSERT INTO rejudge_legacy_skips(request_id,skipped_count) VALUES(?,?)", (identifier,skipped_legacy))
     db.executemany("INSERT INTO rejudge_items(request_id,submission_id,execution_id,target_revision_id,status) VALUES(?,?,?,?,'waiting')",
                    [(identifier,row["id"],uuid4().hex,target["id"]) for row in rows])
     return identifier
@@ -60,7 +67,8 @@ def receipt(db, identifier):
     if not row:
         raise HTTPException(404, "재채점 요청을 찾을 수 없습니다.")
     counts = dict(db.execute("SELECT status,count(*) FROM rejudge_items WHERE request_id=? GROUP BY status", (identifier,)))
-    return {"id":row["id"],"problem_id":str(row["problem_id"]),"target_revision":row["number"],
+    legacy = db.execute("SELECT skipped_count FROM rejudge_legacy_skips WHERE request_id=?", (identifier,)).fetchone()
+    return {"skipped_legacy":legacy[0] if legacy else 0,"legacy_skip_reason":"legacy_submission_immutable" if legacy and legacy[0] else None,"id":row["id"],"problem_id":str(row["problem_id"]),"target_revision":row["number"],
             "status":row["status"],"total":sum(counts.values()),
             "completed":sum(counts.get(status,0) for status in ("completed","skipped","failed")),
             "skipped":counts.get("skipped",0),"failed":counts.get("failed",0),"active":counts.get("running",0),
@@ -74,6 +82,8 @@ def _refresh(db, request_id):
 
 def _archive(db, parent, request_id):
     saved = {key:parent[key] for key in ("status","run_id","progress_current","progress_total","runtime_ms","memory_kb","score","message","created_at","updated_at","execution_started_at")}
+    saved.update(language_metadata(parent))
+    saved["language"] = parent["language"]
     cursor = db.execute("""INSERT INTO submission_attempts(submission_id,execution_id,actor_id,problem_revision_id,receipt,archived_at,rejudge_request_id)
                VALUES(?,?,?,?,?,?,?)""", (parent["id"],parent["execution_id"] or parent["id"],parent["execution_actor_id"] or parent["account_id"],parent["problem_revision_id"],json.dumps(saved),now(),request_id))
     db.execute("""INSERT INTO submission_attempt_batches(attempt_id,operation_id,batch_index,case_orders,status,attempted,result)
@@ -97,6 +107,10 @@ def process_one():
             return False
         item = rows[0]
         parent = db.execute("SELECT * FROM submissions WHERE id=?", (item["submission_id"],)).fetchone()
+        if not current_catalog(parent):
+            db.execute("UPDATE rejudge_items SET status='skipped',finished_at=? WHERE request_id=? AND submission_id=?", (now(),item["request_id"],item["submission_id"]))
+            _refresh(db,item["request_id"])
+            return True
         if item["status"]=="running":
             state = "completed" if parent["execution_id"]==item["execution_id"] and parent["status"] in FINAL-{ "system_error" } else "failed"
             db.execute("UPDATE rejudge_items SET status=?,finished_at=? WHERE request_id=? AND submission_id=?",
@@ -124,12 +138,19 @@ def process_one():
 
 
 def owner_history(db, submission_id):
-    rows = db.execute("""SELECT attempt.*,revision.number FROM submission_attempts AS attempt
+    rows = db.execute("""SELECT attempt.*,revision.number,submission.language AS original_language FROM submission_attempts AS attempt
             JOIN problem_revisions AS revision ON revision.id=attempt.problem_revision_id
+            JOIN submissions AS submission ON submission.id=attempt.submission_id
             WHERE submission_id=? ORDER BY attempt.id DESC""", (submission_id,)).fetchall()
-    return [{"problem_revision":row["number"],**{key:value for key,value in json.loads(row["receipt"]).items()
-              if key in {"status","runtime_ms","memory_kb","score","created_at","updated_at","execution_started_at"}}}
-            for row in rows]
+    result = []
+    for row in rows:
+        saved = json.loads(row["receipt"])
+        saved.setdefault("language", row["original_language"])
+        result.append({"problem_revision":row["number"], "language":saved["language"],
+            **{key:value for key,value in saved.items() if key in {
+                "status","runtime_ms","memory_kb","score","created_at","updated_at","execution_started_at"}},
+            **language_metadata(saved)})
+    return result
 
 
 async def dispatch(stop):

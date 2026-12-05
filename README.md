@@ -120,6 +120,14 @@ Core에서 권한을 다시 확인합니다. 지문 조회·수정, 채점 자�
 수정본은 `verified=false`로 표시합니다. `original=true`는 보관한 원본 ZIP입니다.
 비공개 테스트는 SHA ID로만 조회하고 미리보기는 256 KiB로 제한합니다.
 
+재채점은 현재 언어 카탈로그 ID와 전체 다이제스트가 같은 제출에만 적용합니다.
+이전 환경의 제출은 원본 언어 ID·소스·판정·시각을 보존하며 새 런타임으로
+재채점하지 않습니다. 조회 응답의 `legacy_language`, `rejudge_allowed`,
+`rejudge_unavailable_reason`으로 이를 구분하고, 일괄 재채점 접수의
+`skipped_legacy`·`legacy_skip_reason`으로 제외된 이전 기록을 확인합니다.
+이 자격은 일반 권한·진행 상태 검사와 함께 적용합니다. 이전 소스를 새 허용
+언어로 제출하면 원본 기록을 바꾸는 대신 별도의 새 제출이 생성됩니다.
+
 수동 재채점은 `POST /{problem_id}/rejudge`에 현재 `expected_revision`과 사유를
 보내고 `GET /{problem_id}/rejudge/{request_id}`로 상태를 확인합니다. 새 버전보다
 오래된 제출만 대상으로 고정하며 진행 중인 구버전 실행은 먼저 완료합니다.

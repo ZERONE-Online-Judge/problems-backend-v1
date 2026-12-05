@@ -203,7 +203,7 @@ def test_init_backfills_all_legacy_rows_and_preserves_current_batches(problem):
         row = db.execute("SELECT problem_revision_id,run_id FROM submissions").fetchone()
         assert row["problem_revision_id"] is not None and row["run_id"] == result["id"]
         assert submissions.batch_rows(db, result["id"])[0] == before
-        assert db.execute("SELECT count(*) FROM problem_revisions").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM problem_revisions").fetchone()[0] == 2
 
 
 def test_review_initializes_the_first_revision_for_legacy_cli_insert(problem):

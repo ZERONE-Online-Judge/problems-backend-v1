@@ -1,3 +1,4 @@
+from .submission_catalog import require_current as require_current_catalog, wire as assignment_profile
 """Editor-compatible bounded snapshots and complete-suite result reduction.
 
 The package is immutable. A persisted batch contains original testcase indexes;
@@ -8,6 +9,7 @@ import hashlib
 import json
 import shutil
 import zipfile
+from .package_reader import open_package
 
 from .publications import SOURCE_NAMES, archive_path
 
@@ -37,7 +39,7 @@ def plan(job, spec):
         raise ValueError("Source code exceeds 1 MiB")
     code_sha = hashlib.sha256(code).hexdigest()
     paths = data_paths(spec)
-    with zipfile.ZipFile(archive_path(job["digest"])) as package:
+    with open_package(archive_path(job["digest"])) as package:
         sizes = {sha: package.getinfo(path).file_size for sha, path in paths.items()}
     if any(size > MAX_FILE_BYTES for size in sizes.values()):
         raise ValueError("A judge data file exceeds 128 MiB")
@@ -77,6 +79,7 @@ def plan(job, spec):
 
 
 def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None):
+    require_current_catalog(job)
     document = json.loads(job["document"])
     code = job["source_code"].encode()
     if len(code) > MAX_SOURCE_BYTES:
@@ -89,7 +92,7 @@ def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None):
     subset = {**spec, "testcases": cases}
     paths = data_paths(subset)
     manifest = {
-        "format": "zoj-editor-judge-v1", "operation_id": operation_id or job.get("execution_id") or job["id"],
+        "format": "zoj-editor-judge-v1", **assignment_profile(job["language"]), "operation_id": operation_id or job.get("execution_id") or job["id"],
         "project_id": hashlib.sha256(("problems:" + str(job["problem_id"])).encode()).hexdigest()[:32],
         "context_hash": job["digest"],
         "source": {"name": SOURCE_NAMES[job["language"]], "language": job["language"], "sha256": code_sha},
@@ -104,7 +107,7 @@ def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None):
     raw_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
     if len(raw_manifest) > MAX_MANIFEST_BYTES:
         raise ValueError("Judge manifest exceeds 2 MiB")
-    with zipfile.ZipFile(archive_path(job["digest"])) as package:
+    with open_package(archive_path(job["digest"])) as package:
         sizes = {sha: package.getinfo(path).file_size for sha, path in paths.items() if sha != code_sha}
         if any(size > MAX_FILE_BYTES for size in sizes.values()) or sum(sizes.values()) + len(code) > MAX_CONTENT_BYTES:
             raise ValueError("Judge batch exceeds the Editor data limits")

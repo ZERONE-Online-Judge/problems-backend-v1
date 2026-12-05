@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from .config import settings
+from .judge_catalog import CATALOG_ID, CATALOG_DIGEST
 
 
 SCHEMA = """
@@ -34,6 +35,8 @@ CREATE TABLE IF NOT EXISTS submissions (
     account_id TEXT NOT NULL,
     author_handle TEXT,
     language TEXT NOT NULL,
+    language_catalog TEXT NOT NULL DEFAULT '__CATALOG__',
+    language_catalog_digest TEXT DEFAULT '__DIGEST__',
     source_code TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'waiting',
     created_at TEXT NOT NULL,
@@ -134,6 +137,10 @@ CREATE TABLE IF NOT EXISTS rejudge_requests (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rejudge_legacy_skips (
+    request_id TEXT PRIMARY KEY REFERENCES rejudge_requests(id),
+    skipped_count INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rejudge_items (
     request_id TEXT NOT NULL REFERENCES rejudge_requests(id),
     submission_id TEXT NOT NULL REFERENCES submissions(id),
@@ -188,6 +195,7 @@ WHEN NEW.problem_revision_id IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM problem_revisions WHERE id=NEW.problem_revision_id AND problem_id=NEW.problem_id)
 BEGIN SELECT RAISE(ABORT, 'Submission revision belongs to another problem'); END;
 """
+SCHEMA = SCHEMA.replace("__CATALOG__", CATALOG_ID).replace("__DIGEST__", CATALOG_DIGEST)
 
 
 def now():
@@ -235,7 +243,12 @@ def init_db():
                           WHERE rejudge_requests.id=rejudge_items.request_id)""")
         db.execute("DROP INDEX IF EXISTS rejudge_one_active_submission")
         db.commit()
-        db.executescript(SCHEMA)
+        if columns and "language_catalog" not in columns:
+            db.execute("ALTER TABLE submissions ADD COLUMN language_catalog TEXT NOT NULL DEFAULT 'legacy-v1'")
+        if columns and "language_catalog_digest" not in columns:
+            db.execute("ALTER TABLE submissions ADD COLUMN language_catalog_digest TEXT")
+        db.commit()
+        db.executescript(SCHEMA.replace("__CATALOG__", CATALOG_ID).replace("__DIGEST__", CATALOG_DIGEST))
         db.execute("BEGIN IMMEDIATE")
         columns = {row["name"] for row in db.execute("PRAGMA table_info(submissions)")}
         if "author_handle" not in columns:
@@ -253,6 +266,9 @@ def init_db():
         for row in db.execute("SELECT id FROM publications").fetchall():
             revision = ensure_current_revision(db, row["id"])
             pin_legacy_submissions(db, row["id"], revision["id"])
+        from .catalog_migration import migrate_publications, protect_records
+        migrate_publications(db)
+        protect_records(db)
         db.execute("CREATE INDEX IF NOT EXISTS submission_public_latest ON submissions(created_at DESC, id DESC)")
         db.execute("CREATE INDEX IF NOT EXISTS submission_public_handle ON submissions(author_handle, created_at DESC, id DESC)")
         db.commit()

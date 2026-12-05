@@ -8,6 +8,7 @@ import pytest
 
 from problems_service import package_changes as changes
 from problems_service.config import settings
+from problems_service.judge_catalog import ACTIVE_LANGUAGES, CATALOG_ID, CATALOG_DIGEST
 
 
 def sha(data):
@@ -102,6 +103,76 @@ def test_current_export_has_an_unverified_complete_editor_snapshot_without_mutat
     assert manifest["problem"]["allowed_languages"] == ["cpp17", "python311"]
     if snapshot:
         assert saved["document"]["testsets"]["tests"]["tests"]["1"]["command"] == "gen 1"
+
+
+@pytest.mark.parametrize('language',ACTIVE_LANGUAGES)
+def test_editor_snapshot_keeps_explicit_source_profiles_and_python_limits(context,language):
+    revision,manifest=native(context)
+    manifest['problem']['language_resource_limits']={'python311':{'time_limit_ms':777},
+                                                     'python313':{'time_limit_ms':999}}
+    source=next(asset for asset in manifest['assets'] if asset['category']=='package-files/main-solution')
+    source['source_language']=language
+    with zipfile.ZipFile(changes.archive_path(revision['digest'])) as package:
+        payloads={entry['path']:{**entry,'bytes':package.read(entry['path'])} for entry in manifest['files']}
+    document=changes.editor_snapshot(manifest,None,payloads,3)['document']
+    assert document['solutions']['main.cpp']['language']==language
+    assert document['language_resource_limits']==manifest['problem']['language_resource_limits']
+    assert (document['catalog_id'],document['catalog_digest'])==(CATALOG_ID,CATALOG_DIGEST)
+
+
+@pytest.mark.parametrize('extension,language',[
+    ('.c','c99'),('.cpp','cpp17'),('.cc','cpp17'),('.cxx','cpp17'),('.C','cpp17'),
+    ('.py','python311'),('.java','java8'),('.kt','kotlin'),('.js','javascript'),
+    ('.ts','typescript'),('.cs','csharp'),('.go','go'),('.rs','rust2024'),('.JS','javascript'),
+    ('.txt','text'),('.unknown','text')])
+def test_untyped_native_assets_restore_their_supported_language_family(context,extension,language):
+    revision,manifest=native(context)
+    source=next(asset for asset in manifest['assets'] if asset['category']=='package-files/main-solution')
+    source['original_filename']='untyped'+extension
+    assert 'source_language' not in source
+    with zipfile.ZipFile(changes.archive_path(revision['digest'])) as package:
+        payloads={entry['path']:{**entry,'bytes':package.read(entry['path'])} for entry in manifest['files']}
+    document=changes.editor_snapshot(manifest,None,payloads,3)['document']
+    assert document['solutions']['untyped'+extension]['language']==language
+
+
+@pytest.mark.parametrize('explicit,expected',[(None,'python313'),('python314','python314'),('java25','java25')])
+def test_reused_source_bytes_keep_snapshot_version_or_explicit_new_version(context,explicit,expected):
+    revision,manifest=native(context)
+    with zipfile.ZipFile(changes.archive_path(revision['digest'])) as package:
+        payloads={entry['path']:{**entry,'bytes':package.read(entry['path'])} for entry in manifest['files']}
+    previous=changes.editor_snapshot(deepcopy(manifest),None,deepcopy(payloads),2)
+    previous['document']['solutions']['main.cpp']['language']='python313'
+    original=deepcopy(previous)
+    source=next(asset for asset in manifest['assets'] if asset['category']=='package-files/main-solution')
+    if explicit:
+        source['source_language']=explicit
+    restored=changes.editor_snapshot(manifest,previous,payloads,3)['document']
+    assert restored['solutions']['main.cpp']['language']==expected
+    assert previous==original
+
+
+def test_identical_source_bytes_do_not_collapse_distinct_explicit_versions(context):
+    from problems_service.judge_catalog import PROFILES
+    revision,manifest=native(context)
+    with zipfile.ZipFile(changes.archive_path(revision['digest'])) as package:
+        payloads={entry['path']:{**entry,'bytes':package.read(entry['path'])} for entry in manifest['files']}
+    previous=changes.editor_snapshot(deepcopy(manifest),None,deepcopy(payloads),2)
+    prototype=previous['document']['solutions']['main.cpp']
+    native_source=next(asset for asset in manifest['assets'] if asset['category']=='package-files/main-solution')
+    manifest['assets'].remove(native_source)
+    previous['document']['solutions']={}
+    expected={}
+    for index,language in enumerate(ACTIVE_LANGUAGES):
+        name=language+PROFILES[language]['sourceExtension']
+        previous['document']['solutions'][name]={**prototype,'name':name,'language':language}
+        manifest['assets'].append({**native_source,'id':'asset-'+str(100+index),'original_filename':name,
+                                  'source_language':language})
+        expected[name]=language
+    original=deepcopy(previous)
+    restored=changes.editor_snapshot(manifest,previous,payloads,3)['document']
+    assert {name:source['language'] for name,source in restored['solutions'].items()}==expected
+    assert previous==original
 
 
 def test_current_statement_and_separate_asset_revision_are_preserved(context):

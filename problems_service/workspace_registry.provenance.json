@@ -1,0 +1,6 @@
+{
+  "canonical_source": "judge-agent-v1/app/workspace_registry.py",
+  "revision": "e9fe385",
+  "sha256": "7f86571b15a57841d67a68b2773aff35e93d2d84c9a41e936872cae6660f8eae",
+  "shared_semantics": "Marked inactive directories only; Problems API upload leases allow concurrent workers without an instance fence."
+}

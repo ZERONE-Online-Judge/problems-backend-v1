@@ -1,3 +1,4 @@
+from .temporary_workspaces import directory as temporary_directory
 """Reviewed Editor updates preserve the public problem number and old versions."""
 
 import hashlib
@@ -8,6 +9,7 @@ import tempfile
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 import zipfile
+from .package_reader import open_package
 
 from fastapi import APIRouter, Depends, HTTPException, Path as ApiPath, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -154,6 +156,8 @@ def prepare_update(path, digest, source_id, source_revision, author, target, exp
             raise HTTPException(409, "공개 문제가 변경되었습니다. 현재 버전을 다시 확인해 주세요.")
     with path.open("rb") as package:
         validated = core_judge.validate_package(package)
+        from .catalog_migration import normalize_spec
+        validated = normalize_spec(validated)
     # Uploading and validation can take minutes. Do not retain an operator's
     # old grants or suspension state from before the upload.
     access = author_access(author)
@@ -229,7 +233,7 @@ async def submit_update(
         raise HTTPException(429, "다른 공개 요청을 처리 중입니다. 잠시 후 다시 시도하세요.")
     try:
         author = await run_in_threadpool(publications.publishing_account, email)
-        with tempfile.TemporaryDirectory(dir=publications.settings.data_dir / "packages") as directory:
+        with temporary_directory() as directory:
             path = Path(directory) / "update.zip"
             digest = hashlib.sha256()
             size = 0
@@ -289,7 +293,7 @@ def change_diff(current, document, judge, candidate_digest=None, *, candidate_pa
     def image_hashes(doc, package_digest, path=None):
         if not doc.get("assets"):
             return {}
-        with zipfile.ZipFile(path if path is not None else publications.archive_path(package_digest)) as package:
+        with open_package(path if path is not None else publications.archive_path(package_digest)) as package:
             manifest = json.loads(package.read("manifest.json"))
         files = {item["path"]: item for item in manifest["files"]}
         return {key: (media["mime_type"], files[media["path"]]["sha256"], files[media["path"]]["size"])
@@ -422,7 +426,7 @@ def review_asset(request_id: RequestId, asset_id: str, db: Db, actor=Depends(rev
     media = json.loads(row["document"]).get("assets", {}).get(asset_id)
     if not media:
         raise HTTPException(404, "지문 이미지를 찾을 수 없습니다.")
-    with zipfile.ZipFile(publications.archive_path(row["digest"])) as package:
+    with open_package(publications.archive_path(row["digest"])) as package:
         info = package.getinfo(media["path"])
         if info.file_size > 10 * 1024**2:
             raise HTTPException(413, "미리보기 이미지가 너무 큽니다.")

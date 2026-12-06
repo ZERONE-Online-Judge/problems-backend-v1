@@ -9,25 +9,18 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import community, core_admin, discovery, groups, identity_routes, management, publication_updates, publications, rejudging, submissions, workbooks
 from .config import settings
-from .db import init_db
+from .background import background, verify_database
 
 
 @asynccontextmanager
 async def lifespan(app):
-    await asyncio.to_thread(init_db)
-    from .temporary_workspaces import recover
-    await asyncio.to_thread(recover)
-    stop = asyncio.Event()
-    worker = asyncio.create_task(submissions.dispatch(stop))
-    proposal_worker = asyncio.create_task(management.dispatch(stop))
-    rejudge_worker = asyncio.create_task(rejudging.dispatch(stop))
-    try:
+    if settings.process_role == "api":
+        # A staged HTTP process must not migrate, recover workspaces or claim jobs.
+        await asyncio.to_thread(verify_database, settings.schema_signature)
         yield
-    finally:
-        stop.set()
-        await worker
-        await proposal_worker
-        await rejudge_worker
+    else:
+        async with background():
+            yield
 
 
 app = FastAPI(title="ZOJ Problems API", lifespan=lifespan,
@@ -79,4 +72,5 @@ for router in (
 
 @app.get("/api/health")
 def health():
-    return {"service": "zoj-problems", "status": "ok", "release": settings.release_sha}
+    return {"service": "zoj-problems", "status": "ok", "release": settings.release_sha,
+            "process_role": settings.process_role}

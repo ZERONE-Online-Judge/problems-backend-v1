@@ -1,4 +1,5 @@
 FROM python:3.12-slim
+LABEL kr.zoj.problems.runtime-contract="bluegreen-v1"
 
 ENV PYTHONUNBUFFERED=1 PROBLEMS_DATA_DIR=/data
 WORKDIR /srv

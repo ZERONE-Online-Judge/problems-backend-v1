@@ -1,0 +1,314 @@
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+spec = importlib.util.spec_from_file_location('bluegreen', Path(__file__).parents[1] / 'deploy/bluegreen.py')
+bg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bg)
+A, B, C = 'a' * 40, 'b' * 40, 'c' * 40
+
+
+class FakeDocker:
+    def __init__(self):
+        self.calls = []
+        self.running = {'worker-old': True, 'worker-new': False}
+        self.fail_edge_once = False
+        self.stuck = False
+        self.gateway_labels = None
+    def inspect(self, name):
+        if name == 'zoj-problems-private-gateway':
+            if self.gateway_labels is None:
+                raise bg.DeploymentError('not created')
+            return {'Id': 'gateway-id', 'Image': 'edge-image', 'Config': {'Labels': self.gateway_labels}, 'State': {'Running': True}}
+        if name == 'edge':
+            return {'Id': 'edge-id', 'Image': 'edge-image', 'State': {'Running': True},
+                    'NetworkSettings': {'Networks': {'network': {'IPAddress': '172.18.0.3'}}}}
+        return {'State': {'Running': self.running.get(name, False)}}
+    def run(self, *args, **kwargs):
+        self.calls.append(args)
+        if args[0] == 'start':
+            self.running[args[1]] = True
+        if args[0] == 'run' and 'zoj-problems-private-gateway' in args:
+            label = args[args.index('--label') + 1]
+            self.gateway_labels = dict([label.split('=', 1)])
+        return b''
+    def exec(self, *args, **kwargs):
+        self.calls.append(('exec', *args))
+    def healthy_api(self, *args):
+        self.calls.append(('healthy', *args))
+    def wait(self, name, check):
+        self.calls.append(('wait', name))
+    def drain(self, name):
+        self.calls.append(('drain', name))
+        if self.stuck:
+            raise bg.DeploymentError('Graceful drain still running')
+        self.running[name] = False
+    def edge(self, name, config):
+        self.calls.append(('edge', name, config))
+        if self.fail_edge_once:
+            self.fail_edge_once = False
+            raise bg.DeploymentError('nginx check failed')
+
+
+@pytest.fixture
+def deployment(tmp_path, monkeypatch):
+    docker = FakeDocker()
+    controller = bg.Controller(tmp_path, docker)
+    old = {'api': A, 'web': B, 'api_name': 'api-old', 'web_name': 'web-old',
+           'worker_name': 'worker-old', 'color': 'blue'}
+    state = {'schema': 'problems-bluegreen/v1', 'active': old, 'retained': [old],
+             'edge': {'name': 'edge', 'id': 'edge-id', 'image': 'edge-image', 'ip': '172.18.0.3'},
+             'network': 'network', 'ingress': '10.10.10.10/32', 'origin': 'https://problems.zoj.kr'}
+    controller.save(state)
+    monkeypatch.setattr(controller, 'private_routes', lambda s, r: docker.calls.append(('private', r['api_name'])))
+    monkeypatch.setattr(controller, 'probe', lambda s, r: docker.calls.append(('probe', r['api'], r['web'])))
+    return controller, docker, state, monkeypatch
+
+
+def test_web_only_switch_preserves_api_and_background_work(deployment):
+    controller, docker, state, monkeypatch = deployment
+    target = state['active'] | {'web': C, 'web_name': 'web-new', 'color': 'green'}
+    monkeypatch.setattr(controller, 'stage', lambda *a: target)
+    controller.deploy(A, C)
+    assert controller.state()['active'] == target
+    assert controller.state()['previous'] == state['active']
+    assert not any(c[0] in {'drain', 'start', 'run'} for c in docker.calls)
+    assert docker.running['worker-old']
+
+
+def test_failed_proxy_switch_restores_routes_and_original_worker(deployment):
+    controller, docker, state, monkeypatch = deployment
+    target = state['active'] | {'api': C, 'api_name': 'api-new', 'worker_name': 'worker-new', 'color': 'green'}
+    monkeypatch.setattr(controller, 'stage', lambda *a: target)
+    def start_worker(*args):
+        docker.calls.append(('new-worker',))
+        assert not docker.running['worker-old']
+        docker.running['worker-new'] = True
+    monkeypatch.setattr(controller, 'start_worker', start_worker)
+    docker.fail_edge_once = True
+    with pytest.raises(bg.DeploymentError, match='nginx'):
+        controller.deploy(C, B)
+    assert controller.state()['active'] == state['active']
+    assert docker.running['worker-old'] and not docker.running['worker-new']
+    assert ('drain', 'worker-old') in docker.calls
+    assert ('drain', 'worker-new') in docker.calls
+    assert docker.calls.index(('drain', 'worker-new')) < docker.calls.index(('start', 'worker-old'))
+    assert not any(c[0] in {'rm', 'kill', 'down', 'volume'} for c in docker.calls)
+
+
+def test_unfinished_drain_never_starts_a_second_worker_and_keeps_recovery_journal(deployment):
+    controller, docker, state, monkeypatch = deployment
+    target = state['active'] | {'api': C, 'api_name': 'api-new', 'worker_name': 'worker-new'}
+    monkeypatch.setattr(controller, 'stage', lambda *a: target)
+    monkeypatch.setattr(controller, 'start_worker', lambda *a: pytest.fail('overlapping worker'))
+    docker.stuck = True
+    with pytest.raises(bg.DeploymentError):
+        controller.deploy(C, B)
+    assert (controller.directory / 'pending.json').is_file()
+    assert not any(c[0] == 'start' for c in docker.calls)
+    with pytest.raises(bg.DeploymentError, match='recovery'):
+        controller.state()
+
+
+def test_changed_public_anchor_rejected_before_staging(deployment):
+    controller, docker, state, monkeypatch = deployment
+    state['edge']['id'] = 'replaced'
+    controller.save(state)
+    monkeypatch.setattr(controller, 'stage', lambda *a: pytest.fail('stage before identity check'))
+    with pytest.raises(bg.DeploymentError, match='replaced'):
+        controller.deploy(A, C)
+
+
+def test_health_failure_during_staging_keeps_live_routing_unchanged(deployment):
+    controller, docker, state, monkeypatch = deployment
+    def stage(*args):
+        raise bg.DeploymentError('release mismatch')
+    monkeypatch.setattr(controller, 'stage', stage)
+    with pytest.raises(bg.DeploymentError, match='mismatch'):
+        controller.deploy(A, C)
+    assert not docker.calls
+    assert controller.state()['active'] == state['active']
+
+
+def test_renderer_rejects_injection_and_keeps_service_and_cookie_boundaries():
+    with pytest.raises(bg.DeploymentError):
+        bg.render_edge('api:8073; return 200', 'web:80', 'old:80', '10.10.10.10/32')
+    config = bg.render_edge('api:8073', 'web:80', 'old:80', '10.10.10.10/32').decode()
+    assert '${PROBLEMS_' not in config
+    assert 'geo $realip_remote_addr' in config
+    assert 'location ^~ /problems-api/internal/ { return 404; }' in config
+    assert config.count('proxy_set_header Cookie $http_cookie') == 1
+    assert config.count('client_max_body_size 2g;') == 2
+    assert config.count('proxy_request_buffering off;') == 2
+    assert 'error_page 404 = @previous_assets' in config
+    assert 'location @anchor_assets { try_files $uri =404; }' in config
+    assert 'no-store, no-cache, must-revalidate' in config
+    private = bg.render_private('api-new').decode()
+    assert 'proxy_set_header Authorization $http_authorization' in private
+    assert 'proxy_set_header Origin $http_origin' in private
+    assert 'proxy_request_buffering off' in private
+
+
+def test_atomic_records_are_private_and_public_summary_excludes_secrets(tmp_path):
+    target = tmp_path / 'record.json'
+    bg.write_json(target, {'active': {'api': A}})
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert json.loads(target.read_text())['active']['api'] == A
+
+
+def test_explicit_recovery_finishes_uncertain_drain_before_restarting_owner(deployment):
+    controller, docker, state, monkeypatch = deployment
+    target = state['active'] | {'api': C, 'api_name': 'api-new', 'worker_name': 'worker-new'}
+    bg.write_json(controller.directory / 'pending.json', {'old': state['active'], 'new': target, 'phase': 'staged'})
+    docker.running['worker-new'] = True
+    controller.recover()
+    assert controller.state()['active'] == state['active']
+    assert not docker.running['worker-new'] and docker.running['worker-old']
+    assert docker.calls.index(('drain', 'worker-new')) < docker.calls.index(('start', 'worker-old'))
+    assert docker.calls.index(('drain', 'worker-old')) < docker.calls.index(('start', 'worker-old'))
+    assert not (controller.directory / 'pending.json').exists()
+
+
+def test_bootstrap_requires_deliberate_private_port_handoff(deployment):
+    controller, docker, state, monkeypatch = deployment
+    controller.record.unlink()
+    with pytest.raises(bg.DeploymentError, match='one-time private'):
+        controller.bootstrap(A, B, 'api-id', 'edge-id', False)
+    assert not docker.calls
+
+
+def test_bootstrap_routes_browser_first_and_drains_legacy_before_worker(tmp_path, monkeypatch):
+    docker = FakeDocker()
+    docker.running['zoj-problems-api-1'] = True
+    live = {'Id': 'legacy-api-id', 'State': {'Running': True}, 'Config': {'Env': [
+        'PROBLEMS_RELEASE_SHA=' + A, 'PROBLEMS_SITE_ORIGIN=https://problems.zoj.kr', 'PRIVATE_KEY=not-printed']},
+        'NetworkSettings': {'Networks': {'network': {'IPAddress': '172.18.0.2'}}},
+        'Mounts': [{'Destination': '/data', 'Type': 'volume', 'RW': True, 'Name': 'real-data'},
+                   {'Destination': '/etc/zoj-judge-tls/ca.crt', 'Type': 'bind', 'RW': False, 'Source': '/etc/zoj/ca.crt'}],
+        'HostConfig': {'PortBindings': {'8073/tcp': [{'HostIp': '10.10.10.138', 'HostPort': '8073'}]}}}
+    edge = {'Id': 'legacy-edge-id', 'Image': 'edge-image', 'State': {'Running': True},
+            'Config': {'Env': ['PROBLEMS_INGRESS_CIDR=10.10.10.10/32']},
+            'NetworkSettings': {'Networks': {'network': {'IPAddress': '172.18.0.3'}}}}
+    original_inspect = docker.inspect
+    monkeypatch.setattr(docker, 'inspect', lambda name: live if name == 'zoj-problems-api-1' else
+                        edge if name == 'zoj-problems-web-1' else original_inspect(name))
+    def execute(name, *args, **kwargs):
+        docker.calls.append(('exec', name, *args))
+        if args == ('cat', '/usr/share/nginx/html/release.txt'):
+            return (B + '\n').encode()
+        if args[:2] == ('python', '-c'):
+            return ('f' * 64 + '\n').encode()
+        return b'legacy-config\n'
+    monkeypatch.setattr(docker, 'exec', execute)
+    controller = bg.Controller(tmp_path, docker)
+    target = {'api': C, 'web': C, 'api_name': 'api-new', 'web_name': 'web-new',
+              'worker_name': 'worker-new', 'color': 'blue'}
+    monkeypatch.setattr(controller, 'stage', lambda *a: target)
+    monkeypatch.setattr(controller, 'retain_assets', lambda *a: None)
+    monkeypatch.setattr(controller, 'probe', lambda *a: docker.calls.append(('public-probe',)))
+    def worker(*args):
+        assert not docker.running['zoj-problems-api-1']
+        docker.calls.append(('start-worker',))
+    monkeypatch.setattr(controller, 'start_worker', worker)
+    monkeypatch.setattr(controller, 'private_routes', lambda *a: None)
+    state = controller.bootstrap(C, C, 'legacy-api-id', 'legacy-edge-id', True)
+    assert state['active'] == target
+    edge_index = next(i for i, c in enumerate(docker.calls) if c[0] == 'edge')
+    assert edge_index < docker.calls.index(('drain', 'zoj-problems-api-1'))
+    assert docker.calls.index(('drain', 'zoj-problems-api-1')) < docker.calls.index(('start-worker',))
+    assert not (controller.directory / 'pending.json').exists()
+    assert (controller.directory / 'api.env').stat().st_mode & 0o777 == 0o600
+    assert 'PRIVATE_KEY' not in controller.record.read_text()
+    assert not any(c[0] in {'down', 'volume', 'rm'} for c in docker.calls)
+    assert any('10.10.10.138:8073:8073' in c for c in docker.calls)
+
+
+def test_post_reload_probe_allows_old_workers_to_drain(deployment):
+    controller, docker, state, monkeypatch = deployment
+    # Exercise the real probe after removing this fixture's shortcut.
+    monkeypatch.setattr(controller, 'probe', bg.Controller.probe.__get__(controller))
+    replies = iter([{'release': 'old', 'status': 'ok'}, {'revision': B, 'schemaVersion': 1},
+                    {'release': A, 'status': 'ok'}, {'revision': B, 'schemaVersion': 1}])
+    monkeypatch.setattr(controller, 'public_json', lambda url: next(replies))
+    sleeps = []
+    monkeypatch.setattr(bg.time, 'sleep', lambda seconds: sleeps.append(seconds))
+    controller.probe(state, state['active'])
+    assert sleeps == [1]
+
+
+def test_bootstrap_recovery_after_state_commit_removes_stale_new_active_record(deployment):
+    controller, docker, state, monkeypatch = deployment
+    old = {'api': A, 'web': B, 'api_name': 'legacy-api', 'web_name': 'edge',
+           'worker_name': None, 'color': 'legacy'}
+    candidate = state['active'] | {'api': C, 'api_name': 'api-new', 'worker_name': 'worker-new'}
+    original = state | {'active': old, 'retained': [], 'bootstrapping': True}
+    # Simulate a crash after the new state.json commit, before pending unlink.
+    controller.save(state | {'active': candidate})
+    bg.atomic(controller.directory / 'edge.conf', b'new canonical config')
+    bg.atomic(controller.directory / 'legacy-edge-config', b'old config')
+    bg.atomic(controller.directory / 'legacy-edge-template', b'old template')
+    bg.write_json(controller.directory / 'pending.json', {'phase': 'bootstrap', 'old': old,
+                  'new': candidate, 'state': original, 'legacy_api_id': 'legacy-id'})
+    docker.running['worker-new'] = True
+    original_inspect = docker.inspect
+    def inspect(name):
+        if name == 'zoj-problems-private-gateway':
+            raise bg.DeploymentError('not created')
+        if name == 'legacy-api':
+            return {'Id': 'legacy-id', 'State': {'Running': docker.running.get(name, False)}}
+        return original_inspect(name)
+    monkeypatch.setattr(docker, 'inspect', inspect)
+    monkeypatch.setattr(docker, 'put', lambda *a: docker.calls.append(('put', *a)), raising=False)
+    monkeypatch.setattr(controller, 'public_json', lambda url: {'release': A})
+    controller.recover()
+    assert docker.running['legacy-api'] and not docker.running['worker-new']
+    assert not controller.record.exists()
+    assert not (controller.directory / 'edge.conf').exists()
+    assert not (controller.directory / 'pending.json').exists()
+    with pytest.raises(bg.DeploymentError, match='bootstrap'):
+        controller.state()
+
+
+def test_pre_role_api_revision_is_rejected_before_container_start(tmp_path):
+    api = tmp_path / 'api'
+    (api / 'problems_service').mkdir(parents=True)
+    (api / 'problems_service/main.py').write_text('legacy lifecycle: init_db and dispatch unconditionally')
+    with pytest.raises(bg.DeploymentError, match='predates'):
+        bg.validate_api_contract(api)
+    (api / 'problems_service/deployment_contract.json').write_text(json.dumps(bg.RUNTIME_CONTRACT))
+    bg.validate_api_contract(api)
+    (api / 'problems_service/deployment_contract.json').write_text('{"version":0}')
+    with pytest.raises(bg.DeploymentError, match='Unsupported'):
+        bg.validate_api_contract(api)
+
+
+def test_bootstrap_of_legacy_main_is_blocked_before_any_docker_start(deployment):
+    controller, docker, state, monkeypatch = deployment
+    monkeypatch.setattr(controller, 'check_capacity', lambda: None)
+    def old_archive(repo, revision, target):
+        (target / 'problems_service').mkdir(parents=True)
+        (target / 'problems_service/main.py').write_text('old unconditional dispatch')
+    monkeypatch.setattr(bg, 'pinned_source', old_archive)
+    with pytest.raises(bg.DeploymentError, match='predates'):
+        controller.stage(state | {'bootstrapping': True}, A, B)
+    assert not docker.calls
+
+
+def test_original_installation_rollback_needs_explicit_private_gap_acknowledgement(deployment):
+    controller, docker, state, monkeypatch = deployment
+    with pytest.raises(bg.DeploymentError, match='acknowledgement'):
+        controller.rollback_bootstrap(False)
+    assert not docker.calls
+    legacy = {'api': A, 'web': B, 'api_name': 'legacy-api', 'web_name': 'edge', 'worker_name': None}
+    controller.save(state | {'bootstrap_legacy': {'release': legacy, 'api_id': 'old-id'}})
+    def recover():
+        pending = json.loads((controller.directory / 'pending.json').read_text())
+        assert pending['phase'] == 'bootstrap'
+        assert pending['legacy_api_id'] == 'old-id'
+        assert pending['old'] == legacy
+        assert pending['new'] == state['active']
+        return state
+    monkeypatch.setattr(controller, 'recover', recover)
+    controller.rollback_bootstrap(True)

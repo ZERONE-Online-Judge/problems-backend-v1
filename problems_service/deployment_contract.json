@@ -1,0 +1,1 @@
+{"version":1,"http_only_role":"api","worker_module":"problems_service.worker","worker_lock":"/data/.dispatch.lock","standby_schema_check":"readonly-v1"}

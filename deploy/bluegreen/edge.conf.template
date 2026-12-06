@@ -1,0 +1,165 @@
+geo $realip_remote_addr $problems_ingress_allowed {
+    default 0;
+    ${PROBLEMS_INGRESS_CIDR} 1;
+}
+geo $realip_remote_addr $problems_health_allowed {
+    default 0;
+    127.0.0.1/32 1;
+    ::1/128 1;
+}
+map "$problems_ingress_allowed:$problems_health_allowed:$uri" $problems_request_allowed {
+    default 0;
+    ~^1: 1;
+    "0:1:/healthz" 1;
+}
+server {
+    listen 80;
+    server_name problems.zoj.kr;
+    root /usr/share/nginx/html;
+    index index.html;
+    client_max_body_size 64m;
+    set_real_ip_from ${PROBLEMS_INGRESS_CIDR};
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
+    if ($problems_request_allowed = 0) { return 403; }
+    include /etc/nginx/snippets/problems-security-headers.conf;
+
+    location = /healthz {
+        if ($problems_health_allowed = 0) { return 403; }
+        access_log off;
+        default_type text/plain;
+        include /etc/nginx/snippets/problems-security-headers.conf;
+        add_header Cache-Control no-store;
+        try_files /release.txt =503;
+    }
+
+    # Only the identity exchange routes receive the shared SSO cookie.
+    location ~ ^/api/auth/general/problems-(?:sso|id|logout)$ {
+        proxy_pass http://${PROBLEMS_API_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Cookie $http_cookie;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 30s;
+        include /etc/nginx/snippets/problems-security-headers.conf;
+        add_header Cache-Control no-store;
+    }
+
+    # Resolve the optional public feed on demand so Main downtime cannot
+    # prevent the independent Problems web server from starting.
+    location = /api/public/service-notices {
+        if ($request_method !~ ^(GET|HEAD)$) { return 405; }
+        resolver 127.0.0.11 valid=60s ipv6=off;
+        resolver_timeout 2s;
+        set $problems_notices_origin http://10.10.10.101:8080;
+        proxy_pass $problems_notices_origin/api/public/service-notices;
+        proxy_method GET;
+        proxy_http_version 1.1;
+        proxy_ssl_server_name on;
+        proxy_ssl_name zoj.kr;
+        proxy_ssl_verify on;
+        proxy_ssl_verify_depth 4;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Host zoj.kr;
+        proxy_set_header Accept application/json;
+        proxy_set_header Content-Length "";
+        proxy_set_header Connection "";
+        proxy_hide_header Set-Cookie;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 4s;
+        proxy_send_timeout 4s;
+    }
+
+    # Service-only routes are reachable through the private LAN API, never
+    # through the browser-facing proxy. Nginx matches normalized URI paths.
+    location = /problems-api/internal { return 404; }
+    location ^~ /problems-api/internal/ { return 404; }
+
+    # Editor sends verified ZOJ packages here. Stream the shared 2 GiB
+    # package allowance; other browser API routes keep their smaller limit.
+    location = /problems-api/editor/problems/publication-requests {
+        client_max_body_size 2g;
+        proxy_request_buffering off;
+        proxy_pass http://${PROBLEMS_API_UPSTREAM}/api/editor/problems/publication-requests;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Cookie "";
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+        proxy_hide_header Set-Cookie;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    location = /problems-api/editor/problems/publication-updates {
+        client_max_body_size 2g;
+        proxy_request_buffering off;
+        proxy_pass http://${PROBLEMS_API_UPSTREAM}/api/editor/problems/publication-updates;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Cookie "";
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+        proxy_hide_header Set-Cookie;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    location ^~ /problems-api/ {
+        proxy_pass http://${PROBLEMS_API_UPSTREAM}/api/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Cookie "";
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+        proxy_hide_header Set-Cookie;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 60s;
+    }
+    location /api/ { return 404; }
+    location = /problems-api { return 404; }
+
+    # A missing old hashed chunk falls through retained releases, never index.html.
+    location = /version.json {
+        proxy_pass http://${PROBLEMS_WEB_UPSTREAM};
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_hide_header Cache-Control;
+        include /etc/nginx/snippets/problems-security-headers.conf;
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+    }
+    location /assets/ {
+        proxy_pass http://${PROBLEMS_WEB_UPSTREAM};
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_intercept_errors on;
+        error_page 404 = @previous_assets;
+    }
+    location @previous_assets {
+        proxy_pass http://${PROBLEMS_PREVIOUS_WEB_UPSTREAM};
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_intercept_errors on;
+        error_page 404 = @anchor_assets;
+    }
+    location @anchor_assets { try_files $uri =404; }
+    location / {
+        proxy_pass http://${PROBLEMS_WEB_UPSTREAM};
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_hide_header Cache-Control;
+        include /etc/nginx/snippets/problems-security-headers.conf;
+        add_header Cache-Control no-cache;
+    }
+}

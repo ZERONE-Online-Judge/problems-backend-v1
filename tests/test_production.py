@@ -63,3 +63,9 @@ def test_anonymous_auth_failures_and_logout_are_not_cached():
         assert response.status_code in {401, 403, 503}
         assert response.headers["cache-control"] == "private, no-store"
         assert response.headers["x-content-type-options"] == "nosniff"
+
+
+def test_production_http_only_role_requires_explicit_schema_signature():
+    with pytest.raises(ValidationError):
+        production(process_role='api')
+    assert production(process_role='api', schema_signature='a' * 64).process_role == 'api'

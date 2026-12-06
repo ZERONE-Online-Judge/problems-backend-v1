@@ -11,6 +11,8 @@ class Config(BaseSettings):
 
     env: Literal["development", "production"] = "development"
     release_sha: str = Field(default="development", pattern=r"^(?:development|[0-9a-f]{40})$")
+    process_role: Literal["all", "api"] = "all"
+    schema_signature: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     data_dir: Path = Path("./problems-data")
     sso_api_url: AnyHttpUrl | None = None
     sso_client_secret: SecretStr | None = None
@@ -61,6 +63,8 @@ class Config(BaseSettings):
     def validate_production(self):
         if self.env != "production":
             return self
+        if self.process_role == "api" and self.schema_signature is None:
+            raise ValueError("Production HTTP-only startup requires a verified database schema signature")
         if self.sso_api_url is None or self.core_judge_api_url is None:
             raise ValueError("Production Problems requires shared SSO and Core Judge; Contest fallback is disabled")
         if self.core_judge_api_url.scheme != "https":

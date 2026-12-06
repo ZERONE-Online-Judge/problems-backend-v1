@@ -41,7 +41,7 @@ SOURCE_NAMES = {language: source_filename(language) for language in ACTIVE_LANGU
 SOURCE_NAMES.update({"python3":"Main.py", "c17":"Main.c", "java17":"Main.java"})
 
 STATEMENT_LANGUAGE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,99}$")
-CatalogSort = Literal["number", "latest", "popular", "most_missed"]
+CatalogSort = Literal["number", "latest", "popular", "most_missed", "attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc"]
 PUBLISHED_ORDER = "COALESCE(julianday(p.reviewed_at), julianday(p.requested_at)) DESC, p.id DESC"
 
 
@@ -442,6 +442,21 @@ def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), r
     eligible = " WHERE p.status = 'approved'" + where
     fields, cte, join, parameters = "p.*", "", "", ()
     ordering = "p.id ASC" if sort == "number" else PUBLISHED_ORDER
+    if sort in {"attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc"}:
+        # Aggregate before ordering/pagination. These are people, not attempts,
+        # and a problem without a judged attempt has no success percentage.
+        cte = f"""WITH people AS (
+            SELECT problem_id,COUNT(DISTINCT account_id) AS attempted_count,
+                   COUNT(DISTINCT account_id) FILTER (WHERE status='accepted') AS solved_count
+            FROM submissions WHERE status IN {statistics.JUDGED_SQL} GROUP BY problem_id
+        )"""
+        join = " LEFT JOIN people ON people.problem_id=p.id"
+        direction = "ASC" if sort.endswith("_asc") else "DESC"
+        if sort.startswith("attempted_"):
+            ordering = f"COALESCE(people.attempted_count,0) {direction}, p.id ASC"
+        else:
+            ordering = ("1.0 * people.solved_count / NULLIF(people.attempted_count,0) "
+                        + direction + " NULLS LAST, p.id ASC")
     if sort in {"popular", "most_missed"}:
         cte, join, parameters = statistics.RECENT, " LEFT JOIN recent AS r ON r.problem_id = p.id", period
         fields += ", " + ", ".join(

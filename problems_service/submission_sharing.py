@@ -6,7 +6,8 @@ import math
 from . import statistics
 
 
-SHARING_COLUMNS = "sharing.submission_number,COALESCE(sharing.code_public,0) AS code_public"
+SHARING_COLUMNS = ("sharing.submission_number,COALESCE(sharing.code_public,0) AS code_public,"
+                   "COALESCE(sharing.code_public_only_when_accepted,0) AS code_public_only_when_accepted")
 SHARING_JOIN = " LEFT JOIN submission_sharing AS sharing ON sharing.submission_id=submissions.id"
 ACTIVE = frozenset(("waiting", "preparing", "judging"))
 
@@ -24,6 +25,10 @@ def init_sharing(db):
         code_public INTEGER NOT NULL DEFAULT 0 CHECK(code_public IN (0,1)),
         UNIQUE(problem_id,submission_number)
     )""")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(submission_sharing)")}
+    if "code_public_only_when_accepted" not in columns:
+        db.execute("""ALTER TABLE submission_sharing ADD COLUMN code_public_only_when_accepted
+                      INTEGER NOT NULL DEFAULT 0 CHECK(code_public_only_when_accepted IN (0,1))""")
     # Retain the high-water mark when submissions are deleted. Startup must not
     # renumber history or recycle a number that was already visible to a user.
     db.execute("""INSERT INTO problem_submission_counters(problem_id,next_number)
@@ -94,7 +99,7 @@ def personal_progress(db, problem_ids, viewer):
             MAX(s.score) FILTER (WHERE s.status IN {statistics.JUDGED_SQL}) AS best_score,
             CASE WHEN r.id IS NOT NULL THEN r.judge_spec ELSE '{{}}' END AS pinned_judge_spec
         FROM submissions AS s JOIN publications AS p ON p.id=s.problem_id
-        LEFT JOIN problem_revisions AS r ON r.id=s.problem_revision_id
+        LEFT JOIN problem_revisions AS r ON r.id=s.problem_revision_id AND r.problem_id=s.problem_id
         WHERE s.account_id=? AND s.problem_id IN ({placeholders})
         GROUP BY s.problem_id,s.problem_revision_id
         ORDER BY s.problem_id,COALESCE(s.problem_revision_id,0)""",(viewer.account_id,*ids)).fetchall()
@@ -129,9 +134,26 @@ def can_manage_sources(viewer):
     return bool(viewer is not None and viewer.can_access_admin and "problems.judge.view" in viewer.permissions)
 
 
+def accepted_submission(row):
+    """Use this submission's final verdict and pinned scoring rules only."""
+    if row["status"] == "accepted":
+        return True
+    if row["status"] not in statistics.JUDGED_VERDICTS:
+        return False
+    if "pinned_judge_spec" not in row.keys() or row["pinned_judge_spec"] is None:
+        return False
+    try:
+        maximum = maximum_score(json.loads(row["pinned_judge_spec"]))
+    except (TypeError, ValueError):
+        return False
+    score = row["score"]
+    return bool(maximum is not None and score is not None and math.isfinite(score) and score >= maximum)
+
+
 def source_access(row, viewer, *, solved=False):
     owner = bool(viewer is not None and row["account_id"] == viewer.account_id)
-    public = bool(row["code_public"])
+    accepted_only = bool(row["code_public_only_when_accepted"]) if "code_public_only_when_accepted" in row.keys() else False
+    public = bool(row["code_public"]) or accepted_only
     if owner:
         allowed, reason = True, "owner"
     elif can_manage_sources(viewer):
@@ -140,8 +162,11 @@ def source_access(row, viewer, *, solved=False):
         allowed, reason = False, "sign_in_required"
     elif not public:
         allowed, reason = False, "private"
+    elif accepted_only and not accepted_submission(row):
+        allowed, reason = False, "accepted_required"
     elif not solved:
         allowed, reason = False, "solve_required"
     else:
         allowed, reason = True, "public"
-    return {"code_public": public,"is_own":owner,"can_view_source":allowed,"source_access_reason":reason}
+    return {"code_public": public,"code_public_only_when_accepted":accepted_only,
+            "is_own":owner,"can_view_source":allowed,"source_access_reason":reason}

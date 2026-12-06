@@ -100,10 +100,22 @@ python -m uvicorn problems_service.main:app --env-file .env --host 0.0.0.0 --por
   `problems.judge.view` 권한이 있는 운영자, 또는 해당 문제를 정답/만점으로 푼
   계정이 공개 제출을 읽을 때만 허용합니다. 만점은 각 제출의 고정 리비전 기준으로
   판단하며 시스템 오류·컴파일 오류나 진행 중 점수로 열람 권한을 얻지 않습니다.
+  추가 boolean `code_public_only_when_accepted`도 기본 false입니다. true이면 해당
+  제출 자체가 정답 또는 고정 리비전 만점일 때만 타인에게 공개하며, 독자의 정답
+  요건도 유지합니다. 기존 공개 여부는 바꾸지 않고 공유 메타데이터에만 저장합니다.
+  요청의 `(code_public, code_public_only_when_accepted)`는 비공개 `(false,false)`,
+  공개 `(true,false)`, 정답 후 공개 `(false,true)`로 전송합니다. 조건부 공개는
+  전송과 저장 모두 이전 `code_public` 플래그를 false로 남기므로, 이전 API로
+  롤백해도 조건을 모르는 구버전이 해당 코드를 공개하지 않습니다. 새 응답의
+  `code_public=true`는 두 종류의 공개 선택을 모두 나타냅니다.
 - 공개 문제의 전체 제출 메타데이터는 `GET /api/public/submissions`에서 조회합니다.
-  `problem_id`, `submission_id`, `submission_number`, `handle`, `language`, `status` 필터와
+  `problem_id`, `submission_id`, `submission_number`, `handle`, `language`, `language_family`, `status` 필터와
   `limit`·`offset`을 지원합니다. `submission_id`는 기존 내부 UUID 또는 표시 번호를
   받으며, 표시 번호만 지정하면 여러 문제의 같은 번호가 나올 수 있습니다.
+  언어 묶음은 `c`, `cpp`, `python`, `java`, `kotlin`, `javascript`, `typescript`,
+  `csharp`, `go`, `rust`이며 Python에는 CPython·PyPy와 이전 `python3` 기록이
+  포함됩니다. 묶음과 개별 언어를 함께 지정하면 둘을 모두 만족해야 합니다.
+  시스템 오류 기록은 계속 표시하지만 `status=system_error` 필터는 받지 않습니다.
 - 문제 안의 제출 목록 `GET /api/problems/{id}/submissions`는 로그인이 필요합니다.
   `scope=mine|all`, 아이디·언어·결과·표시 번호와 페이지 필터를 지원합니다.
   목록은 소스·테스트 수량·채점 증거를 포함하지 않고 공개 여부와
@@ -111,6 +123,9 @@ python -m uvicorn problems_service.main:app --env-file .env --host 0.0.0.0 --por
   `GET /api/submissions/{id}`는 매 요청마다 열람 권한을 확인하며 권한 없으면 403,
   없는 제출이면 404를 반환합니다. 타인에게 원본 컴파일 로그나 과거 판정 이력은
   전달하지 않습니다. 로그인한 응답과 코드에는 `private, no-store`를 적용합니다.
+  모든 제출 응답의 `source_length_bytes`는 원문 UTF-8 바이트 수이며, 목록에는
+  원문 대신 길이만 제공합니다. 문제별·내 제출·코드 열람 응답에도 선택적인
+  `estimated_start_seconds`, `estimate_reason`으로 채점 시작 대기 예측을 제공합니다.
 - 문제 목록·상세·탐색·문제셋의 문제에는 선택적 사용자 인증으로
   `my_status`(미제출·진행 중·오답·정답), `has_solved`, `my_score`를 제공합니다.
   과거 최고 점수의 분모 `my_score_max`와 현재 문제의 총점 `max_score`를 구분하여
@@ -121,6 +136,13 @@ python -m uvicorn problems_service.main:app --env-file .env --host 0.0.0.0 --por
 ## 문제 탐색과 그룹
 
 - `GET /api/problems`에서 제목·번호 검색과 최신·인기·오답 많은 순 정렬을 제공합니다. 시도·정답 인원은 계정별로 한 번만 세고, 제출 정답률은 채점 결과가 나온 제출을 기준으로 계산합니다. 대기·진행 중인 제출과 컴파일·시스템 오류는 집계에서 제외합니다.
+- `attempted_asc`, `attempted_desc`는 전체 기간의 시도 인원 순서이고,
+  `solve_rate_asc`, `solve_rate_desc`는 정답 인원/시도 인원 순서입니다.
+  시도 인원이 0명이면 정답 비율이 없으므로 어느 방향에서도 마지막에 표시합니다.
+- 커뮤니티 글의 `category=general|question`은 유지합니다. 질문에는 추가로
+  `question_type=question|statement_error|judge_error|translation_error|other`를
+  지정할 수 있으며 생략한 질문과 기존 질문은 `question` 유형으로 읽습니다.
+  질문 유형은 목록 필터에도 사용할 수 있고 일반 글에서는 지정할 수 없습니다.
 - `GET /api/problems/{id}/records`는 실행 시간·메모리·코드 길이별로 계정당 최고 제출을 조회합니다. 점수제 문제는 점수를 우선 비교합니다.
 - `GET /api/discovery`는 지정 기간의 제출 수와 정답 외 제출 수로 문제를 찾습니다. 인기 문제셋은 즐겨찾기 수와 최근 수록 문제 제출을 반영합니다.
 - 그룹 초대는 SSO 아이디나 이메일로 찾은 계정의 그룹 초대함에 등록합니다. 그룹별 문제셋·진행 현황·게시판은 그룹 공개 설정과 멤버 권한에 따라 제공됩니다.

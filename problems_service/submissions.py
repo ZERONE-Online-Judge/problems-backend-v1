@@ -1,4 +1,4 @@
-from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, ACTIVE_LANGUAGES
+from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, ACTIVE_LANGUAGES, PROFILES
 from .submission_catalog import metadata as language_metadata, current as current_catalog, require_current as require_current_catalog
 import asyncio
 import json
@@ -8,6 +8,7 @@ import tempfile
 import time
 import zipfile
 from datetime import datetime, timedelta, timezone
+from math import ceil
 from sqlite3 import Connection
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -32,11 +33,18 @@ FINAL = {
 }
 ACTIVE_SQL = "('waiting','preparing','judging')"
 CODE_LIMIT = 1024 * 1024
+CORE_OPERATION = """COALESCE((SELECT operation_id FROM submission_batch_runs
+                      WHERE submission_id=submissions.id AND status IN ('waiting','preparing','judging')
+                      ORDER BY batch_index LIMIT 1),
+                     CASE WHEN submissions.run_id=submissions.id OR submissions.run_id=submissions.execution_id
+                          THEN submissions.run_id END)"""
 SELECT = """SELECT submissions.*,COALESCE(revision.title,publications.title) AS problem_title,
                    revision.number AS problem_revision,
-                   sharing.submission_number,COALESCE(sharing.code_public,0) AS code_public
+                   revision.judge_spec AS pinned_judge_spec,
+                   length(CAST(submissions.source_code AS BLOB)) AS source_length_bytes,
+                   """ + submission_sharing.SHARING_COLUMNS + "," + CORE_OPERATION + " AS core_operation_id" + """
             FROM submissions JOIN publications ON publications.id=submissions.problem_id
-            LEFT JOIN problem_revisions AS revision ON revision.id=submissions.problem_revision_id
+            LEFT JOIN problem_revisions AS revision ON revision.id=submissions.problem_revision_id AND revision.problem_id=submissions.problem_id
             LEFT JOIN submission_sharing AS sharing ON sharing.submission_id=submissions.id"""
 SUBMISSION_FIELDS = (
     "id", "problem_id", "language", "language_catalog", "language_catalog_digest", "status", "created_at", "updated_at", "execution_started_at",
@@ -47,12 +55,18 @@ OWNER_FIELDS = (*SUBMISSION_FIELDS, "problem_title", "problem_revision")
 PUBLIC_JOIN = (" FROM submissions JOIN publications ON publications.id=submissions.problem_id"
                + submission_sharing.SHARING_JOIN)
 HANDLE = re.compile(r"[a-z0-9_.]{3,24}")
+LANGUAGE_FAMILIES = {}
+for _language in SOURCE_NAMES:
+    _family = PROFILES[_language]["monacoLanguage"] if _language in PROFILES else {"python3": "python"}.get(_language)
+    if _family:
+        LANGUAGE_FAMILIES.setdefault(_family, []).append(_language)
 
 
 class Source(BaseModel):
     language: str = Field(min_length=1, max_length=30)
     source_code: str = Field(min_length=1, max_length=CODE_LIMIT)
     code_public: bool = Field(default=False, strict=True)
+    code_public_only_when_accepted: bool = Field(default=False, strict=True)
 
 
 def public_handle(value):
@@ -68,6 +82,9 @@ def view(row, *, detail=False, viewer=None, solved=False):
         public["message"] = row["message"] if row["status"] == "compile_error" else None
     public.update(language_metadata(row))
     public.update(submission_sharing.source_access(row, viewer, solved=solved))
+    public["source_length_bytes"] = row["source_length_bytes"]
+    public["estimated_start_seconds"] = None
+    public["estimate_reason"] = None
     if "author_handle" in row.keys():
         public["author_handle"] = public_handle(row["author_handle"])
     public["problem_id"] = str(public["problem_id"])
@@ -77,9 +94,71 @@ def view(row, *, detail=False, viewer=None, solved=False):
     return public
 
 
+def filter_conditions(*, handle=None, language=None, language_family=None, status=None):
+    if language is not None and language not in SOURCE_NAMES:
+        raise HTTPException(422, detail="지원하는 제출 언어를 선택해 주세요.")
+    if language_family is not None and language_family not in LANGUAGE_FAMILIES:
+        raise HTTPException(422, detail="지원하는 언어 묶음을 선택해 주세요.")
+    if status is not None and status not in FINAL - {"system_error"} and status not in ACTIVE:
+        raise HTTPException(422, detail="지원하는 제출 상태를 선택해 주세요.")
+    conditions, values = [], []
+    for field, value in (("author_handle", handle.lower() if handle else None), ("language", language), ("status", status)):
+        if value is not None:
+            conditions.append(f"submissions.{field}=?")
+            values.append(value)
+    if language_family is not None:
+        languages = LANGUAGE_FAMILIES[language_family]
+        conditions.append("submissions.language IN (" + ",".join("?" for _ in languages) + ")")
+        values.extend(languages)
+    return conditions, values
+
+
+def estimate_rows(db, rows, items, queue):
+    """Attach advisory start estimates without exposing queue IDs or test data."""
+    if not any(row["status"] == "waiting" for row in rows):
+        for row, item in zip(rows, items):
+            if row["status"] in ("preparing", "judging"):
+                item["estimate_reason"] = "started"
+        return
+    # Jobs not dispatched to Core yet follow its queue plus their own stable
+    # local FIFO. Historical language environments cannot be dispatched.
+    pending = db.execute(f"""SELECT submissions.id,submissions.next_attempt_at FROM submissions
+        WHERE submissions.status='waiting' AND submissions.language_catalog=?
+          AND submissions.language_catalog_digest=? AND submissions.run_id IS NULL AND ({CORE_OPERATION}) IS NULL
+          AND (NOT EXISTS(SELECT 1 FROM submission_batch_runs WHERE submission_id=submissions.id)
+               OR (EXISTS(SELECT 1 FROM submission_batch_runs WHERE submission_id=submissions.id
+                          AND status='pending' AND attempted=0)
+                   AND NOT EXISTS(SELECT 1 FROM submission_batch_runs WHERE submission_id=submissions.id
+                         AND (status IN ('waiting','preparing','judging') OR (status='pending' AND attempted=1)))))
+        ORDER BY submissions.next_attempt_at,submissions.created_at,submissions.id""", (CATALOG_ID,CATALOG_DIGEST)).fetchall()
+    local_positions = {row["id"]: index for index, row in enumerate(pending)}
+    dispatch_after = {row["id"]: max(0,row["next_attempt_at"]-time.time()) for row in pending}
+    for row, item in zip(rows, items):
+        if row["status"] in ("preparing", "judging"):
+            item["estimate_reason"] = "started"
+        elif row["status"] == "waiting":
+            operation = row["core_operation_id"]
+            position = queue.waiting_positions.get(operation) if queue and operation else None
+            if position is None and not operation and row["id"] in local_positions and queue:
+                position = queue.waiting_count + local_positions[row["id"]]
+            if position is not None:
+                value, reason = judge_status.estimate(queue,position)
+                if value is not None and dispatch_after.get(row["id"],0)>value:
+                    value,reason = ceil(dispatch_after[row["id"]]),"estimated"
+            else:
+                _, capacity_reason = judge_status.estimate(queue,0)
+                value = None
+                reason = capacity_reason if capacity_reason in {"offline","paused"} else "insufficient_data"
+            item.update(estimated_start_seconds=value, estimate_reason=reason)
+
+
 @router.post("/problems/{problem_id}/submissions", status_code=202)
 def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
-    if not body.source_code.strip() or len(body.source_code.encode()) > CODE_LIMIT:
+    try:
+        source_length = len(body.source_code.encode("utf-8"))
+    except UnicodeError:
+        raise HTTPException(422, detail="올바른 UTF-8 소스 코드를 입력해 주세요.") from None
+    if not body.source_code.strip() or source_length > CODE_LIMIT:
         raise HTTPException(422, detail="1 MiB 이하의 소스 코드를 입력해 주세요.")
     db.execute("BEGIN IMMEDIATE")
     problem = find_problem(db, problem_id)
@@ -107,7 +186,11 @@ def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
         (submission_id, problem_id, viewer.account_id, public_handle(viewer.handle),
          body.language, body.source_code, created, created, len(spec["testcases"]), revision["id"], CATALOG_ID, CATALOG_DIGEST),
     )
-    db.execute("UPDATE submission_sharing SET code_public=? WHERE submission_id=?", (int(body.code_public),submission_id))
+    # Older API versions only understand code_public. Conditional shares keep
+    # that legacy flag private so a deployment rollback cannot publish them.
+    accepted_only = body.code_public_only_when_accepted
+    db.execute("UPDATE submission_sharing SET code_public=?,code_public_only_when_accepted=? WHERE submission_id=?",
+               (int(body.code_public and not accepted_only),int(accepted_only),submission_id))
     db.commit()
     result = db.execute(SELECT + " WHERE submissions.id=?", (submission_id,)).fetchone()
     return view(result, detail=True, viewer=viewer)
@@ -122,15 +205,12 @@ def public_submissions(
     problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     handle: Annotated[str | None, Query(max_length=24, pattern=r"^[A-Za-z0-9_.]{1,24}$")] = None,
     language: Annotated[str | None, Query(max_length=30)] = None,
+    language_family: Annotated[str | None, Query(max_length=30)] = None,
     status: Annotated[str | None, Query(max_length=30)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 30, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
 ):
-    if language is not None and language not in SOURCE_NAMES:
-        raise HTTPException(422, detail="지원하는 제출 언어를 선택해 주세요.")
-    if status is not None and status not in FINAL and status not in ACTIVE:
-        raise HTTPException(422, detail="지원하는 제출 상태를 선택해 주세요.")
-    conditions = ["publications.status='approved'"]
-    values = []
+    conditions,values = filter_conditions(handle=handle,language=language,language_family=language_family,status=status)
+    conditions.append("publications.status='approved'")
     number_filter = int(submission_id) if submission_id and len(submission_id) != 32 else submission_number
     if submission_id and len(submission_id) != 32 and submission_number is not None and number_filter != submission_number:
         raise HTTPException(422,detail="제출 번호 필터가 서로 다릅니다.")
@@ -140,9 +220,7 @@ def public_submissions(
         conditions.append("sharing.submission_number=?")
         values.append(number_filter)
     uuid_filter = submission_id.lower() if submission_id and len(submission_id) == 32 else None
-    for field, value in (("id", uuid_filter),
-                         ("problem_id", problem_id), ("author_handle", handle.lower() if handle else None),
-                         ("language", language), ("status", status)):
+    for field, value in (("id", uuid_filter), ("problem_id", problem_id)):
         if value is not None:
             conditions.append(f"submissions.{field}=?")
             values.append(value)
@@ -154,11 +232,11 @@ def public_submissions(
     columns += ",submissions.account_id," + submission_sharing.SHARING_COLUMNS
     rows = db.execute(
         "SELECT " + columns + """,publications.title AS problem_title,
+            length(CAST(submissions.source_code AS BLOB)) AS source_length_bytes,
+            (SELECT judge_spec FROM problem_revisions WHERE id=submissions.problem_revision_id
+                     AND problem_id=submissions.problem_id) AS pinned_judge_spec,
             (SELECT number FROM problem_revisions WHERE id=submissions.problem_revision_id) AS problem_revision,
-            COALESCE((SELECT operation_id FROM submission_batch_runs
-                      WHERE submission_id=submissions.id AND status IN ('waiting','preparing','judging')
-                      ORDER BY batch_index LIMIT 1),
-                     CASE WHEN submissions.run_id=submissions.id THEN submissions.id END) AS core_operation_id"""
+            """ + CORE_OPERATION + " AS core_operation_id"
         + PUBLIC_JOIN + where + " ORDER BY submissions.created_at DESC, submissions.id DESC LIMIT ? OFFSET ?",
         (*values, limit, offset),
     ).fetchall()
@@ -181,19 +259,19 @@ def public_submissions(
     progress = submission_sharing.personal_progress(db, [row["problem_id"] for row in rows], viewer)
     items = []
     for row in rows:
-        position = queue.waiting_positions.get(row["core_operation_id"]) if queue and row["core_operation_id"] else None
-        row_estimate = judge_status.estimate(queue, position)[0] if row["status"] == "waiting" and position is not None else None
         item = {
             **{field: row[field] for field in PUBLIC_FIELDS}, **language_metadata(row), "problem_id": str(row["problem_id"]),
             "problem_revision": row["problem_revision"],
             "author_handle": public_handle(row["author_handle"]),
-            "problem_title": row["problem_title"], "estimated_start_seconds": row_estimate,
+            "problem_title": row["problem_title"], "source_length_bytes": row["source_length_bytes"],
+            "estimated_start_seconds": None, "estimate_reason": None,
             **submission_sharing.source_access(row, viewer, solved=progress.get(row["problem_id"],{}).get("has_solved",False)),
         }
         if row["status"] in ACTIVE:
             for key in ("runtime_ms", "memory_kb", "score"):
                 item[key] = None
         items.append(item)
+    estimate_rows(db,rows,items,queue)
     response.headers["Cache-Control"] = "no-store"
     return {
         "items": items, "total": total,
@@ -208,19 +286,28 @@ def public_submissions(
 @router.get("/submissions")
 def history(
     db: Db, viewer: Member, problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    handle: Annotated[str | None, Query(max_length=24, pattern=r"^[A-Za-z0-9_.]{1,24}$")] = None,
+    language: Annotated[str | None, Query(max_length=30)] = None,
+    language_family: Annotated[str | None, Query(max_length=30)] = None,
+    status: Annotated[str | None, Query(max_length=30)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
 ):
-    where = " WHERE submissions.account_id=?"
-    values = [viewer.account_id]
+    conditions,values = filter_conditions(handle=handle,language=language,language_family=language_family,status=status)
+    conditions.append("submissions.account_id=?")
+    values.append(viewer.account_id)
     if problem_id is not None:
-        where += " AND submissions.problem_id=?"
+        conditions.append("submissions.problem_id=?")
         values.append(problem_id)
+    where = " WHERE " + " AND ".join(conditions)
+    db.execute("BEGIN")
     total = db.execute("SELECT count(*) FROM submissions" + where, values).fetchone()[0]
     rows = db.execute(
         SELECT + where + " ORDER BY submissions.created_at DESC, submissions.id DESC LIMIT ? OFFSET ?",
         (*values, limit, offset),
     ).fetchall()
-    return {"items": [view(row, viewer=viewer) for row in rows], "total": total}
+    items = [view(row, viewer=viewer) for row in rows]
+    estimate_rows(db,rows,items,judge_status.snapshot() if any(row["status"]=="waiting" for row in rows) else None)
+    return {"items": items, "total": total}
 
 
 @router.get("/problems/{problem_id}/submissions")
@@ -230,32 +317,29 @@ def problem_history(
     submission_number: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     handle: Annotated[str | None, Query(max_length=24, pattern=r"^[A-Za-z0-9_.]{1,24}$")] = None,
     language: Annotated[str | None, Query(max_length=30)] = None,
+    language_family: Annotated[str | None, Query(max_length=30)] = None,
     status: Annotated[str | None, Query(max_length=30)] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
 ):
     find_problem(db,problem_id)
-    if language is not None and language not in SOURCE_NAMES:
-        raise HTTPException(422, detail="지원하는 제출 언어를 선택해 주세요.")
-    if status is not None and status not in FINAL and status not in ACTIVE:
-        raise HTTPException(422, detail="지원하는 제출 상태를 선택해 주세요.")
-    conditions,values = ["submissions.problem_id=?"],[problem_id]
+    conditions,values = filter_conditions(handle=handle,language=language,language_family=language_family,status=status)
+    conditions.append("submissions.problem_id=?")
+    values.append(problem_id)
     if submission_number is not None:
         conditions.append("sharing.submission_number=?")
         values.append(submission_number)
     if scope == "mine":
         conditions.append("submissions.account_id=?")
         values.append(viewer.account_id)
-    for field,value in (("author_handle",handle.lower() if handle else None),("language",language),("status",status)):
-        if value is not None:
-            conditions.append(f"submissions.{field}=?")
-            values.append(value)
     where = " WHERE " + " AND ".join(conditions)
     db.execute("BEGIN")
     total = db.execute("SELECT count(*) FROM submissions"+submission_sharing.SHARING_JOIN+where,values).fetchone()[0]
     rows = db.execute(SELECT+where+" ORDER BY sharing.submission_number DESC LIMIT ? OFFSET ?",(*values,limit,offset)).fetchall()
     solved = submission_sharing.personal_progress(db,[problem_id],viewer)[problem_id]["has_solved"]
-    return {"items":[view(row,viewer=viewer,solved=solved)for row in rows],"total":total}
+    items = [view(row,viewer=viewer,solved=solved)for row in rows]
+    estimate_rows(db,rows,items,judge_status.snapshot() if any(row["status"]=="waiting" for row in rows) else None)
+    return {"items":items,"total":total}
 
 
 @router.get("/submissions/{submission_id}")
@@ -272,6 +356,7 @@ def detail(submission_id: str, db: Db, viewer: Member):
         raise HTTPException(403,detail={"code":"submission_source_forbidden","message":
             "문제를 맞힌 후 공개된 제출 코드만 볼 수 있습니다."})
     result = view(row,detail=True,viewer=viewer,solved=solved)
+    estimate_rows(db,[row],[result],judge_status.snapshot() if row["status"]=="waiting" else None)
     from .rejudging import owner_history
     if access["is_own"] or access["source_access_reason"] == "operator":
         result["previous_results"] = owner_history(db,submission_id)

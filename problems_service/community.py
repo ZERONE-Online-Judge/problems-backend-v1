@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
 
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
 from .db import get_db, now
@@ -45,6 +45,9 @@ Db = Annotated[Connection, Depends(get_db)]
 Viewer = Annotated[ProblemsUser | None, Depends(optional_problems_user)]
 Member = Annotated[ProblemsUser, Depends(require_problems_user)]
 Category = Literal["general", "question"]
+QuestionType = Literal["question", "statement_error", "judge_error", "translation_error", "other"]
+QUESTION_TYPE_COLUMN = ("question_type TEXT CHECK(question_type IS NULL OR question_type IN "
+                        "('question','statement_error','judge_error','translation_error','other'))")
 ProblemId = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*$", max_length=18)]
 
 
@@ -54,6 +57,13 @@ class NewPost(BaseModel):
     body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
     category: Category
     problem_id: ProblemId | None = None
+    question_type: QuestionType | None = None
+
+    @model_validator(mode="after")
+    def validate_question_type(self):
+        if self.category != "question" and self.question_type is not None:
+            raise ValueError("질문 글에서만 질문 유형을 선택할 수 있습니다.")
+        return self
 
 
 class NewComment(BaseModel):
@@ -63,6 +73,11 @@ class NewComment(BaseModel):
 
 def init_community(connection: Connection) -> None:
     connection.executescript(SCHEMA)
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(community_posts)")}
+        if "question_type" not in columns:
+            connection.execute("ALTER TABLE community_posts ADD COLUMN " + QUESTION_TYPE_COLUMN)
 
 
 def _can_delete(row: Row, account: ProblemsUser | None) -> bool:
@@ -78,6 +93,7 @@ def _post(row: Row, account: ProblemsUser | None) -> dict:
         "title": row["title"],
         "body": row["body"],
         "category": row["category"],
+        "question_type": (row["question_type"] or "question") if row["category"] == "question" else None,
         "problem_id": str(row["problem_id"]) if row["problem_id"] is not None else None,
         "problem_title": row["problem_title"],
         "created_at": row["created_at"],
@@ -119,12 +135,18 @@ def list_posts(
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
     category: Category | None = None,
+    question_type: QuestionType | None = None,
     problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     q: Annotated[str, Query(max_length=120)] = "",
 ):
     db.execute("BEGIN")
     conditions = []
     parameters = []
+    if question_type is not None:
+        if category == "general":
+            raise HTTPException(422, detail="질문 유형은 질문 게시글에서만 사용할 수 있습니다.")
+        conditions.append("posts.category = 'question' AND COALESCE(posts.question_type,'question') = ?")
+        parameters.append(question_type)
     if problem_id is not None:
         published = db.execute("SELECT 1 FROM publications WHERE id = ? AND status = 'approved'", (problem_id,)).fetchone()
         if published is None:
@@ -157,12 +179,13 @@ def create_post(payload: NewPost, db: Db, account: Member):
     problem_id = int(payload.problem_id) if payload.problem_id is not None else None
     inserted = db.execute(
         """
-        INSERT INTO community_posts(post_id, author_account_id, author_handle, title, body, category, problem_id, created_at)
-        SELECT ?, ?, ?, ?, ?, ?, ?, ?
+        INSERT INTO community_posts(post_id, author_account_id, author_handle, title, body, category, problem_id, created_at, question_type)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
         WHERE ? IS NULL OR EXISTS (SELECT 1 FROM publications WHERE id = ? AND status = 'approved')
         """,
         (post_id, account.account_id, account.handle, payload.title, payload.body,
-         payload.category, problem_id, now(), problem_id, problem_id),
+         payload.category, problem_id, now(),
+         (payload.question_type or "question") if payload.category == "question" else None, problem_id, problem_id),
     )
     if not inserted.rowcount:
         raise HTTPException(404, detail="공개된 문제를 찾을 수 없습니다.")

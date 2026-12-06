@@ -94,7 +94,10 @@ def test_status_feed_filters_public_rows_and_hides_private_fields(monkeypatch, t
         assert payload["total"] == 3
         by_id = {item["id"]: item for item in payload["items"]}
         assert by_id[queued]["estimated_start_seconds"] == 8
-        assert by_id[staged]["estimated_start_seconds"] is None
+        # Undispatched local work follows the Core queue instead of losing its
+        # estimate simply because no Core operation ID has been assigned yet.
+        assert by_id[staged]["estimated_start_seconds"] == 8
+        assert by_id[staged]["estimate_reason"] == "estimated"
         assert by_id[finished]["estimated_start_seconds"] is None
         assert by_id[finished]["runtime_ms"] == 40 and by_id[finished]["memory_kb"] == 1234
         for item in by_id.values():

@@ -142,6 +142,7 @@ def test_renderer_rejects_injection_and_keeps_service_and_cookie_boundaries():
     assert config.count('proxy_set_header Cookie $http_cookie') == 1
     assert config.count('client_max_body_size 2g;') == 2
     assert config.count('proxy_request_buffering off;') == 2
+    assert 'recursive_error_pages on;' in config
     assert 'error_page 404 = @previous_assets' in config
     assert 'location @anchor_assets { try_files $uri =404; }' in config
     assert 'no-store, no-cache, must-revalidate' in config
@@ -312,3 +313,36 @@ def test_original_installation_rollback_needs_explicit_private_gap_acknowledgeme
         return state
     monkeypatch.setattr(controller, 'recover', recover)
     controller.rollback_bootstrap(True)
+
+
+def test_separate_source_root_keeps_production_state_and_locks_under_original_root(tmp_path, monkeypatch):
+    production = tmp_path / 'production'
+    sources = tmp_path / 'clean-detached-sources'
+    controller = bg.Controller(production, FakeDocker(), source_root=sources)
+    controller.record.parent.mkdir(parents=True)
+    assert controller.directory == production / '.deploy/problems-bluegreen'
+    assert controller.record == production / '.deploy/problems-bluegreen/state.json'
+    calls = []
+    def archive(repo, revision, target):
+        calls.append(repo)
+        (target / 'problems_service').mkdir(parents=True)
+        (target / 'problems_service/deployment_contract.json').write_text(json.dumps(bg.RUNTIME_CONTRACT))
+    monkeypatch.setattr(bg, 'pinned_source', archive)
+    monkeypatch.setattr(controller, 'check_capacity', lambda: None)
+    old = {'api': A, 'web': B, 'api_name': 'api', 'web_name': 'web', 'worker_name': 'worker'}
+    # Same revisions need no image operations; verify every archive source path.
+    controller.stage({'active': old}, A, B)
+    assert calls == [sources / 'problems_backend_v1', sources / 'problems_frontend_v1']
+    assert not (sources / '.deploy').exists()
+    assert (production / 'releases/problems-bluegreen').is_dir()
+
+
+def test_recorded_source_root_is_restored_without_moving_state_root(deployment, tmp_path):
+    controller, docker, state, monkeypatch = deployment
+    sources = tmp_path / 'clean-sources'
+    controller.save(state | {'source_root': str(sources)})
+    controller.state()
+    assert controller.source_root == sources
+    assert controller.record.parent.parent == controller.root / '.deploy'
+    args = bg.parser().parse_args(['--root', str(controller.root), '--source-root', str(sources), 'status'])
+    assert args.root == str(controller.root) and args.source_root == str(sources)

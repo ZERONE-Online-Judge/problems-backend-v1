@@ -61,6 +61,21 @@ ref, and both source checkouts must be clean. The roots default to
 `/opt/zoj/problems_backend_v1` and `/opt/zoj/problems_frontend_v1`; use
 `release.sh --root /other/root ...` to change the deployment root.
 
+Production keeps `--root /opt/zoj`, including its existing global deployment lock.
+If the existing checkouts contain another history, create clean detached worktrees
+under `/opt/zoj/problems-bluegreen/{problems_backend_v1,problems_frontend_v1}` and
+pass `--source-root /opt/zoj/problems-bluegreen` before the action. This changes
+only source lookup; state, releases and both locks remain under `/opt/zoj`.
+The selected source root is recorded at bootstrap and reused by later releases
+unless explicitly overridden. Existing checkout files need no reset or checkout.
+
+```sh
+CONTROLLER=/opt/zoj/controllers/problems-bluegreen/API_SHA/deploy/release.sh
+"$CONTROLLER" --root /opt/zoj --source-root /opt/zoj/problems-bluegreen \
+  bootstrap API_SHA WEB_SHA --expected-api-id FULL_LIVE_API_ID \
+  --expected-edge-id FULL_LIVE_WEB_ID --accept-private-port-handoff
+```
+
 - A web-only release starts no API or worker, drains no worker, and leaves login
   sessions and in-flight judging intact. `/version.json` is never cached. The
   shared update banner waits for drafts, transfers and judge polling to be safe.
@@ -79,7 +94,8 @@ ref, and both source checkouts must be clean. The roots default to
   restores the previous routes and worker where it can do so safely. Interrupted
   or uncertain transitions retain a protected journal and block further deploys.
 - Old hashed assets are copied into the anchor and retained on the host for old
-  browser tabs. Missing assets return 404; they never become SPA HTML. Active and
+  browser tabs. Recursive error pages allow both upstream 404s to reach the
+  retained local fallback. Missing assets return 404; they never become SPA HTML. Active and
   previous web slots are tried before the retained asset fallback.
 - No `compose down`, data-volume removal, database write for deployment, live
   job cancellation, public authentication restart or Core policy change is used.

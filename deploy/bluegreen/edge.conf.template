@@ -17,6 +17,7 @@ server {
     server_name problems.zoj.kr;
     root /usr/share/nginx/html;
     index index.html;
+    recursive_error_pages on;
     client_max_body_size 64m;
     set_real_ip_from ${PROBLEMS_INGRESS_CIDR};
     real_ip_header X-Forwarded-For;

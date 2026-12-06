@@ -182,8 +182,10 @@ class Docker:
 
 
 class Controller:
-    def __init__(self, root, docker=None):
+    def __init__(self, root, docker=None, source_root=None):
         self.root = Path(root).resolve()
+        self.source_root = Path(source_root).resolve() if source_root is not None else self.root
+        self.explicit_source_root = source_root is not None
         self.directory = self.root / ".deploy/problems-bluegreen"
         self.record = self.directory / "state.json"
         self.docker = docker or Docker()
@@ -194,6 +196,8 @@ class Controller:
         require(state["schema"] == "problems-bluegreen/v1", "Unsupported state")
         require(not (self.directory / "pending.json").exists(),
                 "An interrupted deployment needs explicit recovery before another change")
+        if not self.explicit_source_root and state.get("source_root"):
+            self.source_root = Path(state["source_root"]).resolve()
         return state
 
     def attest_anchor(self, state):
@@ -248,12 +252,12 @@ class Controller:
         nonce = uuid.uuid4().hex[:12]
         directory = self.root / "releases/problems-bluegreen" / (api[:12] + "-" + web[:12] + "-" + nonce)
         directory.mkdir(parents=True)
-        pinned_source(self.root / "problems_backend_v1", api, directory / "api")
-        pinned_source(self.root / "problems_frontend_v1", web, directory / "web")
+        pinned_source(self.source_root / "problems_backend_v1", api, directory / "api")
+        pinned_source(self.source_root / "problems_frontend_v1", web, directory / "web")
         validate_api_contract(directory / "api")
         # Same-schema releases only. Migrations require a separate reviewed operation.
         if api != old["api"]:
-            old_schema = command(["git", "-C", self.root / "problems_backend_v1", "show", old["api"] + ":problems_service/db.py"])
+            old_schema = command(["git", "-C", self.source_root / "problems_backend_v1", "show", old["api"] + ":problems_service/db.py"])
             require((directory / "api/problems_service/db.py").read_bytes() == old_schema,
                     "Database code changed; an explicit compatible migration review is required")
         release = {"api": api, "web": web, "directory": str(directory),
@@ -549,6 +553,7 @@ print(hashlib.sha256(json.dumps(r,separators=(',',':')).encode()).hexdigest())""
         old = {"api": env["PROBLEMS_RELEASE_SHA"], "web": legacy_web,
                "api_name": "zoj-problems-api-1", "web_name": "zoj-problems-web-1", "worker_name": None, "color": "legacy"}
         state = {"schema": "problems-bluegreen/v1", "network": network, "ingress": ingress,
+                 "source_root": str(self.source_root),
                  "origin": env.get("PROBLEMS_SITE_ORIGIN", "https://problems.zoj.kr").rstrip("/"),
                  "edge": {"name": "zoj-problems-web-1", "id": edge["Id"], "image": edge["Image"], "ip": edge_ip},
                  "data_volume": data["Name"], "ca_source": ca["Source"], "resources": live["HostConfig"],
@@ -604,6 +609,7 @@ print(hashlib.sha256(json.dumps(r,separators=(',',':')).encode()).hexdigest())""
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", default=os.environ.get("ZOJ_DEPLOY_ROOT", "/opt/zoj"))
+    p.add_argument("--source-root", help="Clean source repositories; keeps state and locks under --root")
     sub = p.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
     for action in ("deploy", "bootstrap"):
@@ -624,7 +630,7 @@ def parser():
 def main():
     os.umask(0o077)
     args = parser().parse_args()
-    controller = Controller(args.root)
+    controller = Controller(args.root, source_root=args.source_root)
     controller.directory.mkdir(parents=True, exist_ok=True)
     with (controller.directory / "controller.lock").open("a") as lock, (controller.root / ".deploy/problems.lock").open("a") as legacy_lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

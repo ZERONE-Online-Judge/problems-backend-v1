@@ -7,7 +7,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import community, core_admin, discovery, groups, identity_routes, management, publication_updates, publications, rejudging, submissions, workbooks
+from . import community, core_admin, discovery, groups, identity_routes, language_service, management, publication_updates, publications, rejudging, submissions, workbooks
 from .config import settings
 from .background import background, verify_database
 
@@ -65,7 +65,7 @@ async def editor_errors(request: Request, exc: HTTPException):
 for router in (
     publications.router, publication_updates.router, publication_updates.admin_router,
     submissions.router, community.router, workbooks.router,
-    discovery.router, groups.router, identity_routes.router, core_admin.router, management.router,
+    discovery.router, groups.router, identity_routes.router, core_admin.router, management.router, language_service.router,
 ):
     app.include_router(router, prefix="/api")
 

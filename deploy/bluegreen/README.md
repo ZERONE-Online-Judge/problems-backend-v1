@@ -140,3 +140,31 @@ and graceful in-flight drain, web-only preservation, failed transition rollback,
 uncertain drain recovery, trusted-proxy/cookie separation, and retained asset 404
 behavior. A live pre-switch Nginx syntax test, frontend manifest/release checks and
 post-switch HTTPS checks remain mandatory; these are run by the helper on the VM.
+
+
+## Optional frontend language-service variant
+
+The language service stays disabled by default. After its separate gateway and
+ticket issuers are provisioned, an operator can explicitly build the enabled
+frontend with the same source commits:
+
+```sh
+/opt/zoj/deploy-problems --frontend-lsp-enabled true deploy API_SHA WEB_SHA
+/opt/zoj/deploy-problems --frontend-lsp-enabled false deploy API_SHA WEB_SHA
+```
+
+Install the qualified controller from this source revision and update the stable
+operator entry before using the new option; an older pinned controller rejects
+it. The option is global and goes before the action. When omitted, a routine release
+preserves the active release setting; installations without a recorded setting
+start with false. The chosen boolean is part of the retained release record.
+A flag-only change stages a new web container without starting or draining API
+or worker containers. Its image and frontend update version use `WEB_SHA-lsp`
+when enabled, while `revision` and `release.txt` remain `WEB_SHA`. The disabled
+variant uses the original `WEB_SHA` version. Health checks require the exact
+variant, so an older frontend that ignores the build flag cannot be activated.
+
+Hashed assets are archived separately for both variants. Rollback restores the
+retained web image and flag together. This frontend option does not create a VM,
+configure credentials or enable backend authorization by itself. New source and
+configuration must still pass the normal pinned-source and schema safeguards.

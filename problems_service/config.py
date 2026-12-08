@@ -10,6 +10,19 @@ class Config(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PROBLEMS_", extra="ignore", hide_input_in_errors=True)
 
     env: Literal["development", "production"] = "development"
+    lsp_enabled: bool = Field(default=False, validation_alias="LSP_ENABLED")
+    lsp_signing_key: SecretStr | None = Field(default=None, validation_alias="LSP_SIGNING_KEY")
+    lsp_ws_url: str = Field(default="", validation_alias="LSP_WS_URL")
+
+    @model_validator(mode="after")
+    def validate_lsp(self):
+        if self.lsp_enabled:
+            from zoj_lsp_auth import validate_configuration
+            validate_configuration(secret=self.lsp_signing_key.get_secret_value() if self.lsp_signing_key else "",
+                origin=self.site_origin, web_socket_url=self.lsp_ws_url, production=self.env == "production",
+                other_secrets=[key.get_secret_value() for key in (self.sso_client_secret, self.judge_token, self.core_judge_token,
+                    self.editor_secret, self.core_admin_token) if key])
+        return self
     release_sha: str = Field(default="development", pattern=r"^(?:development|[0-9a-f]{40})$")
     process_role: Literal["all", "api"] = "all"
     schema_signature: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")

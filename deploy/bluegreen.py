@@ -73,6 +73,16 @@ def write_json(path, data):
     atomic(path, (json.dumps(data, sort_keys=True, indent=2) + "\n").encode())
 
 
+def frontend_lsp_enabled(release):
+    enabled = release.get("frontend_lsp_enabled", False)
+    require(isinstance(enabled, bool), "Invalid frontend language service release setting")
+    return enabled
+
+
+def frontend_version(release):
+    return release["web"] + ("-lsp" if frontend_lsp_enabled(release) else "")
+
+
 def render_edge(api, web, previous, ingress):
     for target in (api, web, previous):
         require(re.fullmatch(r"[a-zA-Z0-9_.-]+:(?:80|8073)", target), "Invalid upstream")
@@ -182,10 +192,12 @@ class Docker:
 
 
 class Controller:
-    def __init__(self, root, docker=None, source_root=None):
+    def __init__(self, root, docker=None, source_root=None, frontend_lsp=None):
         self.root = Path(root).resolve()
         self.source_root = Path(source_root).resolve() if source_root is not None else self.root
         self.explicit_source_root = source_root is not None
+        require(frontend_lsp is None or isinstance(frontend_lsp, bool), "Invalid frontend language service setting")
+        self.frontend_lsp = frontend_lsp
         self.directory = self.root / ".deploy/problems-bluegreen"
         self.record = self.directory / "state.json"
         self.docker = docker or Docker()
@@ -228,7 +240,7 @@ class Controller:
             self.docker.exec(name, "nginx", "-s", "reload")
 
     def retain_assets(self, state, release):
-        target = self.directory / "assets" / release["web"]
+        target = self.directory / "assets" / frontend_version(release)
         if not target.exists():
             target.mkdir(parents=True, mode=0o700)
             self.docker.run("cp", release["web_name"] + ":/usr/share/nginx/html/assets/.", str(target))
@@ -249,6 +261,7 @@ class Controller:
         require(SHA.fullmatch(api) and SHA.fullmatch(web), "Full commit SHAs are required")
         self.check_capacity()
         old = state["active"]
+        enabled = self.frontend_lsp if self.frontend_lsp is not None else frontend_lsp_enabled(old)
         nonce = uuid.uuid4().hex[:12]
         directory = self.root / "releases/problems-bluegreen" / (api[:12] + "-" + web[:12] + "-" + nonce)
         directory.mkdir(parents=True)
@@ -260,7 +273,7 @@ class Controller:
             old_schema = command(["git", "-C", self.source_root / "problems_backend_v1", "show", old["api"] + ":problems_service/db.py"])
             require((directory / "api/problems_service/db.py").read_bytes() == old_schema,
                     "Database code changed; an explicit compatible migration review is required")
-        release = {"api": api, "web": web, "directory": str(directory),
+        release = {"api": api, "web": web, "frontend_lsp_enabled": enabled, "directory": str(directory),
                    "color": "green" if old.get("color") == "blue" else "blue",
                    "api_name": old["api_name"], "web_name": old["web_name"],
                    "worker_name": old.get("worker_name"), "api_image": old.get("api_image"), "web_image": old.get("web_image")}
@@ -275,10 +288,11 @@ class Controller:
             release["api_image"] = built["Id"]
             self.start_api(state, release, release["api_image"])
             self.docker.wait(release["api_name"], lambda: self.docker.healthy_api(release["api_name"], api))
-        if web != old["web"] or state.get("bootstrapping"):
+        if web != old["web"] or enabled != frontend_lsp_enabled(old) or state.get("bootstrapping"):
             release["web_name"] = "zoj-problems-web-" + nonce
-            image = "zoj-problems-web:" + web
+            image = "zoj-problems-web:" + frontend_version(release)
             self.docker.run("build", "--pull", "--build-arg", "PROBLEMS_FRONTEND_REVISION=" + web,
+                            "--build-arg", "VITE_LSP_ENABLED=" + str(enabled).lower(),
                             "-t", image, str(directory / "web"), timeout=900)
             release["web_image"] = self.docker.inspect(image)["Id"]
             self.docker.run("run", "-d", "--name", release["web_name"], "--restart=unless-stopped",
@@ -290,7 +304,7 @@ class Controller:
                 require(actual == web, "Staged web revision mismatch")
                 manifest = json.loads(self.docker.exec(release["web_name"], "cat", "/usr/share/nginx/html/version.json"))
                 require(manifest.get("schemaVersion") == 1 and manifest.get("revision") == web
-                        and manifest.get("version") == web, "Staged frontend update manifest mismatch")
+                        and manifest.get("version") == frontend_version(release), "Staged frontend update manifest mismatch")
                 self.docker.exec(release["web_name"], "nginx", "-t")
             self.docker.wait(release["web_name"], web_health)
             self.retain_assets(state, release)
@@ -335,10 +349,11 @@ class Controller:
                          "http://" + release["web_name"] + "/release.txt", release["web"])
         self.docker.healthy_api(release["api_name"], release["api"])
         health = self.public_json(state["origin"] + "/problems-api/health?release=" + release["api"])
-        manifest = self.public_json(state["origin"] + "/version.json?release=" + release["web"])
+        manifest = self.public_json(state["origin"] + "/version.json?release=" + frontend_version(release))
         require(health.get("release") == release["api"] and health.get("status") == "ok",
                 "Public gateway API release mismatch")
-        require(manifest.get("schemaVersion") == 1 and manifest.get("revision") == release["web"],
+        require(manifest.get("schemaVersion") == 1 and manifest.get("revision") == release["web"]
+                and manifest.get("version") == frontend_version(release),
                 "Public gateway frontend release mismatch")
 
     def probe(self, state, release):
@@ -357,7 +372,8 @@ class Controller:
         state = self.state()
         self.attest_anchor(state)
         old = state["active"]
-        require((api, web) != (old["api"], old["web"]), "Those revisions are already active")
+        enabled = self.frontend_lsp if self.frontend_lsp is not None else frontend_lsp_enabled(old)
+        require((api, web, enabled) != (old["api"], old["web"], frontend_lsp_enabled(old)), "Those revisions are already active")
         release = self.stage(state, api, web)
         write_json(self.directory / "pending.json", {"old": old, "new": release, "phase": "staged", "previous": state.get("previous")})
         worker_changed = release["worker_name"] != old.get("worker_name")
@@ -610,6 +626,8 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", default=os.environ.get("ZOJ_DEPLOY_ROOT", "/opt/zoj"))
     p.add_argument("--source-root", help="Clean source repositories; keeps state and locks under --root")
+    p.add_argument("--frontend-lsp-enabled", choices=("true", "false"),
+                   help="Build a frontend variant; defaults to the active release setting, initially false")
     sub = p.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
     for action in ("deploy", "bootstrap"):
@@ -630,7 +648,8 @@ def parser():
 def main():
     os.umask(0o077)
     args = parser().parse_args()
-    controller = Controller(args.root, source_root=args.source_root)
+    controller = Controller(args.root, source_root=args.source_root,
+                            frontend_lsp=None if args.frontend_lsp_enabled is None else args.frontend_lsp_enabled == "true")
     controller.directory.mkdir(parents=True, exist_ok=True)
     with (controller.directory / "controller.lock").open("a") as lock, (controller.root / ".deploy/problems.lock").open("a") as legacy_lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -650,6 +669,8 @@ def main():
                                          args.expected_edge_id, args.accept_private_port_handoff)
         # Safe revision/boolean summary, never environment or Docker inspection.
         print(json.dumps({"active": {k: state["active"][k] for k in ("api", "web", "color")},
+                          "frontend_lsp_enabled": frontend_lsp_enabled(state["active"]),
+                          "frontend_version": frontend_version(state["active"]),
                           "rollback_available": bool(state.get("previous")), "retained_releases": len(state["retained"])}))
 
 

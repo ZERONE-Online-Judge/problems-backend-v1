@@ -10,6 +10,16 @@ spec.loader.exec_module(bg)
 A, B, C = 'a' * 40, 'b' * 40, 'c' * 40
 
 
+def test_frontend_variant_contract_defaults_off_and_rejects_ambiguous_settings():
+    assert not bg.frontend_lsp_enabled({'web': B})
+    assert bg.frontend_version({'web': B}) == B
+    assert bg.frontend_version({'web': B, 'frontend_lsp_enabled': True}) == B + '-lsp'
+    with pytest.raises(bg.DeploymentError, match='Invalid frontend'):
+        bg.frontend_lsp_enabled({'web': B, 'frontend_lsp_enabled': 'false'})
+    args = bg.parser().parse_args(['--frontend-lsp-enabled', 'true', 'deploy', A, B])
+    assert args.frontend_lsp_enabled == 'true'
+
+
 class FakeDocker:
     def __init__(self):
         self.calls = []
@@ -76,6 +86,74 @@ def test_web_only_switch_preserves_api_and_background_work(deployment):
     assert controller.state()['previous'] == state['active']
     assert not any(c[0] in {'drain', 'start', 'run'} for c in docker.calls)
     assert docker.running['worker-old']
+
+
+def prepare_variant_staging(deployment, *, manifest_enabled=True):
+    controller, docker, state, monkeypatch = deployment
+    monkeypatch.setattr(controller, 'check_capacity', lambda: None)
+    def source(repository, revision, target):
+        marker = target / 'problems_service/deployment_contract.json'
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps(bg.RUNTIME_CONTRACT))
+    monkeypatch.setattr(bg, 'pinned_source', source)
+    inspect = docker.inspect
+    monkeypatch.setattr(docker, 'inspect', lambda name: {'Id': 'web-image-enabled' if name.endswith('-lsp') else 'web-image-disabled'}
+                        if name.startswith('zoj-problems-web:') else inspect(name))
+    execute = docker.exec
+    def exec_web(name, *args, **kwargs):
+        execute(name, *args, **kwargs)
+        if args == ('cat', '/usr/share/nginx/html/release.txt'):
+            return B.encode()
+        if args == ('cat', '/usr/share/nginx/html/version.json'):
+            return json.dumps({'schemaVersion': 1, 'revision': B, 'version': B + ('-lsp' if manifest_enabled else '')}).encode()
+        return b''
+    monkeypatch.setattr(docker, 'exec', exec_web)
+    monkeypatch.setattr(docker, 'wait', lambda name, check: check())
+    return controller, docker, state
+
+
+def test_flag_only_release_builds_only_web_and_rolls_back_without_worker_restart(deployment):
+    controller, docker, state = prepare_variant_staging(deployment)
+    controller.frontend_lsp = True
+    result = controller.deploy(A, B)
+    release = result['active']
+    assert release['frontend_lsp_enabled'] is True
+    assert release['api_name'] == 'api-old' and release['worker_name'] == 'worker-old'
+    assert release['web_name'] != 'web-old'
+    builds = [call for call in docker.calls if call[0] == 'build']
+    assert len(builds) == 1 and 'VITE_LSP_ENABLED=true' in builds[0]
+    assert 'zoj-problems-web:' + B + '-lsp' in builds[0]
+    assert (controller.directory / 'assets' / (B + '-lsp')).is_dir()
+    assert not any(call[0] in {'drain', 'start', 'private'} for call in docker.calls)
+    controller.rollback()
+    assert controller.state()['active'] == state['active']
+    assert bg.frontend_version(controller.state()['active']) == B
+    assert controller.state()['previous']['frontend_lsp_enabled'] is True
+    assert not any(call[0] in {'drain', 'start', 'private'} for call in docker.calls)
+
+
+def test_omitted_variant_flag_preserves_enabled_release_and_explicit_off_builds_disabled_variant(deployment):
+    controller, docker, state = prepare_variant_staging(deployment, manifest_enabled=False)
+    state['active']['frontend_lsp_enabled'] = True
+    controller.save(state)
+    with pytest.raises(bg.DeploymentError, match='already active'):
+        controller.deploy(A, B)
+    assert not docker.calls
+    controller.frontend_lsp = False
+    release = controller.deploy(A, B)['active']
+    assert release['frontend_lsp_enabled'] is False
+    build = next(call for call in docker.calls if call[0] == 'build')
+    assert 'VITE_LSP_ENABLED=false' in build and 'zoj-problems-web:' + B in build
+    assert not any(call[0] in {'drain', 'start'} for call in docker.calls)
+
+
+def test_old_frontend_without_variant_manifest_is_rejected_before_any_switch(deployment):
+    controller, docker, state = prepare_variant_staging(deployment, manifest_enabled=False)
+    controller.frontend_lsp = True
+    with pytest.raises(bg.DeploymentError, match='manifest mismatch'):
+        controller.deploy(A, B)
+    assert controller.state()['active'] == state['active']
+    assert not any(call[0] in {'edge', 'drain', 'start'} for call in docker.calls)
 
 
 def test_failed_proxy_switch_restores_routes_and_original_worker(deployment):
@@ -230,8 +308,8 @@ def test_post_reload_probe_allows_old_workers_to_drain(deployment):
     controller, docker, state, monkeypatch = deployment
     # Exercise the real probe after removing this fixture's shortcut.
     monkeypatch.setattr(controller, 'probe', bg.Controller.probe.__get__(controller))
-    replies = iter([{'release': 'old', 'status': 'ok'}, {'revision': B, 'schemaVersion': 1},
-                    {'release': A, 'status': 'ok'}, {'revision': B, 'schemaVersion': 1}])
+    replies = iter([{'release': 'old', 'status': 'ok'}, {'revision': B, 'version': B, 'schemaVersion': 1},
+                    {'release': A, 'status': 'ok'}, {'revision': B, 'version': B, 'schemaVersion': 1}])
     monkeypatch.setattr(controller, 'public_json', lambda url: next(replies))
     sleeps = []
     monkeypatch.setattr(bg.time, 'sleep', lambda seconds: sleeps.append(seconds))

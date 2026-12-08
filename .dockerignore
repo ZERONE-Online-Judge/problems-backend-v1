@@ -2,3 +2,6 @@
 !requirements.txt
 !problems_service/
 !problems_service/*.py
+!vendor/
+!vendor/zoj_lsp_auth-1.0.1-py3-none-any.whl
+!vendor/zoj_lsp_auth.sha256

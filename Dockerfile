@@ -4,7 +4,7 @@ LABEL kr.zoj.problems.runtime-contract="bluegreen-v1"
 ENV PYTHONUNBUFFERED=1 PROBLEMS_DATA_DIR=/data
 WORKDIR /srv
 COPY requirements.txt /tmp/problems-requirements.txt
-COPY vendor/zoj_lsp_auth-1.0.1-py3-none-any.whl vendor/zoj_lsp_auth.sha256 /srv/vendor/
+COPY vendor/zoj_lsp_auth-1.1.0-py3-none-any.whl vendor/zoj_lsp_auth.sha256 /srv/vendor/
 RUN cd /srv/vendor && sha256sum -c zoj_lsp_auth.sha256
 RUN pip install --no-cache-dir -r /tmp/problems-requirements.txt \
     && useradd --system --uid 10001 problems \

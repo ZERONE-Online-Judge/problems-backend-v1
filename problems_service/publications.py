@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from uuid import uuid4
 from .package_reader import open_package
 from os import replace
 from pathlib import Path
@@ -41,7 +42,7 @@ SOURCE_NAMES = {language: source_filename(language) for language in ACTIVE_LANGU
 SOURCE_NAMES.update({"python3":"Main.py", "c17":"Main.c", "java17":"Main.java"})
 
 STATEMENT_LANGUAGE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,99}$")
-CatalogSort = Literal["number", "latest", "popular", "most_missed", "attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc"]
+CatalogSort = Literal["number", "latest", "popular", "most_missed", "attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc", "submissions_desc", "solved_desc", "acceptance_rate_asc", "acceptance_rate_desc"]
 PUBLISHED_ORDER = "COALESCE(julianday(p.reviewed_at), julianday(p.requested_at)) DESC, p.id DESC"
 
 
@@ -421,10 +422,89 @@ def asset_signature(problem_id, asset, deadline, *, revision=None):
     return hmac.new(secret.encode(), f"review-asset:{problem_id}{version}:{asset}:{deadline}".encode(), hashlib.sha256).hexdigest()
 
 
+def _bookmark_books(db, viewer):
+    # Workbook IDs normally use UUIDv4. A custom UUIDv8 marks system-created
+    # sets so that a hand-made collection with the same title is never edited.
+    return [row[0] for row in db.execute(
+        """SELECT id FROM workbooks WHERE author_account_id=? AND group_id IS NULL
+             AND visibility='private' AND substr(id,13,1)='8' AND title='북마크'
+             ORDER BY created_at DESC, id""", (viewer.account_id,))]
+
+
+def _bookmarks(db, viewer):
+    books = _bookmark_books(db, viewer)
+    return [str(row[0]) for row in db.execute(
+        """SELECT DISTINCT problem_id FROM workbook_problems JOIN publications ON publications.id=problem_id
+             WHERE status='approved' AND workbook_id IN (SELECT value FROM json_each(?))
+             ORDER BY problem_id""", (json.dumps(books),))]
+
+
+@router.get("/me/bookmarks")
+def bookmarks(db: Db, viewer: Annotated[ProblemsUser, Depends(require_problems_user)]):
+    db.execute("BEGIN")
+    return _bookmarks(db, viewer)
+
+
+@router.put("/problems/{problem_id}/bookmark")
+@router.delete("/problems/{problem_id}/bookmark")
+def edit_bookmark(problem_id: ProblemId, request: Request, db: Db,
+                  viewer: Annotated[ProblemsUser, Depends(require_problems_user)]):
+    db.execute("BEGIN IMMEDIATE")
+    find_problem(db, problem_id)
+    adding = request.method == "PUT"
+    books = _bookmark_books(db, viewer)
+    present = [row[0] for row in db.execute(
+        """SELECT workbook_id FROM workbook_problems WHERE problem_id=?
+           AND workbook_id IN (SELECT value FROM json_each(?))""", (problem_id, json.dumps(books)))]
+    date = now()
+    if adding and not present:
+        for book in books:
+            count, position = db.execute(
+                "SELECT count(*),coalesce(max(position),-1)+1 FROM workbook_problems WHERE workbook_id=?",
+                (book,)).fetchone()
+            if count < 200:
+                break
+        else:
+            raw = uuid4().hex
+            book, position = raw[:12] + "8" + raw[13:], 0
+            db.execute("""INSERT INTO workbooks(id,author_account_id,author_handle,title,description,visibility,
+                       created_at,updated_at) VALUES (?,?,?,'북마크','문제 목록에서 저장한 문제','private',?,?)""",
+                       (book, viewer.account_id, viewer.handle, date, date))
+        db.execute("INSERT INTO workbook_problems(workbook_id,problem_id,position) VALUES(?,?,?)",
+                   (book, problem_id, position))
+        db.execute("UPDATE workbooks SET updated_at=? WHERE id=?", (date, book))
+    elif not adding:
+        for book in present:
+            db.execute("DELETE FROM workbook_problems WHERE workbook_id=? AND problem_id=?", (book, problem_id))
+            db.execute("UPDATE workbooks SET updated_at=? WHERE id=?", (date, book))
+    result = _bookmarks(db, viewer)
+    db.commit()
+    return result
+
+
+def _catalog_state(db, viewer, state):
+    if viewer is None:
+        raise HTTPException(401, detail="로그인이 필요합니다.")
+    if state == "marked":
+        return " AND p.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))", (json.dumps(_bookmarks(db, viewer)),)
+    attempted = [r[0] for r in db.execute(
+        "SELECT DISTINCT problem_id FROM submissions WHERE account_id=?", (viewer.account_id,))]
+    if state == "unsubmitted":
+        return " AND p.id NOT IN (SELECT value FROM json_each(?))", (json.dumps(attempted),)
+    # Use the same pinned revision and full-score rules as the visible badges.
+    matches = []
+    for i in range(0, len(attempted), 300):
+        progress = submission_sharing.personal_progress(db, attempted[i:i+300], viewer)
+        matches.extend(pid for pid, item in progress.items() if item["has_solved"] == (state != "attempted"))
+    operator = "NOT IN" if state == "unsolved" else "IN"
+    return f" AND p.id {operator} (SELECT value FROM json_each(?))", (json.dumps(matches),)
+
+
 @router.get("/problems")
 def catalog(
     db: Db, q: Annotated[str, Query(max_length=120)] = "",
     limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+    state: Literal["", "solved", "attempted", "unsolved", "unsubmitted", "marked"] = "",
     sort: CatalogSort = "number", days: Annotated[int, Query(ge=1, le=365)] = 30,
     viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None,
 ):
@@ -432,6 +512,10 @@ def catalog(
     where = " AND (p.title LIKE ? ESCAPE '\\' OR CAST(p.id AS TEXT)=?)"
     arguments = (term, q.strip())
     db.execute("BEGIN")
+    if state:
+        clause, params = _catalog_state(db, viewer, state)
+        where += clause
+        arguments += params
     total = db.execute("SELECT count(*) FROM publications AS p WHERE p.status = 'approved'" + where, arguments).fetchone()[0]
     rows = catalog_rows(db, sort=sort, period=statistics.window(days), where=where,
                         arguments=arguments, limit=limit, offset=offset)
@@ -442,17 +526,23 @@ def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), r
     eligible = " WHERE p.status = 'approved'" + where
     fields, cte, join, parameters = "p.*", "", "", ()
     ordering = "p.id ASC" if sort == "number" else PUBLISHED_ORDER
-    if sort in {"attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc"}:
+    if sort in {"attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc", "submissions_desc", "solved_desc", "acceptance_rate_asc", "acceptance_rate_desc"}:
         # Aggregate before ordering/pagination. These are people, not attempts,
         # and a problem without a judged attempt has no success percentage.
         cte = f"""WITH people AS (
-            SELECT problem_id,COUNT(DISTINCT account_id) AS attempted_count,
+            SELECT problem_id,COUNT(*) AS submissions,COUNT(*) FILTER (WHERE status='accepted') AS accepted,
+                   COUNT(DISTINCT account_id) AS attempted_count,
                    COUNT(DISTINCT account_id) FILTER (WHERE status='accepted') AS solved_count
             FROM submissions WHERE status IN {statistics.JUDGED_SQL} GROUP BY problem_id
         )"""
         join = " LEFT JOIN people ON people.problem_id=p.id"
         direction = "ASC" if sort.endswith("_asc") else "DESC"
-        if sort.startswith("attempted_"):
+        if sort in {"submissions_desc", "solved_desc"}:
+            column = "submissions" if sort == "submissions_desc" else "solved_count"
+            ordering = f"COALESCE(people.{column},0) DESC, p.id ASC"
+        elif sort.startswith("acceptance_rate_"):
+            ordering = f"1.0 * people.accepted / NULLIF(people.submissions,0) {direction} NULLS LAST, p.id ASC"
+        elif sort.startswith("attempted_"):
             ordering = f"COALESCE(people.attempted_count,0) {direction}, p.id ASC"
         else:
             ordering = ("1.0 * people.solved_count / NULLIF(people.attempted_count,0) "

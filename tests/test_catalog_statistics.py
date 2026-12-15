@@ -76,6 +76,33 @@ def test_public_catalog_counts_people_separately_and_ranks_only_judged_public_ac
         )
     (tmp_path / "packages" / "pkg-one.zip").touch()
     client = TestClient(app)
+    from problems_service.auth import ProblemsUser, optional_problems_user, require_problems_user
+    assert client.get("/api/problems?state=marked").status_code == 401
+    assert client.get("/api/me/bookmarks").status_code == 401
+    for order, first in [("submissions_desc","1"), ("solved_desc","1"), ("acceptance_rate_asc","2"),
+                         ("acceptance_rate_desc","1")]:
+        result = client.get("/api/problems", params={"sort":order}).json()
+        assert result["items"][0]["id"] == first
+    with monkeypatch.context() as auth:
+        viewer = ProblemsUser(account_id="alice", handle="alice")
+        auth.setitem(app.dependency_overrides, optional_problems_user, lambda: viewer)
+        auth.setitem(app.dependency_overrides, require_problems_user, lambda: viewer)
+        for state, expected in [("solved", ["1"]), ("attempted", ["2"]), ("unsubmitted", ["4","10"]),
+                                ("unsolved", ["2","4","10"])]:
+            result = client.get("/api/problems",params={"state":state}).json()
+            assert [r["id"] for r in result["items"]] == expected
+        assert client.put("/api/problems/3/bookmark").status_code == 404
+        for _ in range(2):
+            assert client.put("/api/problems/2/bookmark").json() == ["2"]
+        assert client.get("/api/problems?state=marked&q=정렬").json()["total"] == 0
+        assert client.get("/api/problems?state=marked").json()["total"] == 1
+        viewer = ProblemsUser(account_id="bob", handle="bob")
+        assert client.get("/api/me/bookmarks").json() == []
+        assert client.delete("/api/problems/2/bookmark").json() == []
+        viewer = ProblemsUser(account_id="alice", handle="alice")
+        assert client.get("/api/me/bookmarks").json() == ["2"]
+        assert client.delete("/api/problems/2/bookmark").json() == []
+
     detail = client.get("/api/problems/1").json()
     assert detail["published_at"] == approved_at
     assert detail["submission_count"] == 5 and detail["accepted_count"] == 3 and detail["acceptance_rate"] == 60

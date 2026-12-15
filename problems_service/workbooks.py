@@ -323,10 +323,19 @@ def list_workbooks(
     ).fetchall()
     response.headers["Cache-Control"] = "no-store"
     favorite_ids = _favorites(db, viewer, rows)
-    return {
-        "items": [_summary(row, _can_edit(db, row, viewer), row["id"] in favorite_ids) for row in rows],
-        "total": total,
-    }
+    items = [_summary(row, _can_edit(db, row, viewer), row["id"] in favorite_ids) for row in rows]
+    if viewer and rows:
+        placeholders = ",".join("?" for _ in rows)
+        counts = dict(db.execute(f"""
+            SELECT wp.workbook_id,COUNT(DISTINCT wp.problem_id)
+            FROM workbook_problems wp
+            JOIN publications p ON p.id=wp.problem_id AND p.status='approved'
+            JOIN submissions s ON s.problem_id=wp.problem_id AND s.account_id=? AND s.status='accepted'
+            WHERE wp.workbook_id IN ({placeholders}) GROUP BY wp.workbook_id
+        """, (viewer.account_id, *(row["id"] for row in rows))))
+        for item in items:
+            item["my_progress"] = {"solved_count": counts.get(item["id"], 0)}
+    return {"items": items, "total": total}
 
 
 @router.post("/workbooks", status_code=201)

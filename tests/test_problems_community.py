@@ -123,3 +123,27 @@ def test_posts_may_only_reference_published_problems(community):
     feed = community.get(POSTS, params={"category": "question"})
     assert "private-title" not in feed.text
     assert next(item for item in feed.json()["items"] if item["post_id"] == linked["post_id"]) == unlinked
+
+
+def test_activity_scopes_use_account_ids_across_sessions_and_count_threads_once(community):
+    for scope in ("mine", "commented"):
+        assert community.get(POSTS, params={"scope": scope}).status_code == 401
+    for user in (ALICE, ALICE, BOB):
+        entry = community.post(POSTS, headers=user, json={
+            "category": "general", "title": "Shared", "body": "Example",
+        }).json()
+    url = POSTS + "/" + entry["post_id"] + "/comments"
+    for _ in range(2):
+        assert community.post(url, headers=ALICE, json={"body": "answer"}).status_code == 201
+    with connect() as db:
+        db.execute("UPDATE community_posts SET author_handle='alice'")
+    other = TestClient(community.app)
+    mine = other.get(POSTS + "?scope=mine&limit=1&q=Shared", headers=ALICE).json()
+    assert mine["total"] == 2 and mine["next_offset"] == 1
+    assert other.get(POSTS + "?scope=mine&category=question", headers=ALICE).json()["total"] == 0
+    assert other.get(POSTS + "?scope=mine", headers=MASTER).json()["total"] == 0
+    replied = other.get(POSTS + "?scope=commented", headers=ALICE)
+    assert replied.json()["total"] == 1 and replied.json()["items"][0]["post_id"] == entry["post_id"]
+    assert "secret-account-id" not in replied.text
+    assert other.get(POSTS + "?scope=commented", headers=BOB).json()["total"] == 0
+    assert other.get(POSTS + "?scope=mine", headers=BOB).json()["total"] == 1

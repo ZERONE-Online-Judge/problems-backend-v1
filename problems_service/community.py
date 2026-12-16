@@ -135,6 +135,7 @@ def list_posts(
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
     category: Category | None = None,
+    scope: Literal["all", "mine", "commented"] = "all",
     question_type: QuestionType | None = None,
     problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     q: Annotated[str, Query(max_length=120)] = "",
@@ -142,6 +143,14 @@ def list_posts(
     db.execute("BEGIN")
     conditions = []
     parameters = []
+    if scope != "all":
+        if viewer is None:
+            raise HTTPException(401, detail="로그인이 필요합니다.")
+        if scope == "mine":
+            conditions.append("posts.author_account_id = ?")
+        else:
+            conditions.append("posts.post_id IN (SELECT post_id FROM community_comments WHERE author_account_id = ?)")
+        parameters.append(viewer.account_id)
     if question_type is not None:
         if category == "general":
             raise HTTPException(422, detail="질문 유형은 질문 게시글에서만 사용할 수 있습니다.")

@@ -198,3 +198,15 @@ python -m pytest -q
 ```
 
 Contest와 실제 채점·공개 연동을 검증하는 테스트는 Contest 백엔드 레포에 있습니다. 이 저장소의 테스트는 공통 SSO 연동, 커뮤니티 권한, 문제셋 공개 조건을 독립적으로 검증합니다.
+
+### 개인 풀이 데이터
+
+북마크와 커뮤니티 글·댓글은 `problems.sqlite3`에 저장한다. 커뮤니티 목록의
+`scope=mine`, `scope=commented`는 인증된 계정의 글과 댓글을 단 글을 조회한다.
+
+워커가 같은 영구 볼륨의 `practice.sqlite3`를 초기화한다. 백업과 복구에 두 DB를
+모두 포함한다. WAL 사용 중에는 SQLite backup API를 사용한다. 초안 저장은
+채점 큐와 별도의 쓰기 잠금을 쓰며, 제출이나 공개 코드 조회에 포함되지 않는다.
+`/problems/{id}/draft`는 계정·문제별 최신 초안(UTF-8 1 MiB까지)을,
+`/me/practice-settings`는 계정별 풀이 설정을 저장한다. GET 응답의 revision을
+PUT 시 함께 보낸다. 다른 기기의 새 버전과 충돌하면 409를 반환한다.

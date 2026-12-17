@@ -166,6 +166,8 @@ def editor_snapshot(manifest, old, payloads, number):
     doc["info"].update(name=problem["title"], time_limit_ms=problem["time_limit_ms"], memory_limit_mb=problem["memory_limit_mb"])
     doc["info"]["points_enabled"] = any(item.get("subtasks") for item in manifest["testcase_sets"])
     doc["info"]["checker_percent"] = False
+    doc["info"]["interactive"] = False
+    doc["interactor"] = ""
     doc["catalog_id"], doc["catalog_digest"] = CATALOG_ID, CATALOG_DIGEST
     doc["language_resource_limits"] = migrate_limit_keys(problem.get("language_resource_limits", {}))
     for section in ("files", "solutions"):
@@ -229,6 +231,10 @@ def editor_snapshot(manifest, old, payloads, number):
                 continue  # Preserve the existing Editor standard-checker choice.
             name = source_file(asset, "source")
             role = category.split("/")[-1]
+            if role == "interactor":
+                if asset.get("asset_status", "active") != "active":
+                    continue
+                doc["info"]["interactive"] = True
             if role in {"checker", "validator", "interactor"}:
                 doc[role] = name
         elif category.startswith("verification-solutions/") or category in {"package-files/main-solution", "package-files/brute-solution", "package-files/wrong-solution"}:

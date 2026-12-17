@@ -15,7 +15,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def native(tmp_path, *, snapshot=False, label="Original", image=b"image"):
+def native(tmp_path, *, snapshot=False, label="Original", image=b"image", interactive=False):
     files = {"checker.cpp": b'#include "testlib.h"\nint main(){return 0;}',
              "testlib.h": b"// vendor", "main.cpp": b"int main(){}", "gen.cpp": b"// generator",
              "diagram.png": image, "1.in": b"1\n", "1.out": b"2\n", "2.in": b"3\n", "2.out": b"4\n"}
@@ -29,6 +29,10 @@ def native(tmp_path, *, snapshot=False, label="Original", image=b"image"):
 
     for name, role in (("checker.cpp", "checker"), ("testlib.h", "package-resource"), ("main.cpp", "main-solution"), ("gen.cpp", "generator")):
         asset(name, "package-files/" + role)
+    if interactive:
+        files["dialogue.cpp"] = b"// testlib interactor"
+        asset("dialogue.cpp", "package-files/interactor")
+        assets[-1].update(source_language="cpp20", runtime_profile_id=CATALOG_ID + ":cpp20")
     image_id = asset("diagram.png", "assets")
     metadata = {"inputDescription": "입력", "outputDescription": "출력", "note": "출처: [원본](https://contest.zoj.kr/)",
                 "examples": [{"input": "1\n", "output": "2\n"}]}
@@ -320,3 +324,18 @@ def test_standard_checker_setting_survives_an_editor_export(context):
     changes.build_candidate_package(output, revision, changes={}, uploaded_files={})
     _, saved = read(output)
     assert saved["document"]["checker"] == "std::wcmp"
+
+
+@pytest.mark.parametrize("snapshot", [True, False])
+def test_interactive_revision_keeps_actor_on_editor_export(context, snapshot):
+    revision, _ = native(context, snapshot=snapshot, interactive=True)
+    output = context / "interactive.zip"
+    changes.build_candidate_package(output, revision, changes={}, uploaded_files={})
+    manifest, saved = read(output)
+    doc = saved["document"]
+    assert doc["info"]["interactive"]
+    name = doc["interactor"]
+    assert doc["files"][name]["language"] == "cpp20"
+    actor, = [a for a in manifest["assets"] if a["category"] == "package-files/interactor"]
+    assert actor["original_filename"] == name
+    assert actor["runtime_profile_id"] == CATALOG_ID + ":cpp20"

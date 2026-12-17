@@ -54,7 +54,7 @@ def normalize_spec(value):
     for key in ("document", "judge"):
         result[key]["catalog_id"], result[key]["catalog_digest"] = CATALOG_ID, CATALOG_DIGEST
     for resource in judge.get("resources", []):
-        if resource.get("role") != "checker":
+        if resource.get("role") not in {"checker", "interactor"}:
             continue
         language = canonical_language(resource.get("source_language"))
         if not language:

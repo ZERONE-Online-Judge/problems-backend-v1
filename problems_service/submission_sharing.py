@@ -134,18 +134,23 @@ def can_manage_sources(viewer):
     return bool(viewer is not None and viewer.can_access_admin and "problems.judge.view" in viewer.permissions)
 
 
+def submission_maximum(row):
+    """Use the submitted revision even if scoring has changed since then."""
+    if "pinned_judge_spec" not in row.keys() or row["pinned_judge_spec"] is None:
+        return None
+    try:
+        return maximum_score(json.loads(row["pinned_judge_spec"]))
+    except (TypeError, ValueError):
+        return None
+
+
 def accepted_submission(row):
     """Use this submission's final verdict and pinned scoring rules only."""
     if row["status"] == "accepted":
         return True
     if row["status"] not in statistics.JUDGED_VERDICTS:
         return False
-    if "pinned_judge_spec" not in row.keys() or row["pinned_judge_spec"] is None:
-        return False
-    try:
-        maximum = maximum_score(json.loads(row["pinned_judge_spec"]))
-    except (TypeError, ValueError):
-        return False
+    maximum = submission_maximum(row)
     score = row["score"]
     return bool(maximum is not None and score is not None and math.isfinite(score) and score >= maximum)
 

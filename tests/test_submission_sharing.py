@@ -133,6 +133,7 @@ def test_source_access_uses_pinned_revision_points_not_current_problem_points(sh
     assert browser.get('/api/submissions/'+public['id'],headers=headers('reader')).status_code==200
     item = browser.get('/api/problems/1',headers=headers('reader')).json()
     assert item['my_status']=='accepted' and item['my_score']==100 and item['my_score_max']==100 and item['max_score']==200
+    assert browser.get('/api/submissions/'+solved['id'], headers=headers('reader')).json()['max_score'] == 100
 
 
 def test_only_explicit_live_judge_view_management_permission_bypasses_code_privacy(sharing,monkeypatch):

@@ -91,6 +91,8 @@ def view(row, *, detail=False, viewer=None, solved=False):
     if public["status"] in ACTIVE:
         for key in ("runtime_ms", "memory_kb", "score"):
             public[key] = None
+    if public["score"] is not None:
+        public["max_score"] = submission_sharing.submission_maximum(row)
     return public
 
 
@@ -270,6 +272,8 @@ def public_submissions(
         if row["status"] in ACTIVE:
             for key in ("runtime_ms", "memory_kb", "score"):
                 item[key] = None
+        if item["score"] is not None:
+            item["max_score"] = submission_sharing.submission_maximum(row)
         items.append(item)
     estimate_rows(db,rows,items,queue)
     response.headers["Cache-Control"] = "no-store"

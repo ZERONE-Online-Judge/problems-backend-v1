@@ -13,6 +13,7 @@ from problems_service.workspace import init_workspace
 
 DRAFT = "/api/problems/1/draft"
 PREFS = "/api/me/practice-settings"
+CATALOG = "/api/me/catalog-settings"
 PAYLOAD = {"language": "cpp17", "code": "  한글\n", "revision": 0}
 
 
@@ -28,7 +29,7 @@ def clients(tmp_path, monkeypatch):
                 (id,source_kind,source_id,source_revision,digest,author_id,author_name,title,document,judge_spec,status,requested_at)
                 VALUES (?,'editor',?,1,?,'writer','same','title','{}','{}',?,'test')""", (n, str(n), str(n), status))
     guest = TestClient(app)
-    for path in (DRAFT, PREFS):
+    for path in (DRAFT, PREFS, CATALOG):
         assert guest.get(path).status_code == 401
         assert guest.put(path, json=PAYLOAD).status_code == 401
 
@@ -96,3 +97,21 @@ def test_practice_preferences_private_and_versioned(clients):
     assert phone.put(PREFS, json=defaults).status_code == 409
     for patch in ({"account_id": "bob"}, {"editor_font": 71}, {"code_public": "false"}, {"templates": {"no": "fast"}}):
         assert pc.put(PREFS, json=body | patch).status_code == 422
+
+
+def test_catalog_size_is_private_and_independent_of_editor_settings(clients):
+    pc, phone, other = clients
+    defaults = {"revision": 0, "page_size": 20}
+    assert pc.get(CATALOG).json() == defaults
+    original = pc.get(PREFS).json()
+    for rev, size in enumerate((10, 30, 50, 100, 20)):
+        value = {"revision": rev, "page_size": size}
+        assert pc.put(CATALOG, json=value).json() == {"revision": rev + 1}
+        assert pc.put(CATALOG, json=value).json() == {"revision": rev + 1}
+        init_workspace()
+        assert phone.get(CATALOG).json() == dict(value, revision=rev + 1)
+    assert other.get(CATALOG).json() == defaults
+    assert phone.get(PREFS).json() == original
+    assert phone.put(CATALOG, json=dict(defaults, page_size=50)).status_code == 409
+    for patch in ({"account_id": "bob"}, {"page_size": 0}, {"page_size": 15}, {"page_size": 101}, {"page_size": "20"}):
+        assert pc.put(CATALOG, json=defaults | patch).status_code == 422

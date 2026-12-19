@@ -36,6 +36,9 @@ def init_workspace():
                 revision INTEGER NOT NULL, language TEXT NOT NULL, code TEXT NOT NULL,
                 PRIMARY KEY(account_id, problem_id)
             );
+            CREATE TABLE IF NOT EXISTS catalog_settings (
+                account_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, page_size INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS preferences (
                 account_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, settings TEXT NOT NULL
             );
@@ -79,6 +82,12 @@ class Layout(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     ratio: float = Field(ge=20, le=80)
     statementHeight: float = Field(ge=160, le=100000)
+
+
+class CatalogSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    revision: Revision
+    page_size: Literal[10, 20, 30, 50, 100]
 
 
 class Preferences(BaseModel):
@@ -163,4 +172,30 @@ def save_preferences(member: Member, body: Preferences):
         store.execute("""INSERT INTO preferences(account_id,revision,settings) VALUES (?,?,?)
                          ON CONFLICT(account_id) DO UPDATE SET revision=excluded.revision,settings=excluded.settings""",
                       (member.account_id, body.revision + 1, json.dumps(values)))
+        return {"revision": body.revision + 1}
+
+
+# Changes on the list page must not conflict with an open editor's preferences.
+def _catalog_settings(store, account_id):
+    return store.execute("SELECT revision,page_size FROM catalog_settings WHERE account_id=?", (account_id,)).fetchone()
+
+
+@router.get("/me/catalog-settings")
+def get_catalog_settings(member: Member) -> CatalogSettings:
+    with _workspace() as store:
+        row = _catalog_settings(store, member.account_id)
+        return CatalogSettings(**row) if row else CatalogSettings(revision=0, page_size=20)
+
+
+@router.put("/me/catalog-settings")
+def save_catalog_settings(member: Member, body: CatalogSettings):
+    with _workspace(write=True) as store:
+        row = _catalog_settings(store, member.account_id)
+        if row and row["page_size"] == body.page_size:
+            return {"revision": row["revision"]}
+        _check_revision(row, body.revision)
+        store.execute("""INSERT INTO catalog_settings(account_id,revision,page_size) VALUES (?,?,?)
+                         ON CONFLICT(account_id) DO UPDATE SET
+                         revision=excluded.revision, page_size=excluded.page_size""",
+                      (member.account_id, body.revision + 1, body.page_size))
         return {"revision": body.revision + 1}

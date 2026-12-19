@@ -2,8 +2,12 @@
 
 `release.sh` is the production entry point. It archives exact, clean main commits,
 starts HTTP-only standby processes, verifies their release IDs and the frontend
-update manifest, then reloads Nginx. Prior API/web containers and images remain
-running for rollback. The shared SQLite database, packages, queue rows and Core
+update manifest, then reloads Nginx. The current and previous releases stay live for rollback. After a successful
+deploy, the controller also attempts `park-retired`. It checks both gateways,
+the retained static files, release identities and established connections,
+then gracefully stops obsolete HTTP processes. It never removes containers,
+worker data, images or archived assets. A failed check defers retirement.
+Run `deploy/release.sh park-retired` again after old connections drain. The shared SQLite database, packages, queue rows and Core
 job IDs are never reset, copied to a fresh database, or deleted.
 
 ## First installation

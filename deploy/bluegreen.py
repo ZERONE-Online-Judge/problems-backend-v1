@@ -3,7 +3,7 @@
 
 The existing web container remains the public :80 anchor. Blue/green HTTP
 processes never migrate or dispatch. A single, separately drained worker owns
-background work. All former release containers and data are retained.
+background work. Retired HTTP processes can stop without deleting rollback data.
 """
 import argparse
 from contextlib import contextmanager
@@ -183,6 +183,16 @@ class Docker:
             require(time.monotonic() < deadline,
                     "Graceful drain still running; retained process must be inspected before retry")
             time.sleep(1)
+
+    def park(self, container_id, web):
+        # Skip any remaining connections, including old Nginx workers that
+        # are still draining. The next deployment can revisit this slot.
+        sockets = self.exec(container_id, "cat", "/proc/net/tcp", "/proc/net/tcp6")
+        if any(line.split()[3] == b"01" for line in sockets.splitlines() if len(line.split()) >= 4):
+            return False
+        self.run("update", "--restart=no", container_id)
+        self.run("kill", "--signal=" + ("QUIT" if web else "TERM"), container_id)
+        return True
 
     def put(self, name, path, data):
         # Write to the anchor's existing writable layer; do not recreate it.
@@ -412,6 +422,54 @@ class Controller:
         atomic(self.directory / "edge.conf", self.routes(state, release, old))
         (self.directory / "pending.json").unlink()
         return state
+
+    def park_retired(self):
+        state = self.state()  # Refuses an incomplete handoff or rollback.
+        self.attest_anchor(state)
+        current, previous = state["active"], state.get("previous")
+        require(previous and previous.get("worker_name"), "Rollback slot unavailable")
+        self.probe_once(state, current)
+        self.probe_web(state, previous)
+        self.docker.healthy_api(previous["api_name"], previous["api"])
+        edge = state["edge"]["name"]
+        expected = self.routes(state, current, previous)
+        for file in ("/etc/nginx/conf.d/default.conf", "/etc/nginx/templates/default.conf.template"):
+            require(self.docker.exec(edge, "cat", file) == expected, "Unexpected live edge routes")
+        private = state["private_gateway"]
+        require(self.docker.inspect(private)["Id"] == state["private_gateway_id"], "Private gateway replaced")
+        require(self.docker.exec(private, "cat", "/etc/nginx/conf.d/default.conf") ==
+                render_private(current["api_name"]), "Unexpected live gateway routes")
+        keep = {edge, private}
+        for release in (current, previous):
+            keep.update(release[key] for key in ("web_name", "api_name", "worker_name"))
+            # Frontend-only and API-only releases can reuse older instances.
+            env = self.docker.inspect(release["web_name"])["Config"]["Env"]
+            keep.update(e.split("=", 1)[1].split(":")[0] for e in env if e.startswith("PROBLEMS_API_UPSTREAM="))
+        candidates = {}
+        for release in state["retained"]:
+            for kind in ("web", "api"):
+                name = release[kind + "_name"]
+                if name in keep or name in candidates:
+                    continue
+                require(re.fullmatch("zoj-problems-" + kind + "-[a-f0-9]{12}", name), "Invalid slot name")
+                actual = self.docker.inspect(name)
+                if not actual["State"]["Running"]:
+                    continue
+                require(actual["Name"] == "/" + name and actual["Image"] == release[kind + "_image"]
+                        and not actual["HostConfig"].get("PortBindings"), "Unexpected HTTP slot")
+                if kind == "web":
+                    assets = self.directory / "assets" / frontend_version(release)
+                    require(assets.is_dir() and any(assets.iterdir()), "Missing historical static assets")
+                    require(actual["Config"]["Labels"].get("zoj.problems.release") == name.rsplit("-", 1)[1],
+                            "Unknown frontend owner")
+                else:
+                    env = dict(e.split("=", 1) for e in actual["Config"]["Env"])
+                    require(env.get("PROBLEMS_PROCESS_ROLE") == "api"
+                            and env.get("PROBLEMS_RELEASE_SHA") == release["api"], "Slot is not an HTTP replica")
+                candidates[name] = (actual["Id"], kind == "web")
+        count = sum(self.docker.park(cid, web) for cid, web in candidates.values())
+        self.probe(state, current)
+        return count
 
     def restore_worker(self, state, old, release):
         # If a candidate exists, drain it too. A timeout leaves the journal intact.
@@ -643,6 +701,7 @@ def parser():
                    help="Build a frontend variant; defaults to the active release setting, initially false")
     sub = p.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
+    sub.add_parser("park-retired")
     for action in ("deploy", "bootstrap"):
         command_parser = sub.add_parser(action)
         command_parser.add_argument("api")
@@ -670,8 +729,15 @@ def main():
         if args.action == "status":
             state = controller.state()
             controller.attest_anchor(state)
+        elif args.action == "park-retired":
+            print(json.dumps({"stopping": controller.park_retired()}))
+            return
         elif args.action == "deploy":
             state = controller.deploy(args.api, args.web)
+            try:
+                controller.park_retired()
+            except (DeploymentError, OSError, subprocess.TimeoutExpired, KeyError):
+                print("Deferred retirement of prior HTTP slots", file=sys.stderr)
         elif args.action == "rollback":
             state = controller.rollback()
         elif args.action == "recover":

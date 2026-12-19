@@ -456,3 +456,23 @@ def test_recorded_source_root_is_restored_without_moving_state_root(deployment, 
     assert controller.record.parent.parent == controller.root / '.deploy'
     args = bg.parser().parse_args(['--root', str(controller.root), '--source-root', str(sources), 'status'])
     assert args.root == str(controller.root) and args.source_root == str(sources)
+
+
+def test_parking_skips_connections_and_uses_graceful_signals(monkeypatch):
+    docker = bg.Docker()
+    calls = []
+    monkeypatch.setattr(docker, 'run', lambda *args: calls.append(args))
+    monkeypatch.setattr(docker, 'exec', lambda *args: b'0: local remote 01')
+    assert not docker.park('busy', True) and not calls
+    monkeypatch.setattr(docker, 'exec', lambda *args: b'0: local remote 0A')
+    assert docker.park('web', True) and docker.park('api', False)
+    assert calls == [('update', '--restart=no', 'web'), ('kill', '--signal=QUIT', 'web'),
+                     ('update', '--restart=no', 'api'), ('kill', '--signal=TERM', 'api')]
+
+
+def test_retirement_refuses_pending_rollout(deployment):
+    controller, docker, state, _ = deployment
+    (controller.directory / 'pending.json').write_text('{}')
+    with pytest.raises(bg.DeploymentError, match='interrupted'):
+        controller.park_retired()
+    assert not docker.calls

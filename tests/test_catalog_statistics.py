@@ -23,9 +23,10 @@ def test_public_catalog_counts_people_separately_and_ranks_only_judged_public_ac
         "default_language": "ko", "translations": {"en": {"title": "Sort", "statement": "Sort."}},
         "time_limit_ms": 1000, "memory_limit_mb": 128,
     }
+    (tmp_path / "catalog-sources.json").write_text(json.dumps({"one": "2020 UCPC"}))
     judge = {
         "testcases": [{"input": "secret-test-data"}],
-        "resources": [{"role": "checker", "path": "secret-checker"}],
+        "resources": [{"role": "checker", "path": "secret-checker"}, {"role": "interactor", "path": "secret-actor"}],
         "subtasks": [{"points": 10}],
         "language_resource_limits": {
             "python311": {"memory_limit_mb": 448, "disable_auto_adjustment": True, "key": "secret-key"},
@@ -105,6 +106,10 @@ def test_public_catalog_counts_people_separately_and_ranks_only_judged_public_ac
 
     detail = client.get("/api/problems/1").json()
     assert detail["published_at"] == approved_at
+    listed = client.get("/api/problems?limit=1").json()["items"][0]
+    assert listed["source_label"] == detail["source_label"] == "2020 UCPC"
+    assert listed["interactive"] is detail["interactive"] is True
+    assert "secret-actor" not in json.dumps(listed) and "source_id" not in listed
     assert detail["submission_count"] == 5 and detail["accepted_count"] == 3 and detail["acceptance_rate"] == 60
     assert detail["attempted_count"] == 3 and detail["solved_count"] == 2
     assert detail["verdict_counts"]["time_limit_exceeded"] == 1
@@ -118,6 +123,7 @@ def test_public_catalog_counts_people_separately_and_ranks_only_judged_public_ac
     }
     assert client.get("/api/problems/3").status_code == 404
     empty = client.get("/api/problems/4").json()
+    assert empty["interactive"] is False and empty["source_label"] is None
     assert empty["acceptance_rate"] is None and empty["submission_count"] == 0
     assert empty["languages"] == [] and empty["statement_languages"] == [] and not empty["judging_enabled"]
     assert empty["effective_language_limits"] == {}

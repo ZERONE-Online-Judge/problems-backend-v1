@@ -21,6 +21,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import core_judge, revisions, sso, statistics, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
+from .catalog_sources import source_label
 from .config import settings
 from .db import connect, get_db, now
 
@@ -345,6 +346,7 @@ def view(row, *, full=False, review=False, stats=None, progress=None):
         statement_languages.insert(0, default_language)
     counts = dict.fromkeys(("submission_count", "accepted_count", "attempted_count", "solved_count"), 0) | (stats or {})
     subtasks = spec.get("subtasks")
+    resources = spec.get("resources")
     value = {
         "id": id, "title": row["title"], "created_at": row["requested_at"],
         "revision": row["revision_number"] or 1,
@@ -352,6 +354,10 @@ def view(row, *, full=False, review=False, stats=None, progress=None):
         "revision_created_at": row["revision_created_at"] or row["reviewed_at"] or row["requested_at"],
         "time_limit_ms": document["time_limit_ms"], "memory_limit_mb": document["memory_limit_mb"],
         "author_name": row["author_name"],
+        "source_label": source_label(row, document),
+        "interactive": isinstance(resources, list) and any(
+            isinstance(item, dict) and item.get("role") == "interactor" for item in resources
+        ),
         "score_mode": ("ioi" if subtasks else "acm") if isinstance(subtasks, list) else None,
         "source_kind": row["source_kind"] if row["source_kind"] in {"editor", "contest"} else None,
         "published_at": (row["reviewed_at"] or row["requested_at"]) if row["status"] == "approved" else None,

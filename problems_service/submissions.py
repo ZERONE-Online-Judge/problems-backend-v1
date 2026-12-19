@@ -426,6 +426,11 @@ def update_job(job, updates):
         )
 
 
+def problem_label(job):
+    title = json.loads(job["document"]).get("title")
+    return (job["problem_id"], title) if isinstance(title, str) and title.strip() else None
+
+
 def request_run(job, spec):
     require_current_catalog(job)
     run_id = job["run_id"]
@@ -440,6 +445,7 @@ def request_run(job, spec):
         write_snapshot(snapshot, job, spec)
         if core_judge.enabled():
             return core_judge.submit_snapshot(job.get("execution_id") or job["id"], snapshot,
+                                              problem_label=problem_label(job),
                                               actor_account_id=job.get("execution_actor_id") or job["account_id"])
         return upstream.request(
             "/runs", "POST", timeout=120, params={"account_id": job["account_id"]},
@@ -561,7 +567,8 @@ def process_batches(job, spec):
             actor = job.get("execution_actor_id") or job["account_id"]
             try:
                 run = core_judge.submit_snapshot(batch["operation_id"], snapshot,
-                                                 actor_account_id=actor, refs=bool(cached))
+                                                 actor_account_id=actor, refs=bool(cached),
+                                                 problem_label=problem_label(job))
             except HTTPException as exc:
                 # Eviction after lookup or a Core rollback. A timeout is ambiguous
                 # and must follow the normal get_run recovery path instead.
@@ -572,7 +579,8 @@ def process_batches(job, spec):
                 snapshot.seek(0)
                 snapshot.truncate()
                 judge_batches.write_snapshot(snapshot, job, spec, operation_id=batch["operation_id"], case_orders=orders)
-                run = core_judge.submit_snapshot(batch["operation_id"], snapshot, actor_account_id=actor)
+                run = core_judge.submit_snapshot(batch["operation_id"], snapshot, actor_account_id=actor,
+                                                 problem_label=problem_label(job))
     save_batch(job, spec, batch, judge_batches.normalize(run, orders))
 
 

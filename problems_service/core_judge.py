@@ -1,6 +1,7 @@
 """Problems service client for the isolated Core judge dispatcher."""
 
 from collections.abc import Callable
+import base64
 import ssl
 from typing import BinaryIO
 from uuid import UUID
@@ -21,11 +22,15 @@ def enabled() -> bool:
     return settings.core_judge_api_url is not None
 
 
-def request(path, method="GET", *, timeout=15, inbound: BinaryIO | None = None, actor_account_id=None, payload=None, refs=False, job_id=None):
+def request(path, method="GET", *, timeout=15, inbound: BinaryIO | None = None, actor_account_id=None, payload=None, refs=False, job_id=None, problem_label=None):
     token = settings.core_judge_token.get_secret_value() if settings.core_judge_token else ""
     if not enabled() or len(token) < 32:
         raise upstream_failure()
     headers = {"Authorization": f"Bearer {token}"}
+    if problem_label:
+        number, title = problem_label
+        headers["X-ZOJ-Problem-Number"] = str(number)
+        headers["X-ZOJ-Problem-Title"] = base64.b64encode(title[:255].encode()).decode("ascii")
     if job_id:
         headers["X-ZOJ-Judge-Job-Id"] = job_id
     if actor_account_id:
@@ -130,7 +135,7 @@ def cached_hashes(hashes, *, job_id=None):
     return set(present)
 
 
-def submit_snapshot(submission_id: str, snapshot: BinaryIO, *, actor_account_id=None, refs=False):
+def submit_snapshot(submission_id: str, snapshot: BinaryIO, *, actor_account_id=None, refs=False, problem_label=None):
     run = request(f"/snapshots/{submission_id}", "POST", timeout=120, inbound=snapshot,
-                  actor_account_id=actor_account_id, refs=refs)
+                  actor_account_id=actor_account_id, refs=refs, problem_label=problem_label)
     return normalize_run(run, submission_id, lambda: request(f"/jobs/{submission_id}/result"))

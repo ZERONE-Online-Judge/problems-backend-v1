@@ -108,6 +108,8 @@ def test_core_snapshot_retries_and_finishes_a_submission_without_contest(configu
         if method == "POST":
             assert headers["Content-Type"] == "application/zip"
             assert headers["X-ZOJ-Actor-Account-Id"] == requester
+            assert headers["X-ZOJ-Problem-Number"] == "1"
+            assert headers["X-ZOJ-Problem-Title"] == "Rml4dHVyZQ=="
             snapshots.append(b"".join(kwargs["content"]))
             manifest = json.loads(zipfile.ZipFile(BytesIO(snapshots[-1])).read("manifest.json"))
             assert manifest["operation_id"] == submission_id and manifest["collect_all_results"]

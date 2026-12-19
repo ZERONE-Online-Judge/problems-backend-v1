@@ -105,6 +105,16 @@ def test_public_catalog_counts_people_separately_and_ranks_only_judged_public_ac
         assert client.delete("/api/problems/2/bookmark").json() == []
 
     detail = client.get("/api/problems/1").json()
+    assert detail["score_counts"] == [{"score": None, "count": 5}]
+    with connect() as db:
+        db.execute("UPDATE submissions SET score=10 WHERE status='accepted' AND problem_id=1")
+        db.execute("UPDATE submissions SET score=0 WHERE status IN ('compile_error','system_error','waiting')")
+        db.execute("UPDATE submissions SET score=3 WHERE id='2'")
+        db.execute("UPDATE submissions SET score=0 WHERE id='3'")
+    assert client.get("/api/problems/1").json()["score_counts"] == [
+        {"score": 10, "count": 3}, {"score": 3, "count": 1}, {"score": 0, "count": 1},
+    ]
+    assert "score_counts" not in client.get("/api/problems/4").json()
     assert detail["published_at"] == approved_at
     listed = client.get("/api/problems?limit=1").json()["items"][0]
     assert listed["source_label"] == detail["source_label"] == "2020 UCPC"

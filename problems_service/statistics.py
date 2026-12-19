@@ -54,9 +54,25 @@ def problem_statistics(db, problem_ids) -> dict:
     }
 
 
-def verdict_counts(db, problem_id: int) -> dict:
+def result_distribution(db, problem_id: int, *, scored: bool) -> dict:
+    """Keep verdicts for existing clients and count each judged attempt once."""
+    verdicts = dict.fromkeys(JUDGED_VERDICTS, 0)
+    scores = {}
+    # NULL is a missing historical score, not a zero-point submission.
+    score_column = "score" if scored else "NULL"
     rows = db.execute(
-        f"SELECT status, COUNT(*) FROM submissions WHERE problem_id = ? AND status IN {JUDGED_SQL} GROUP BY status",
-        (problem_id,),
+        f"""SELECT status, {score_column}, COUNT(*) FROM submissions
+            WHERE problem_id = ? AND status IN {JUDGED_SQL}
+            GROUP BY status, {score_column}""", (problem_id,),
     )
-    return dict.fromkeys(JUDGED_VERDICTS, 0) | dict(rows)
+    for status, score, count in rows:
+        verdicts[status] += count
+        if scored:
+            scores[score] = scores.get(score, 0) + count
+    result = {"verdict_counts": verdicts}
+    if scored:
+        result["score_counts"] = [
+            {"score": score, "count": scores[score]}
+            for score in sorted(scores, key=lambda value: (value is None, -(value or 0)))
+        ]
+    return result

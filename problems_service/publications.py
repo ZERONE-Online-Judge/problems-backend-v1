@@ -608,11 +608,9 @@ def detail(problem_id: ProblemId, db: Db,
     db.execute("BEGIN")
     row = find_problem(db, problem_id)
     counts = statistics.problem_statistics(db, [problem_id])
-    return {
-        **view(row, full=True, stats=counts.get(problem_id),
-               progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id)),
-        "verdict_counts": statistics.verdict_counts(db, problem_id),
-    }
+    problem = view(row, full=True, stats=counts.get(problem_id),
+                   progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id))
+    return problem | statistics.result_distribution(db, problem_id, scored=problem["score_mode"] == "ioi")
 
 
 @router.get("/problems/{problem_id}/records")

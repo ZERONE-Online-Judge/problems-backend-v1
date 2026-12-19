@@ -545,7 +545,7 @@ def process_batches(job, spec):
             if exc.status_code != 404 or batch["status"] != "pending":
                 raise
     if run is None:
-        cached = core_judge.cached_hashes(judge_batches.batch_hashes(spec, orders))
+        cached = core_judge.cached_hashes(judge_batches.batch_hashes(spec, orders), job_id=batch["operation_id"])
         with tempfile.TemporaryFile("w+b") as snapshot:
             judge_batches.write_snapshot(snapshot, job, spec, operation_id=batch["operation_id"],
                                          case_orders=orders, cached=cached)

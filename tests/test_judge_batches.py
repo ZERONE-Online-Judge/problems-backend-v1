@@ -307,7 +307,8 @@ def test_snapshot_reuses_only_batch_files_and_resends_on_eviction(suite, monkeyp
     missing = spec["testcases"][0]["input_sha"]
     calls = []
 
-    def lookup(hashes):
+    def lookup(hashes, *, job_id):
+        assert job_id
         assert hashes == ids
         return hashes - {missing}
 

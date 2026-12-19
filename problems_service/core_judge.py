@@ -21,11 +21,13 @@ def enabled() -> bool:
     return settings.core_judge_api_url is not None
 
 
-def request(path, method="GET", *, timeout=15, inbound: BinaryIO | None = None, actor_account_id=None, payload=None, refs=False):
+def request(path, method="GET", *, timeout=15, inbound: BinaryIO | None = None, actor_account_id=None, payload=None, refs=False, job_id=None):
     token = settings.core_judge_token.get_secret_value() if settings.core_judge_token else ""
     if not enabled() or len(token) < 32:
         raise upstream_failure()
     headers = {"Authorization": f"Bearer {token}"}
+    if job_id:
+        headers["X-ZOJ-Judge-Job-Id"] = job_id
     if actor_account_id:
         try:
             headers["X-ZOJ-Actor-Account-Id"] = str(UUID(actor_account_id))
@@ -111,12 +113,12 @@ def get_run(submission_id: str):
     return normalize_run(request(path), submission_id, lambda: request(path + "/result"))
 
 
-def cached_hashes(hashes):
+def cached_hashes(hashes, *, job_id=None):
     # Unsupported or temporarily unavailable lookups keep the original full ZIP path.
     if not hashes or len(hashes) > 2102:
         return set()
     try:
-        reply = request("/artifacts/lookup", "POST", timeout=5, payload={"hashes": sorted(hashes)})
+        reply = request("/artifacts/lookup", "POST", timeout=5, payload={"hashes": sorted(hashes)}, job_id=job_id)
     except HTTPException as exc:
         if exc.status_code in (401, 403, 429):
             raise

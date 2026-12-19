@@ -101,6 +101,7 @@ def test_core_snapshot_retries_and_finishes_a_submission_without_contest(configu
         assert not kwargs["follow_redirects"]
         job = {"id": submission_id, "progress_current": 0, "progress_total": 1}
         if url.endswith("/artifacts/lookup"):
+            assert headers["X-ZOJ-Judge-Job-Id"]
             assert method == "POST" and "X-ZOJ-Actor-Account-Id" not in headers
             assert sorted(kwargs["json"]["hashes"]) == sorted([spec["testcases"][0][field] for field in ("input_sha", "answer_sha")])
             return httpx.Response(200, json={"data": {"present": [], "snapshot_refs": True}})

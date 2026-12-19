@@ -109,6 +109,8 @@ def normalize_run(run: dict, submission_id: str, fetch_result: Callable[[], dict
         "runtime_ms": result.get("runtime_ms"),
         "memory_kb": result.get("memory_kb"),
         "message": message[:2048] if isinstance(message, str) and status == "compile_error" else None,
+        "summary_only": result.get("testcase_results") is None,
+        "failed_testcase_order": result.get("failed_testcase_order"),
         "testcase_results": [{"index": case["index"], "status": case["final_status"]} for case in cases],
     }
 

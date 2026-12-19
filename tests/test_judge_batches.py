@@ -106,7 +106,7 @@ def test_snapshot_is_bounded_complete_and_repeatable(suite, monkeypatch):
     assert snapshots[0] == snapshots[1]
     with zipfile.ZipFile(BytesIO(snapshots[0])) as archive:
         manifest = json.loads(archive.read("manifest.json"))
-        assert manifest["collect_all_results"] and manifest["operation_id"] == plan[1]["operation_id"]
+        assert not manifest["collect_all_results"] and manifest["operation_id"] == plan[1]["operation_id"]
         assert [case["index"] for case in manifest["testcases"]] == [3, 4]
         assert all(item.compress_type == zipfile.ZIP_DEFLATED for item in archive.infolist())
         assert sum(item.file_size for item in archive.infolist() if item.filename.startswith("blobs/")) <= 80
@@ -120,7 +120,7 @@ def test_snapshot_is_bounded_complete_and_repeatable(suite, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["icpc", "ioi"])
-def test_only_finalizes_after_every_batch_and_merges_original_case_scores(suite, monkeypatch, mode):
+def test_only_scored_problems_continue_to_other_batches_on_wa(suite, monkeypatch, mode):
     job, spec = suite
     if mode == "ioi":
         spec["subtasks"] = [{"points": 40, "testcase_orders": [1, 3]}, {"points": 60, "testcase_orders": [2, 4]}]
@@ -130,12 +130,20 @@ def test_only_finalizes_after_every_batch_and_merges_original_case_scores(suite,
 
     def submit(operation, snapshot, **kw):
         with zipfile.ZipFile(snapshot) as archive:
-            orders = [case["index"] for case in json.loads(archive.read("manifest.json"))["testcases"]]
+            manifest = json.loads(archive.read("manifest.json"))
+            assert manifest["collect_all_results"] is (mode == "ioi")
+            orders = [case["index"] for case in manifest["testcases"]]
         submitted.append(orders)
         return receipt(operation, orders, ["accepted", "wrong_answer"] if orders == [1, 2] else None)
 
     monkeypatch.setattr(core_judge, "submit_snapshot", submit)
     tick(job)
+    if mode == "icpc":
+        assert submitted == [[1, 2]]
+        assert parent(job)["status"] == "wrong_answer"
+        assert parent(job)["progress_current"] == 2
+        assert rows(job)[1]["status"] == "skipped"
+        return
     assert parent(job)["status"] == "waiting" and parent(job)["score"] is None
     assert parent(job)["progress_current"] == 2
     # A fresh worker can recover the persisted plan, independently of limits
@@ -332,3 +340,57 @@ def test_snapshot_reuses_only_batch_files_and_resends_on_eviction(suite, monkeyp
     assert len(calls) == 2 and calls[0][0] == calls[1][0]
     assert calls[0][2] == calls[1][2] == job["account_id"]
     assert parent(job)["progress_current"] == 2
+
+
+def summary(operation, status, failed=None, progress=0):
+    return core_judge.normalize_run({
+        "id": operation, "status": "completed",
+        "progress_current": progress, "progress_total": 2,
+        "result": {"final_status": status, "failed_testcase_order": failed,
+                   "runtime_ms": 71, "memory_kb": 294912},
+    }, operation, lambda: pytest.fail("already inline"))
+
+
+@pytest.mark.parametrize("status", ["memory_limit_exceeded", "time_limit_exceeded", "runtime_error",
+                                    "output_limit_exceeded", "wrong_answer", "compile_error", "system_error"])
+def test_first_icpc_failure_skips_unsubmitted_batches(suite, monkeypatch, status):
+    job, spec = suite
+    failed = None if status in {"compile_error", "system_error"} else 1
+    def submit(operation, snapshot, **kw):
+        with zipfile.ZipFile(snapshot) as archive:
+            assert json.loads(archive.read("manifest.json"))["collect_all_results"] is False
+        return summary(operation, status, failed)
+    monkeypatch.setattr(core_judge, "submit_snapshot", submit)
+    tick(job)
+    result = parent(job)
+    assert result["status"] == status
+    assert result["progress_current"] == (1 if failed else 0)
+    assert result["progress_total"] == 4
+    assert rows(job)[1]["attempted"] == 0 and rows(job)[1]["status"] == "skipped"
+    assert not submissions.process_one()
+
+
+def test_summary_in_later_batch_uses_original_case_order(suite, monkeypatch):
+    job, spec = suite
+    def submit(operation, snapshot, **kw):
+        with zipfile.ZipFile(snapshot) as archive:
+            first = json.loads(archive.read("manifest.json"))["testcases"][0]["index"]
+        if first == 1:
+            return summary(operation, "accepted", progress=2)
+        return summary(operation, "memory_limit_exceeded", first)
+    monkeypatch.setattr(core_judge, "submit_snapshot", submit)
+    tick(job)
+    tick(job)
+    assert parent(job)["status"] == "memory_limit_exceeded"
+    assert parent(job)["memory_kb"] == 294912
+    assert parent(job)["progress_current"] == 3
+
+
+def test_summary_cannot_bypass_evidence_checks():
+    failure = summary("id", "wrong_answer", 1)
+    assert batches.normalize(failure, [1, 2], scored=True)["status"] == "system_error"
+    invalid = [summary("id", "accepted", progress=1), summary("id", "accepted", 2, 2),
+               summary("id", "wrong_answer", 3), summary("id", "wrong_answer"),
+               {**failure, "testcase_results": [{"index": 1, "status": "wrong_answer"}]}]
+    for result in invalid:
+        assert batches.normalize(result, [1, 2], scored=False)["status"] == "system_error"

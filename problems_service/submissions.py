@@ -494,6 +494,12 @@ def save_batch(job, spec, batch, run, *, attempted=True):
                WHERE submission_id=? AND batch_index=?""",
             (run["status"], json.dumps(run, separators=(",", ":")), int(attempted), job["id"], batch["batch_index"]),
         )
+        if not spec["subtasks"] and run["status"] in FINAL - {"accepted"}:
+            db.execute(
+                """UPDATE submission_batch_runs SET status='skipped'
+                   WHERE submission_id=? AND batch_index>? AND status='pending' AND attempted=0""",
+                (job["id"], batch["batch_index"]),
+            )
         rows = batch_rows(db, job["id"])
         aggregate = judge_batches.aggregate(spec, rows)
         next_pending = any(row["status"] == "pending" for row in rows)
@@ -535,7 +541,7 @@ def process_batches(job, spec):
     rows = prepare_batches(job, spec)
     if not rows:
         return
-    batch = next((row for row in rows if row["status"] not in FINAL), None)
+    batch = next((row for row in rows if row["status"] not in FINAL and row["status"] != "skipped"), None)
     if batch is None:
         # Recovery for a worker that stopped after saving all batch receipts.
         update_job(job, {**judge_batches.aggregate(spec, rows), "run_id": job.get("execution_id") or job["id"]})
@@ -581,7 +587,7 @@ def process_batches(job, spec):
                 judge_batches.write_snapshot(snapshot, job, spec, operation_id=batch["operation_id"], case_orders=orders)
                 run = core_judge.submit_snapshot(batch["operation_id"], snapshot, actor_account_id=actor,
                                                  problem_label=problem_label(job))
-    save_batch(job, spec, batch, judge_batches.normalize(run, orders))
+    save_batch(job, spec, batch, judge_batches.normalize(run, orders, scored=bool(spec["subtasks"])))
 
 
 def process_one():
@@ -601,7 +607,7 @@ def process_one():
             # A previous release may have lost a successful POST response
             # before recording run_id. Preserve its original single snapshot
             # and ICPC evidence policy instead of reusing that operation ID
-            # for a newly split/collect-all snapshot.
+            # for a newly split snapshot.
             try:
                 run = core_judge.get_run(job.get("execution_id") or job["id"])
             except HTTPException as exc:

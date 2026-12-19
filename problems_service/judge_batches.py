@@ -1,5 +1,5 @@
 from .submission_catalog import require_current as require_current_catalog, wire as assignment_profile
-"""Editor-compatible bounded snapshots and complete-suite result reduction.
+"""Editor-compatible bounded snapshots and ordered result reduction.
 
 The package is immutable. A persisted batch contains original testcase indexes;
 it can therefore be rebuilt after a restart without loading large files in RAM.
@@ -104,8 +104,8 @@ def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None, ca
         "time_limit_ms": document["time_limit_ms"], "memory_limit_mb": document["memory_limit_mb"],
         "language_resource_limits": spec["language_resource_limits"],
         "scoring_mode": "ioi" if spec["subtasks"] else "icpc",
-        # Match Editor verification: retain complete evidence for every batch.
-        "collect_all_results": True,
+        # The agent needs the whole suite only to score independent subtasks.
+        "collect_all_results": bool(spec["subtasks"]),
         "testcases": [{key: value for key, value in case.items() if key not in ("input", "output")} for case in cases],
         "resources": [{key: value for key, value in item.items() if key != "path"} for item in spec["resources"]],
     }
@@ -133,7 +133,7 @@ def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None, ca
     target.seek(0)
 
 
-def normalize(run, orders):
+def normalize(run, orders, *, scored=True):
     """Fail closed on incomplete/contradictory final evidence, never on progress."""
     value = dict(run)
     status = value.get("status")
@@ -149,10 +149,26 @@ def normalize(run, orders):
     value["progress_total"] = len(orders)
     if status in FINAL and status not in {"compile_error", "system_error"}:
         evidence = value.get("testcase_results") or []
+        failed = value.get("failed_testcase_order")
+        if not scored and not evidence and run.get("summary_only"):
+            # Ordinary agent runs report a verdict and the original display
+            # order of the first failure. Live progress may lag that result.
+            if status == "accepted" and failed is None and progress == len(orders):
+                return value
+            if status != "accepted" and type(failed) is int and failed in orders:
+                value["progress_current"] = sorted(orders).index(failed) + 1
+                return value
+            value["status"] = "system_error"
+            return value
+
+        # A worker upgraded mid-judgment can still receive a full receipt.
+        # A partial list must never be treated as a summary-only result.
         outcomes = {case["index"]: case["status"] for case in evidence}
+        first = next((i for i in sorted(orders) if outcomes.get(i) != "accepted"), None)
         if (len(outcomes) != len(evidence) or set(outcomes) != set(orders)
                 or any(outcome not in FINAL - {"compile_error", "system_error"} for outcome in outcomes.values())
-                or (status == "accepted") != all(outcome == "accepted" for outcome in outcomes.values())):
+                or status != (outcomes.get(first) if first is not None else "accepted")
+                or (failed is not None and failed != first)):
             value["status"] = "system_error"
         else:
             value["progress_current"] = len(orders)
@@ -161,7 +177,7 @@ def normalize(run, orders):
 
 def aggregate(spec, batches):
     runs = [json.loads(batch["result"]) if batch["result"] else {} for batch in batches]
-    terminal = all(batch["status"] in FINAL for batch in batches)
+    terminal = all(batch["status"] in FINAL or batch["status"] == "skipped" for batch in batches)
     progress = sum(run.get("progress_current") or 0 for run in runs)
     result = {
         "progress_current": min(len(spec["testcases"]), progress), "progress_total": len(spec["testcases"]),
@@ -181,12 +197,17 @@ def aggregate(spec, batches):
         result.update(status="compile_error", score=0 if spec["subtasks"] else None,
                       message=next((run.get("message") for run in runs if run.get("message")), None))
         return result
+    if not spec["subtasks"]:
+        # Batches are dispatched serially. Only an accepted batch may
+        # advance to the next one. Never synthesize unexecuted case results.
+        verdict = next((s for s in statuses if s != "accepted"), "accepted")
+        result["status"] = verdict if verdict in FINAL else "system_error"
+        return result
     outcomes = {case["index"]: case["status"] for run in runs for case in run.get("testcase_results", [])}
     if set(outcomes) != {case["index"] for case in spec["testcases"]}:
         result["status"] = "system_error"
         return result
     result["status"] = next((outcomes[case["index"]] for case in spec["testcases"] if outcomes[case["index"]] != "accepted"), "accepted")
-    if spec["subtasks"]:
-        result["score"] = sum(group["points"] for group in spec["subtasks"]
-                              if all(outcomes[index] == "accepted" for index in group["testcase_orders"]))
+    result["score"] = sum(group["points"] for group in spec["subtasks"]
+                          if all(outcomes[index] == "accepted" for index in group["testcase_orders"]))
     return result

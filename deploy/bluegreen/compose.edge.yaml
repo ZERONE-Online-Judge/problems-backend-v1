@@ -1,0 +1,13 @@
+# Fresh installations only. Load after compose.yaml and deploy/compose.web.yml.
+services:
+  web:
+    networks:
+      default:
+        ipv4_address: ${PROBLEMS_EDGE_IPV4:-172.18.255.254}
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${PROBLEMS_BRIDGE_SUBNET:-172.18.0.0/16}
+          ip_range: ${PROBLEMS_BRIDGE_POOL:-172.18.0.0/17}

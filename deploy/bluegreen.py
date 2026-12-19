@@ -45,6 +45,15 @@ def require(condition, message):
         raise DeploymentError(message)
 
 
+def fixed_edge_ip(container, network):
+    # Web slots only trust this /32. A dynamic lease can move on daemon restart.
+    endpoint = container["NetworkSettings"]["Networks"].get(network) or {}
+    current = endpoint.get("IPAddress")
+    configured = (endpoint.get("IPAMConfig") or {}).get("IPv4Address")
+    require(current and current == configured, "The public anchor needs a fixed Docker IPv4 address")
+    return str(ipaddress.IPv4Address(current))
+
+
 def command(args, *, data=None, timeout=180):
     result = subprocess.run([str(a) for a in args], input=data, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, timeout=timeout)
@@ -218,8 +227,7 @@ class Controller:
                 "The public anchor was replaced; restore its durable gateway configuration first")
         require(actual["State"]["Running"], "The public anchor is not running")
         require(not actual.get("HostConfig", {}).get("ReadonlyRootfs", False), "Public anchor is read-only")
-        network = actual["NetworkSettings"]["Networks"].get(state["network"])
-        require(network and network["IPAddress"] == state["edge"]["ip"], "The public anchor IP changed")
+        require(fixed_edge_ip(actual, state["network"]) == state["edge"]["ip"], "The public anchor IP changed")
         return actual
 
     def save(self, state):
@@ -342,11 +350,14 @@ class Controller:
         with urlopen(url, timeout=10) as response:
             return json.load(response)
 
-    def probe_once(self, state, release):
-        # Check the edge-to-slot path, then the actual public gateway routes.
+    def probe_web(self, state, release):
+        # Run from the trusted source so a broken allowlist fails before cutover.
         edge = state["edge"]["name"]
         self.docker.exec(edge, "sh", "-c", 'test "$(wget -qO- "$1")" = "$2"', "sh",
                          "http://" + release["web_name"] + "/release.txt", release["web"])
+
+    def probe_once(self, state, release):
+        self.probe_web(state, release)
         self.docker.healthy_api(release["api_name"], release["api"])
         health = self.public_json(state["origin"] + "/problems-api/health?release=" + release["api"])
         manifest = self.public_json(state["origin"] + "/version.json?release=" + frontend_version(release))
@@ -375,6 +386,7 @@ class Controller:
         enabled = self.frontend_lsp if self.frontend_lsp is not None else frontend_lsp_enabled(old)
         require((api, web, enabled) != (old["api"], old["web"], frontend_lsp_enabled(old)), "Those revisions are already active")
         release = self.stage(state, api, web)
+        self.probe_web(state, release)
         write_json(self.directory / "pending.json", {"old": old, "new": release, "phase": "staged", "previous": state.get("previous")})
         worker_changed = release["worker_name"] != old.get("worker_name")
         try:
@@ -423,6 +435,7 @@ class Controller:
         require(target and target.get("worker_name"), "No qualified previous release is retained")
         old = state["active"]
         self.docker.healthy_api(target["api_name"], target["api"])
+        self.probe_web(state, target)
         write_json(self.directory / "pending.json", {"old": old, "new": target, "phase": "rollback", "previous": state.get("previous")})
         if target["worker_name"] != old["worker_name"]:
             self.docker.drain(old["worker_name"])
@@ -538,8 +551,7 @@ class Controller:
         network_names = set(live["NetworkSettings"]["Networks"]) & set(edge["NetworkSettings"]["Networks"])
         require(len(network_names) == 1, "A unique shared Problems network is required")
         network = network_names.pop()
-        edge_ip = edge["NetworkSettings"]["Networks"][network]["IPAddress"]
-        ipaddress.ip_address(edge_ip)
+        edge_ip = fixed_edge_ip(edge, network)
         web_env = dict(item.split("=", 1) for item in edge["Config"]["Env"])
         ingress = web_env.get("PROBLEMS_INGRESS_CIDR", "")
         ipaddress.ip_network(ingress, strict=True)
@@ -584,6 +596,7 @@ print(hashlib.sha256(json.dumps(r,separators=(',',':')).encode()).hexdigest())""
         # Keep old hashed assets even after several subsequent color changes.
         self.retain_assets(state, old)
         release = self.stage(state, api, web)
+        self.probe_web(state, release)
         write_json(self.directory / "pending.json", {"old": old, "new": release, "phase": "bootstrap",
                                                    "state": state, "legacy_api_id": live["Id"]})
         drain_started = False
@@ -656,6 +669,7 @@ def main():
         fcntl.flock(legacy_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.action == "status":
             state = controller.state()
+            controller.attest_anchor(state)
         elif args.action == "deploy":
             state = controller.deploy(args.api, args.web)
         elif args.action == "rollback":

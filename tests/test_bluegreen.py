@@ -34,7 +34,8 @@ class FakeDocker:
             return {'Id': 'gateway-id', 'Image': 'edge-image', 'Config': {'Labels': self.gateway_labels}, 'State': {'Running': True}}
         if name == 'edge':
             return {'Id': 'edge-id', 'Image': 'edge-image', 'State': {'Running': True},
-                    'NetworkSettings': {'Networks': {'network': {'IPAddress': '172.18.0.3'}}}}
+                    'NetworkSettings': {'Networks': {'network': {'IPAddress': '172.18.0.3',
+                                                                'IPAMConfig': {'IPv4Address': '172.18.0.3'}}}}}
         return {'State': {'Running': self.running.get(name, False)}}
     def run(self, *args, **kwargs):
         self.calls.append(args)
@@ -123,6 +124,7 @@ def test_flag_only_release_builds_only_web_and_rolls_back_without_worker_restart
     builds = [call for call in docker.calls if call[0] == 'build']
     assert len(builds) == 1 and 'VITE_LSP_ENABLED=true' in builds[0]
     assert 'zoj-problems-web:' + B + '-lsp' in builds[0]
+    assert any('PROBLEMS_INGRESS_CIDR=172.18.0.3/32' in call for call in docker.calls if call[0] == 'run')
     assert (controller.directory / 'assets' / (B + '-lsp')).is_dir()
     assert not any(call[0] in {'drain', 'start', 'private'} for call in docker.calls)
     controller.rollback()
@@ -199,6 +201,36 @@ def test_changed_public_anchor_rejected_before_staging(deployment):
         controller.deploy(A, C)
 
 
+@pytest.mark.parametrize('ipam', [None, {}, {'IPv4Address': '172.18.0.9'}])
+def test_dynamic_or_mismatched_anchor_rejected_even_with_expected_live_ip(deployment, ipam):
+    controller, docker, state, monkeypatch = deployment
+    edge = docker.inspect('edge')
+    edge['NetworkSettings']['Networks']['network']['IPAMConfig'] = ipam
+    monkeypatch.setattr(docker, 'inspect', lambda name: edge)
+    with pytest.raises(bg.DeploymentError, match='fixed Docker IPv4'):
+        controller.deploy(A, C)
+    assert not docker.calls
+
+
+@pytest.mark.parametrize('action', ['deploy', 'rollback'])
+def test_blocked_web_ingress_stops_before_routing_or_draining(deployment, action):
+    controller, docker, state, monkeypatch = deployment
+    target = state['active'] | {'web': C, 'web_name': 'web-next', 'worker_name': 'worker-new'}
+    controller.save(state | {'previous': target})
+    monkeypatch.setattr(controller, 'stage', lambda *args: target)
+    def blocked(name, *args):
+        assert name == 'edge' and args[-2:] == ('http://web-next/release.txt', C)
+        raise bg.DeploymentError('403')
+    monkeypatch.setattr(docker, 'exec', blocked)
+    with pytest.raises(bg.DeploymentError, match='403'):
+        if action == 'deploy':
+            controller.deploy(A, C)
+        else:
+            controller.rollback()
+    assert not (controller.directory / 'pending.json').exists()
+    assert not any(call[0] in {'edge', 'drain', 'start', 'private'} for call in docker.calls)
+
+
 def test_health_failure_during_staging_keeps_live_routing_unchanged(deployment):
     controller, docker, state, monkeypatch = deployment
     def stage(*args):
@@ -269,7 +301,7 @@ def test_bootstrap_routes_browser_first_and_drains_legacy_before_worker(tmp_path
         'HostConfig': {'PortBindings': {'8073/tcp': [{'HostIp': '10.10.10.138', 'HostPort': '8073'}]}}}
     edge = {'Id': 'legacy-edge-id', 'Image': 'edge-image', 'State': {'Running': True},
             'Config': {'Env': ['PROBLEMS_INGRESS_CIDR=10.10.10.10/32']},
-            'NetworkSettings': {'Networks': {'network': {'IPAddress': '172.18.0.3'}}}}
+            'NetworkSettings': docker.inspect('edge')['NetworkSettings']}
     original_inspect = docker.inspect
     monkeypatch.setattr(docker, 'inspect', lambda name: live if name == 'zoj-problems-api-1' else
                         edge if name == 'zoj-problems-web-1' else original_inspect(name))

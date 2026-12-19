@@ -8,6 +8,23 @@ job IDs are never reset, copied to a fresh database, or deleted.
 
 ## First installation
 
+For a **new** bridge, load `deploy/bluegreen/compose.edge.yaml` after the API's
+`compose.yaml` and the frontend's `deploy/compose.web.yml` during initial setup.
+It pins the public anchor's **Docker** IPv4 address to `172.18.255.254` outside
+the dynamic pool. If the subnet overlaps another network, set
+`PROBLEMS_BRIDGE_SUBNET`, `PROBLEMS_BRIDGE_POOL` and `PROBLEMS_EDGE_IPV4` together.
+Keep the anchor inside the subnet and outside the pool. The LAN binding and
+NPM allowlist remain independent of this address.
+
+Never apply that overlay to an existing installation. Recreating the bridge or
+anchor would disrupt retained slots. An existing dynamic anchor needs an in-place
+Docker network reattachment with a fixed IPv4, preserving its aliases and ports.
+Coordinate that change with the stored edge IP and each retained web slot's
+trusted /32 in both the running Nginx configuration and its startup template.
+The controller checks Docker's configured and live addresses against the recorded
+IP. Deployments and rollbacks also fetch the target release from the anchor
+before switching routes or draining the worker.
+
 The current public Nginx container owns the same private IP and port 80 used by
 NPM. It has a writable root filesystem and no configuration mounts. Bootstrap
 keeps that exact container as the public anchor and reloads its configuration;

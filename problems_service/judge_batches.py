@@ -78,7 +78,12 @@ def plan(job, spec):
     } for index, orders in enumerate(batches)]
 
 
-def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None):
+def batch_hashes(spec, orders):
+    selected = set(orders)
+    return set(data_paths({**spec, "testcases": [c for c in spec["testcases"] if c["index"] in selected]}))
+
+
+def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None, cached=()):
     require_current_catalog(job)
     document = json.loads(job["document"])
     code = job["source_code"].encode()
@@ -120,7 +125,7 @@ def write_snapshot(target, job, spec, *, operation_id=None, case_orders=None):
             snapshot.writestr(entry("manifest.json"), raw_manifest)
             snapshot.writestr(entry(f"blobs/{code_sha}"), code)
             for sha, path in sorted(paths.items()):
-                if sha != code_sha:
+                if sha != code_sha and sha not in cached:
                     with package.open(path) as source, snapshot.open(entry(f"blobs/{sha}"), "w", force_zip64=True) as destination:
                         shutil.copyfileobj(source, destination, length=1024**2)
     if target.tell() > MAX_ARCHIVE_BYTES:

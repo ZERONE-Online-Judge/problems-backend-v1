@@ -21,7 +21,7 @@ def enabled() -> bool:
     return settings.core_judge_api_url is not None
 
 
-def request(path, method="GET", *, timeout=15, inbound: BinaryIO | None = None, actor_account_id=None):
+def request(path, method="GET", *, timeout=15, inbound: BinaryIO | None = None, actor_account_id=None, payload=None, refs=False):
     token = settings.core_judge_token.get_secret_value() if settings.core_judge_token else ""
     if not enabled() or len(token) < 32:
         raise upstream_failure()
@@ -32,6 +32,10 @@ def request(path, method="GET", *, timeout=15, inbound: BinaryIO | None = None, 
         except ValueError:
             pass
     options = {}
+    if payload is not None:
+        options["json"] = payload
+    if refs:
+        headers["X-ZOJ-Snapshot-Refs"] = "1"
     if inbound is not None:
         headers["Content-Type"] = "application/zip"
         options["content"] = iter(lambda: inbound.read(CHUNK), b"")
@@ -107,7 +111,24 @@ def get_run(submission_id: str):
     return normalize_run(request(path), submission_id, lambda: request(path + "/result"))
 
 
-def submit_snapshot(submission_id: str, snapshot: BinaryIO, *, actor_account_id=None):
+def cached_hashes(hashes):
+    # Unsupported or temporarily unavailable lookups keep the original full ZIP path.
+    if not hashes or len(hashes) > 2102:
+        return set()
+    try:
+        reply = request("/artifacts/lookup", "POST", timeout=5, payload={"hashes": sorted(hashes)})
+    except HTTPException as exc:
+        if exc.status_code in (401, 403, 429):
+            raise
+        return set()
+    present = reply.get("present")
+    if (reply.get("snapshot_refs") is not True or not isinstance(present, list)
+            or not all(isinstance(h, str) and h in hashes for h in present)):
+        return set()
+    return set(present)
+
+
+def submit_snapshot(submission_id: str, snapshot: BinaryIO, *, actor_account_id=None, refs=False):
     run = request(f"/snapshots/{submission_id}", "POST", timeout=120, inbound=snapshot,
-                  actor_account_id=actor_account_id)
+                  actor_account_id=actor_account_id, refs=refs)
     return normalize_run(run, submission_id, lambda: request(f"/jobs/{submission_id}/result"))

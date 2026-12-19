@@ -100,6 +100,10 @@ def test_core_snapshot_retries_and_finishes_a_submission_without_contest(configu
         assert headers["Authorization"] == "Bearer " + TOKEN
         assert not kwargs["follow_redirects"]
         job = {"id": submission_id, "progress_current": 0, "progress_total": 1}
+        if url.endswith("/artifacts/lookup"):
+            assert method == "POST" and "X-ZOJ-Actor-Account-Id" not in headers
+            assert sorted(kwargs["json"]["hashes"]) == sorted([spec["testcases"][0][field] for field in ("input_sha", "answer_sha")])
+            return httpx.Response(200, json={"data": {"present": [], "snapshot_refs": True}})
         if method == "POST":
             assert headers["Content-Type"] == "application/zip"
             assert headers["X-ZOJ-Actor-Account-Id"] == requester
@@ -154,8 +158,10 @@ def test_core_snapshot_retries_and_finishes_a_submission_without_contest(configu
     assert (finished["progress_current"], finished["runtime_ms"], finished["memory_kb"]) == (1, 8, 17)
     assert requests == [
         ("GET", f"{CORE}/judge/v1/problems/jobs/{submission_id}"),
+        ("POST", f"{CORE}/judge/v1/problems/artifacts/lookup"),
         ("POST", f"{CORE}/judge/v1/problems/snapshots/{submission_id}"),
         ("GET", f"{CORE}/judge/v1/problems/jobs/{submission_id}"),
+        ("POST", f"{CORE}/judge/v1/problems/artifacts/lookup"),
         ("POST", f"{CORE}/judge/v1/problems/snapshots/{submission_id}"),
         ("GET", f"{CORE}/judge/v1/problems/jobs/{submission_id}"),
         ("GET", f"{CORE}/judge/v1/problems/jobs/{submission_id}/result"),

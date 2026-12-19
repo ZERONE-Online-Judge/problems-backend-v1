@@ -541,8 +541,10 @@ def process_batches(job, spec):
             if exc.status_code != 404 or batch["status"] != "pending":
                 raise
     if run is None:
+        cached = core_judge.cached_hashes(judge_batches.batch_hashes(spec, orders))
         with tempfile.TemporaryFile("w+b") as snapshot:
-            judge_batches.write_snapshot(snapshot, job, spec, operation_id=batch["operation_id"], case_orders=orders)
+            judge_batches.write_snapshot(snapshot, job, spec, operation_id=batch["operation_id"],
+                                         case_orders=orders, cached=cached)
             with connect() as db:
                 result = db.execute(
                     """UPDATE submission_batch_runs SET attempted=1
@@ -552,7 +554,21 @@ def process_batches(job, spec):
                 )
                 if not result.rowcount:
                     return
-            run = core_judge.submit_snapshot(batch["operation_id"], snapshot, actor_account_id=job.get("execution_actor_id") or job["account_id"])
+            actor = job.get("execution_actor_id") or job["account_id"]
+            try:
+                run = core_judge.submit_snapshot(batch["operation_id"], snapshot,
+                                                 actor_account_id=actor, refs=bool(cached))
+            except HTTPException as exc:
+                # Eviction after lookup or a Core rollback. A timeout is ambiguous
+                # and must follow the normal get_run recovery path instead.
+                reason = exc.detail.get("code") if isinstance(exc.detail, dict) else None
+                if not cached or (exc.status_code, reason) not in {
+                        (409, "artifact_missing"), (422, "invalid_snapshot")}:
+                    raise
+                snapshot.seek(0)
+                snapshot.truncate()
+                judge_batches.write_snapshot(snapshot, job, spec, operation_id=batch["operation_id"], case_orders=orders)
+                run = core_judge.submit_snapshot(batch["operation_id"], snapshot, actor_account_id=actor)
     save_batch(job, spec, batch, judge_batches.normalize(run, orders))
 
 

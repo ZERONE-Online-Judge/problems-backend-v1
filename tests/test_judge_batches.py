@@ -299,3 +299,35 @@ def test_upload_stream_boundary_uses_two_gib_policy(suite, monkeypatch):
     with pytest.raises(HTTPException) as exc:
         asyncio.run(upload(b"12345"))
     assert exc.value.status_code == 413 and "2 GiB" in exc.value.detail
+
+
+def test_snapshot_reuses_only_batch_files_and_resends_on_eviction(suite, monkeypatch):
+    job, spec = suite
+    ids = batches.batch_hashes(spec, [1, 2])
+    missing = spec["testcases"][0]["input_sha"]
+    calls = []
+
+    def lookup(hashes):
+        assert hashes == ids
+        return hashes - {missing}
+
+    def submit(operation, snapshot, **kw):
+        with zipfile.ZipFile(snapshot) as archive:
+            files = set(archive.namelist())
+            manifest = json.loads(archive.read("manifest.json"))
+            assert manifest["operation_id"] == operation
+            assert [case["index"] for case in manifest["testcases"]] == [1, 2]
+            assert archive.read("blobs/" + manifest["source"]["sha256"]) == job["source_code"].encode()
+        calls.append((operation, files, kw["actor_account_id"]))
+        if kw.get("refs"):
+            assert len(files) == 3 and "blobs/" + missing in files
+            raise HTTPException(409, detail={"code": "artifact_missing"})
+        assert {"blobs/" + sha for sha in ids} <= files
+        return receipt(operation, [1, 2])
+
+    monkeypatch.setattr(core_judge, "cached_hashes", lookup)
+    monkeypatch.setattr(core_judge, "submit_snapshot", submit)
+    tick(job)
+    assert len(calls) == 2 and calls[0][0] == calls[1][0]
+    assert calls[0][2] == calls[1][2] == job["account_id"]
+    assert parent(job)["progress_current"] == 2

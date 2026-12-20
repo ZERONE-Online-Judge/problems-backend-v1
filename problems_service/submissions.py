@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from . import core_judge, judge_batches, judge_status, revisions, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
 from .db import connect, get_db, now
-from .publications import SOURCE_NAMES, ProblemId, can_judge, find_problem, programming_languages
+from .publications import SOURCE_NAMES, ProblemId, can_judge, find_problem, programming_languages, public_difficulty
 
 
 router = APIRouter()
@@ -236,6 +236,7 @@ def public_submissions(
     columns += ",submissions.account_id," + submission_sharing.SHARING_COLUMNS
     rows = db.execute(
         "SELECT " + columns + """,publications.title AS problem_title,
+            json_extract(publications.document, '$.difficulty') AS difficulty,
             length(CAST(submissions.source_code AS BLOB)) AS source_length_bytes,
             (SELECT judge_spec FROM problem_revisions WHERE id=submissions.problem_revision_id
                      AND problem_id=submissions.problem_id) AS pinned_judge_spec,
@@ -268,6 +269,7 @@ def public_submissions(
             "problem_revision": row["problem_revision"],
             "author_handle": public_handle(row["author_handle"]),
             **badge(row["account_id"], public_handle(row["author_handle"])),
+            "difficulty": public_difficulty(row["difficulty"]),
             "problem_title": row["problem_title"], "source_length_bytes": row["source_length_bytes"],
             "estimated_start_seconds": None, "estimate_reason": None,
             **submission_sharing.source_access(row, viewer, solved=progress.get(row["problem_id"],{}).get("has_solved",False)),

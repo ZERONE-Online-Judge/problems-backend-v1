@@ -320,6 +320,16 @@ def can_judge(row, spec, languages):
     )
 
 
+def public_difficulty(value):
+    """Expose only a supported tier and optional rank from the public problem."""
+    if isinstance(value, str) and re.fullmatch(
+        r"(?:브론즈|실버|골드|플래티넘|다이아(?:몬드)?|루비|마스터|bronze|silver|gold|platinum|diamond|ruby|master)"
+        r"(?: (?:I{1,3}|IV|V|[1-5]))?", value.strip(), re.IGNORECASE,
+    ):
+        return value.strip()
+    return None
+
+
 def view(row, *, full=False, review=False, stats=None, progress=None):
     document = json.loads(row["document"])
     spec = json.loads(row["judge_spec"])
@@ -362,7 +372,7 @@ def view(row, *, full=False, review=False, stats=None, progress=None):
         "score_mode": ("ioi" if subtasks else "acm") if isinstance(subtasks, list) else None,
         "source_kind": row["source_kind"] if row["source_kind"] in {"editor", "contest"} else None,
         "published_at": (row["reviewed_at"] or row["requested_at"]) if row["status"] == "approved" else None,
-        "difficulty": None,
+        "difficulty": public_difficulty(document.get("difficulty")),
         "max_score": submission_sharing.maximum_score(spec),
         "my_status": None, "my_score": None, "my_score_max": None, "has_solved": False,
         **(progress or {}),

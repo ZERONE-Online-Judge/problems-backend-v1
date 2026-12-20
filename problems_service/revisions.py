@@ -108,6 +108,8 @@ def _publish(db, publication, current, *, title, document, judge_spec, digest, a
     )
     if result.rowcount != 1:
         raise HTTPException(409, "문제 버전이 변경되었습니다. 다시 확인해 주세요.")
+    from . import catalog_algorithms
+    catalog_algorithms.sync(db, publication["id"], document)
     db.execute("INSERT INTO problem_revision_audit(problem_id,revision_id,previous_revision_id,actor,reason,created_at) VALUES(?,?,?,?,?,?)",
                (publication["id"], revision["id"], current["id"], actor.strip(), reason.strip(), revision["created_at"]))
     return revision
@@ -157,6 +159,9 @@ def replace_validated_package(db, problem_id, *, expected_revision, validated, d
         raise HTTPException(422, "Core 검증을 마친 문제 패키지가 필요합니다.")
     publication, current = _prepare_change(db, problem_id, expected_revision, actor, reason)
     document = dict(validated["document"])
+    old_tags = json.loads(current["document"]).get("algorithm_ids")
+    if old_tags and (preserve_statement or not document.get("algorithm_ids")):
+        document["algorithm_ids"] = old_tags
     asset_digest = digest
     if preserve_statement:
         previous = json.loads(current["document"])

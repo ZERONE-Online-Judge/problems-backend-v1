@@ -280,3 +280,48 @@ def test_initial_publication_rechecks_suspension_after_package_validation(fixtur
     assert error.value.status_code == 401 and error.value.detail['code'] == 'account_suspended'
     with connect() as db:
         assert db.execute('SELECT count(*) FROM publications').fetchone()[0] == 1
+
+
+def test_author_algorithm_selection_follows_approval_not_upload(fixture, monkeypatch, tmp_path):
+    package, _, _ = fixture
+    client = TestClient(app)
+    reviewer = SimpleNamespace(account_id="operator", permissions=ALL)
+    def tagged(project_tags, revision, target=None):
+        path, _, validated = package('Problem')
+        asset = dict(file="private/project.json", original_filename="editor-project.json",
+                     category="package-files/package-resource")
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("manifest.json", json.dumps({"assets": [asset]}))
+            archive.writestr(asset["file"], json.dumps({"format": "zoj-editor-source-v1", "verified": True,
+                             "document": {"info": {"tags": project_tags, "description": "secret"}}}))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        monkeypatch.setattr(core_judge, "enabled", lambda: True)
+        monkeypatch.setattr(core_judge, "validate_package", lambda stream: copy.deepcopy(validated))
+        if target:
+            return updates.prepare_update(path, digest, "b" * 32, revision, OWNER, target, 1)
+        return publications.prepare_request(path, digest, "b" * 32, revision, OWNER)
+
+    def count(algorithm):
+        return client.get("/api/problems", params={"algorithm": algorithm}).json()["total"]
+
+    (settings.data_dir / "catalog-algorithms.json").write_text(json.dumps({"editor:" + "b"*32: ["math"]}))
+    tagged(["동적계획법", "Dynamic Programming", "DP", "B.F.S.", "비공개 메모"], 1)
+    with connect() as db:
+        item = db.execute("SELECT * FROM publications WHERE status='pending'").fetchone()
+        target = item["id"]
+        assert "secret" not in item["document"] and "비공개" not in item["document"]
+        assert json.loads(item["document"])["algorithm_ids"] == ["dp", "bfs"]
+        assert count("dp") == 0
+        publications.review_decision(target, publications.Decision(decision="approve"), db, reviewer)
+    assert count("dp,bfs") == 1 and count("math") == 0
+    assert client.get("/api/problems/random?algorithm=bfs").json()["id"] == str(target)
+    pending = tagged(["Disjoint Set Union", "유니온 파인드", "세그먼트트리"], 2, target)
+    assert count("dp") == 1 and count("dsu") == 0
+    with connect() as db:
+        proposal = updates.detail(db, db.execute("SELECT * FROM problem_update_requests WHERE id=?", (pending["id"],)).fetchone())
+        assert "알고리즘 분류" in proposal["diff"]["sections"]
+        assert "problems.content.update" in proposal["required_permissions"]
+        updates.decide(db, pending["id"], updates.Decision(decision="approve", expected_revision=1), reviewer)
+    assert count("dp") == count("math") == 0
+    assert count("dsu,segment_tree") == 1
+    assert [t["id"] for t in client.get(f"/api/problems/{target}").json()["algorithms"]] == ["dsu", "segment_tree"]

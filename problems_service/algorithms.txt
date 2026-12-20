@@ -1,0 +1,454 @@
+# Stable identifier | Korean display name | optional search aliases
+[주요 분류]
+implementation|구현|기초 구현
+simulation|시뮬레이션|모의실험
+strings|문자열|문자열 처리|string
+parsing|파싱|구문 분석
+sorting|정렬|sort
+bruteforce|완전 탐색|브루트포스|브루트 포스 알고리즘|전수 탐색|exhaustive search
+greedy|그리디|탐욕법|탐욕 알고리즘|그리디 알고리즘
+dp|다이나믹 프로그래밍|동적 계획법|다이나믹 프로그래밍 기법|다이나믹 프로그래밍법|동적 프로그래밍|다이내믹 프로그래밍|dynamic programming
+backtracking|백트래킹|퇴각 검색
+divide|분할 정복|divide and conquer|d&c
+binary_search|이분 탐색|이진 탐색
+two_pointers|투 포인터|두 포인터|two pointer
+prefix_sum|누적 합|구간 합|부분합|prefix sums
+sweep|스위핑|스위프 라인|sweep line|line sweep
+bitmask|비트마스킹|비트 마스크|bitmasking
+math|수학|mathematics
+number_theory|정수론
+combinatorics|조합론|경우의 수
+probability|확률과 기댓값|확률|기댓값|기대값|expected value
+geometry|기하학|계산 기하|기하|computational geometry
+linear_algebra|선형대수|선형대수학
+numerical|수치해석|numerical analysis
+game|게임 이론|게임이론|game theory
+constructive|구성적 알고리즘|구성|건설적 알고리즘|constructive algorithms
+data_structures|자료 구조|자료구조론|data structure|ds
+hash|해시|해싱|해시 테이블|해쉬|hashing|hash table
+stack|스택
+queue|큐와 덱|큐|덱|deque
+heap|우선순위 큐|힙|priority queue
+dsu|분리 집합|서로소 집합|유니온 파인드|union find|disjoint set union|disjoint set
+segment_tree|세그먼트 트리|구간 트리|세그트리|segtree
+fenwick|펜윅 트리|이진 인덱스 트리|fenwick tree|binary indexed tree|BIT
+trie|트라이|트라이 자료구조|접두사 트리|prefix tree
+tree|트리|trees
+graph|그래프|그래프 이론|graph theory|graphs
+bfs|너비 우선 탐색|넓이 우선 탐색|너비 우선 검색|breadth first search
+dfs|깊이 우선 탐색|깊이 우선 순회|깊이 우선 검색|depth first search
+shortest_path|최단 경로|최단 거리|shortest paths
+dijkstra|다익스트라|데이크스트라|다익스트라 알고리즘|dijkstra's algorithm
+mst|최소 스패닝 트리|최소 신장 트리|minimum spanning tree
+topological|위상 정렬|topological sort|toposort
+scc|강한 연결 요소|강연결 요소|강한 연결 성분|strongly connected components
+matching|이분 매칭|이분 그래프 매칭|bipartite matching
+flow|네트워크 플로우|유량|네트워크 유량|network flow|네트워크 플로
+string_matching|문자열 매칭|문자열 검색|패턴 매칭|pattern matching
+fft|고속 푸리에 변환|빠른 푸리에 변환|fast fourier transform
+[풀이 기법]
+recursion|재귀|재귀 함수
+ad_hoc|애드 혹|애드혹|관찰
+case_work|경우 나누기|케이스 분류|case analysis
+invariant|불변량|불변식
+parity|홀짝성|패리티
+pigeonhole|비둘기집 원리|pigeonhole principle
+induction|수학적 귀납법|귀납법|mathematical induction
+contradiction|귀류법|proof by contradiction
+exchange_argument|교환 논증
+reverse|역방향 사고|거꾸로 풀기|working backwards
+precomputation|전처리|preprocessing
+lookup_table|룩업 테이블|조회표
+prefix_xor|누적 XOR
+coordinate_compression|좌표 압축|값 압축
+difference_array|차분 배열|차분|imos|이모스법|구간 덧셈
+prefix_2d|2차원 누적 합|2d prefix sum|이차원 누적합
+sliding_window|슬라이딩 윈도우|슬라이딩 윈도
+meet_in_the_middle|중간에서 만나기|중간에서 만나는 기법|mitm|반으로 나누기
+ternary_search|삼분 탐색
+parametric_search|매개 변수 탐색|파라메트릭 서치|결정 문제
+parallel_binary_search|병렬 이분 탐색|pbs
+exponential_search|지수 탐색
+binary_lifting|이진 점프|희소 배열|sparse jumping|doubling|더블링
+sqrt_decomposition|제곱근 분할법|루트 분할|평방 분할|square root decomposition
+mo|모스 알고리즘|mo's algorithm|mo 알고리즘
+mo_updates|변경 쿼리가 있는 모스 알고리즘|mo with modifications
+offline|오프라인 쿼리|offline queries
+online|온라인 쿼리|online queries
+divide_time|시간 축 분할 정복|divide and conquer on time
+cdq|CDQ 분할 정복|cdq divide and conquer
+randomized|무작위 알고리즘|랜덤화|무작위화|randomization|randomized algorithms
+monte_carlo|몬테카를로 방법
+las_vegas|라스베이거스 알고리즘
+reservoir_sampling|저수지 샘플링
+simulated_annealing|담금질 기법|모의 담금질
+hill_climbing|언덕 오르기
+heuristic|휴리스틱|heuristics
+approximation|근사 알고리즘|approximation algorithms
+genetic_algorithm|유전 알고리즘
+branch_and_bound|분기 한정법|분기 한계법
+dancing_links|댄싱 링크|dlx|algorithm x|정확 덮개|exact cover
+bit_operations|비트 연산|비트 조작|bit manipulation
+bitset|비트셋|비트 집합
+submask|부분 마스크 열거|submask enumeration
+gray_code|그레이 코드
+cycle_detection|사이클 탐지|순환 탐지|토끼와 거북이|floyd cycle finding
+amortized_analysis|분할 상환 분석|상각 분석
+small_to_large|작은 집합을 큰 집합에 합치기|작은 것부터 합치기|smaller to larger
+frequency|빈도수 세기|빈도 배열|frequency counting
+interval_scheduling|구간 스케줄링|회의실 배정
+scheduling|스케줄링|작업 순서
+stable_marriage|안정 결혼 문제|안정 매칭|gale shapley
+[정렬과 순열]
+bubble_sort|버블 정렬|거품 정렬
+insertion_sort|삽입 정렬
+selection_sort|선택 정렬
+quick_sort|퀵 정렬|빠른 정렬
+merge_sort|병합 정렬|합병 정렬
+heap_sort|힙 정렬
+counting_sort|계수 정렬|카운팅 정렬
+radix_sort|기수 정렬
+bucket_sort|버킷 정렬
+quickselect|퀵 셀렉트|선택 알고리즘
+median_of_medians|중앙값의 중앙값|bfprt
+inversion_count|역순 쌍 세기|인버전 카운팅|inversions
+permutations|순열|permutation
+next_permutation|다음 순열
+permutation_cycles|순열 사이클 분해
+permutation_rank|순열의 순위|lehmer code
+shuffle|무작위 섞기|피셔 예이츠|fisher yates
+[자료 구조 심화]
+array|배열|arrays
+linked_list|연결 리스트|링크드 리스트
+set|집합|세트|셋
+map|맵|사전 자료 구조|dictionary
+ordered_set|정렬 집합|트리셋|tree set
+ordered_map|정렬 맵|트리맵|tree map
+multiset|다중 집합|멀티셋
+monotonic_stack|단조 스택|모노톤 스택
+monotonic_queue|단조 큐|모노톤 큐|단조 덱|monotonic deque
+circular_queue|원형 큐|순환 큐
+double_ended_priority_queue|이중 우선순위 큐|min max heap
+sliding_median|슬라이딩 윈도우 중앙값
+disjoint_sparse_table|분리 희소 테이블
+sparse_table|희소 테이블|스파스 테이블
+rmq|구간 최솟값 쿼리|range minimum query
+lazy_propagation|느리게 갱신되는 세그먼트 트리|레이지 프로파게이션|lazy segment tree
+segment_tree_beats|세그먼트 트리 비츠|세그비츠
+dynamic_segment_tree|동적 세그먼트 트리|implicit segment tree
+persistent_segment_tree|퍼시스턴트 세그먼트 트리|영속 세그먼트 트리|pst
+segment_tree_2d|2차원 세그먼트 트리|2d segment tree
+fenwick_2d|2차원 펜윅 트리|2d bit
+merge_sort_tree|머지 소트 트리|병합 정렬 트리
+wavelet_tree|웨이블릿 트리|wavelet matrix
+li_chao|리 차오 트리|li chao tree
+binary_search_tree|이진 탐색 트리|bst
+balanced_bst|균형 이진 탐색 트리|balanced binary search tree
+avl|AVL 트리|avl tree
+red_black_tree|레드 블랙 트리|적흑 트리
+splay_tree|스플레이 트리
+treap|트립|트리프
+implicit_treap|암시적 트립
+order_statistics_tree|순서 통계 트리|pbds
+kd_tree|k-d 트리|kd 트리
+quadtree|쿼드 트리|사분 트리
+octree|옥트리|팔진 트리
+rope|로프 자료 구조
+persistent|영속 자료 구조|persistent data structure
+rollback_dsu|롤백 분리 집합|되돌리기 가능한 유니온 파인드
+weighted_dsu|가중치 분리 집합|weighted union find
+binary_trie|이진 트라이|xor trie
+leftist_heap|좌편향 트리|leftist tree
+pairing_heap|페어링 힙
+fibonacci_heap|피보나치 힙
+skip_list|스킵 리스트
+b_tree|B 트리
+bloom_filter|블룸 필터
+[동적 계획법]
+memoization|메모이제이션|하향식 DP|top down dp
+tabulation|상향식 동적 계획법|bottom up dp
+knapsack|배낭 문제|냅색|knapsack problem
+bounded_knapsack|개수 제한 배낭 문제|multiple knapsack
+unbounded_knapsack|무한 배낭 문제|complete knapsack
+subset_sum|부분집합 합
+coin_change|동전 교환 문제
+lis|최장 증가 부분 수열|가장 긴 증가하는 부분 수열|longest increasing subsequence
+lcs|최장 공통 부분 수열|가장 긴 공통 부분 수열|longest common subsequence
+edit_distance|편집 거리|레벤슈타인 거리|levenshtein distance
+kadane|최대 부분 배열 합|카데인 알고리즘|maximum subarray
+interval_dp|구간 동적 계획법|구간 DP|range dp
+grid_dp|격자 동적 계획법|격자 DP
+tree_dp|트리 동적 계획법|트리 DP|트리에서의 동적 계획법|dp on trees
+rerooting|루트 바꾸기|리루팅|rerooting dp|트리 재루팅
+dag_dp|DAG 동적 계획법|dag에서의 동적 계획법
+bitmask_dp|비트마스크 동적 계획법|비트필드를 이용한 다이나믹 프로그래밍|비트 DP|subset dp
+digit_dp|자릿수 동적 계획법|자릿수 DP|디짓 DP
+tsp|외판원 순회 문제|traveling salesman problem|travelling salesman problem
+profile_dp|프로파일 동적 계획법|broken profile dp|플러그 DP|plug dp
+sos_dp|부분집합 합 DP|sum over subsets
+probability_dp|확률 동적 계획법|확률 DP
+dp_optimization|동적 계획법 최적화|DP 최적화
+divide_dp|분할 정복 최적화|divide and conquer optimization|분할 정복 DP
+knuth|크누스 최적화|knuth optimization
+cht|볼록 껍질 최적화|컨벡스 헐 트릭|convex hull trick
+aliens|매개 변수 최적화|aliens trick|외계인 트릭|wqs binary search
+slope_trick|슬로프 트릭|기울기 트릭
+monge|몽주 배열|monge array|사각 부등식
+smawk|SMAWK 알고리즘
+[그래프 탐색과 연결성]
+graph_traversal|그래프 탐색|graph search
+flood_fill|플러드 필|영역 채우기
+multi_source_bfs|다중 시작점 BFS|다중 출발점 BFS
+bidirectional_search|양방향 탐색|양방향 BFS
+iterative_deepening|반복 깊이 증가 탐색|iddfs
+connected_components|연결 요소|연결 성분
+bipartite|이분 그래프|bipartite graph
+dag|방향 비순환 그래프|유향 비순환 그래프|directed acyclic graph
+implicit_graph|암시적 그래프
+functional_graph|함수형 그래프|함수 그래프|functional graphs
+articulation|단절점|관절점|articulation point|cut vertex
+bridge|단절선|단절 간선|bridges
+bcc|이중 연결 요소|이중 연결 성분|biconnected components
+tarjan|타잔 알고리즘|tarjan's algorithm
+kosaraju|코사라주 알고리즘
+two_sat|2-SAT|2 satisfiability|이진 충족 가능성
+sat|논리식 충족 가능성|boolean satisfiability
+euler_path|오일러 경로|오일러 회로|오일러 서킷|eulerian path|eulerian circuit|hierholzer
+hamiltonian_path|해밀턴 경로|해밀턴 회로|hamiltonian cycle
+transitive_closure|추이적 폐쇄|전이 폐쇄
+reachability|도달 가능성
+dynamic_connectivity|동적 연결성
+dominator_tree|지배자 트리|도미네이터 트리
+graph_coloring|그래프 색칠|그래프 색칠하기
+clique|클리크|최대 완전 부분 그래프|maximum clique
+independent_set|독립 집합|최대 독립 집합
+vertex_cover|정점 덮개|버텍스 커버
+planar_graph|평면 그래프|평면성 판정
+dual_graph|쌍대 그래프
+cactus|선인장 그래프|cactus graph
+graph_isomorphism|그래프 동형
+grid_graph|격자 그래프
+block_cut_tree|블록 컷 트리
+chordal_graph|현 그래프|코달 그래프
+floyd_warshall|플로이드 워셜|플로이드 와샬|플로이드|플로이드 워샬|floyd
+bellman_ford|벨만 포드|벨만 포드 알고리즘
+zero_one_bfs|0-1 BFS|0-1 너비 우선 탐색|deque bfs
+spfa|SPFA 알고리즘|shortest path faster algorithm
+a_star|A* 탐색|에이스타|astar
+johnson|존슨 알고리즘|johnson's algorithm
+negative_cycle|음수 사이클
+k_shortest|K번째 최단 경로|k shortest paths
+difference_constraints|차분 제약 조건|차이 제약
+kruskal|크루스칼 알고리즘|크러스컬|크루스칼
+prim|프림 알고리즘|프림
+boruvka|보루프카 알고리즘
+arborescence|최소 유향 신장 트리|chu liu edmonds
+second_mst|두 번째 최소 신장 트리
+steiner_tree|슈타이너 트리
+[트리 알고리즘]
+binary_tree|이진 트리
+tree_traversal|트리 순회
+tree_diameter|트리의 지름|트리 지름
+lca|최소 공통 조상|최근 공통 조상|lowest common ancestor
+euler_tour|오일러 투어 테크닉|오일러 순회|ett|euler tour technique
+hld|헤비 라이트 분할|heavy light decomposition|중경로 분할
+centroid|트리의 무게중심|센트로이드
+centroid_decomposition|센트로이드 분할|센트로이드 분해|무게중심 분할
+dsu_on_tree|트리에서의 작은 집합 병합|sack
+tree_isomorphism|트리 동형|트리 동형 사상
+link_cut_tree|링크 컷 트리|lct
+virtual_tree|가상 트리|보조 트리
+prufer|프뤼퍼 코드|prufer sequence|prüfer code
+kruskal_tree|크루스칼 재구성 트리|kruskal reconstruction tree
+[매칭과 유량]
+max_flow|최대 유량|최대 흐름|maximum flow
+min_cut|최소 컷|최소 절단|minimum cut
+dinic|디닉 알고리즘|디니츠|dinitz
+ford_fulkerson|포드 풀커슨 알고리즘
+edmonds_karp|에드몬드 카프 알고리즘
+push_relabel|푸시 릴레이블 알고리즘|preflow push
+mcmf|최소 비용 최대 유량|최소 비용 유량|min cost max flow|minimum cost flow
+circulation|순환 유량|하한이 있는 유량|flow with demands
+hopcroft_karp|홉크로프트 카프 알고리즘
+hungarian|헝가리안 알고리즘|헝가리 알고리즘|배정 문제|assignment problem
+blossom|블로섬 알고리즘|일반 그래프 매칭|general matching
+konig|쾨니그 정리|könig's theorem
+hall|홀의 결혼 정리|hall's theorem
+stoer_wagner|스토어 바그너 알고리즘|전역 최소 컷
+gomory_hu|고모리 후 트리
+[문자열 알고리즘]
+regex|정규 표현식|regular expression
+palindrome|팰린드롬|회문
+kmp|KMP 알고리즘|크누스 모리스 프랫|knuth morris pratt|실패 함수|접두사 함수|prefix function
+rabin_karp|라빈 카프 알고리즘
+rolling_hash|롤링 해시|문자열 해싱|string hashing
+aho_corasick|아호 코라식|아호 코라시크|ac automaton
+z_function|Z 알고리즘|z algorithm|z 함수
+suffix_array|접미사 배열|서픽스 배열
+suffix_tree|접미사 트리
+suffix_automaton|접미사 자동자|접미사 오토마톤|sam
+lcp|최장 공통 접두사|lcp 배열|longest common prefix
+longest_common_substring|최장 공통 부분 문자열
+manacher|매내처 알고리즘|마나커|매내처|manacher's algorithm
+eertree|팰린드롬 트리|회문 트리|palindromic tree
+lyndon|린든 분해|듀발 알고리즘|duval
+min_rotation|최소 사전순 회전|booth algorithm
+automata|유한 오토마타|유한 상태 기계|finite state machine|dfa|nfa|finite automaton
+huffman|허프만 코딩|huffman coding
+run_length|연속 길이 부호화|rle|run length encoding
+encoding|문자 인코딩|encoding and decoding
+expression_evaluation|수식 계산|연산자 우선순위|후위 표기법|shunting yard
+wildcard|와일드카드 매칭
+anagram|애너그램|아나그램
+context_free|문맥 자유 문법|context free grammar|cyk
+[수학과 정수론]
+arithmetic|사칙연산|산술
+big_integer|임의 정밀도 정수|큰 수 연산|다중 정밀도|arbitrary precision|bigint
+fractions|분수 연산|유리수|rational arithmetic
+floating_point|부동 소수점|실수 연산
+base_conversion|진법 변환|기수 변환
+modular_arithmetic|모듈러 연산|나머지 연산|합동식|modulo
+gcd|최대공약수|유클리드 호제법|euclidean algorithm|greatest common divisor
+lcm|최소공배수|least common multiple
+extended_euclid|확장 유클리드 호제법|extended gcd|egcd
+diophantine|디오판토스 방정식|diophantine equation
+modular_inverse|모듈러 역원|곱셈의 역원|mod inverse
+crt|중국인의 나머지 정리|중국 나머지 정리|chinese remainder theorem
+fast_power|분할 정복을 이용한 거듭제곱|빠른 거듭제곱|이진 거듭제곱|binary exponentiation|fast exponentiation
+prime_factorization|소인수분해|소인수 분해
+primes|소수 판정|소수 찾기|primality test
+sieve|에라토스테네스의 체|에라토스테네스 체|sieve of eratosthenes
+linear_sieve|선형 체|오일러 체
+segmented_sieve|구간 체|분할 체
+divisors|약수|약수 구하기|divisor counting
+prime_counting|소수 개수 세기|prime counting function
+totient|오일러 피 함수|오일러 파이 함수|euler phi|euler totient function
+fermat|페르마의 소정리|fermat's little theorem
+euler_theorem|오일러 정리|euler's theorem
+wilson|윌슨 정리|wilson's theorem
+mobius|뫼비우스 반전 공식|뫼비우스 함수|mobius inversion|möbius inversion
+multiplicative_function|곱셈적 함수|곱셈 함수
+floor_sum|바닥 함수의 합|유클리드 호제법을 이용한 합
+harmonic|조화수|조화급수|harmonic series
+quotient_grouping|나눗셈 구간 묶기|정수 나눗셈 최적화|harmonic lemma
+continued_fraction|연분수
+farey|패리 수열|farey sequence
+stern_brocot|슈테른 브로코트 트리|stern brocot tree
+pell|펠 방정식
+legendre_formula|르장드르 공식
+lucas|뤼카 정리|루카스 정리|lucas theorem
+fibonacci|피보나치 수|피보나치 수열
+recurrence|점화식|재귀 관계|recurrence relation
+linear_recurrence|선형 점화식
+kitamasa|키타마사법|키타마사 알고리즘
+berlekamp_massey|벌리캠프 매시 알고리즘
+logarithm|로그|로그 함수
+calculus|미적분학|미분|적분
+arithmetic_progression|등차수열|arithmetic sequence
+geometric_progression|등비수열|geometric series
+trigonometry|삼각함수|삼각법
+quadratic|이차방정식|quadratic equation
+complex_numbers|복소수
+inequality|부등식|inequalities
+[조합과 확률]
+binomial|이항 계수|조합|binomial coefficient|ncr
+pascal|파스칼 삼각형|pascal triangle
+inclusion_exclusion|포함 배제의 원리|포함 배제 원리|포배|pie
+catalan|카탈란 수|카탈랑 수|catalan number
+stirling|스털링 수|stirling numbers
+bell_number|벨 수
+derangement|완전 순열|교란 순열
+partitions|정수 분할|integer partition
+partition_dp|분할 동적 계획법|분할 DP
+stars_and_bars|중복 조합|별과 막대
+burnside|번사이드 보조정리|burnside lemma
+polya|폴리아 계수 정리|polya enumeration
+bijection|전단사 대응|일대일 대응
+generating_function|생성 함수|generating functions
+poker|카드 조합|포커
+conditional_probability|조건부 확률
+bayes|베이즈 정리|베이즈 법칙
+linearity_of_expectation|기댓값의 선형성
+markov_chain|마르코프 연쇄|마코프 체인
+statistics|통계학|통계
+[대수와 수치 계산]
+matrix|행렬 연산|행렬 곱셈|matrix multiplication
+matrix_rank|행렬의 계수|행렬 랭크
+matrix_power|행렬 거듭제곱|행렬 제곱|matrix exponentiation
+gaussian_elimination|가우스 소거법|가우스 조던 소거법|gauss jordan
+determinant|행렬식
+xor_basis|XOR 기저|선형 기저|linear basis
+linear_programming|선형 계획법|lp
+simplex|심플렉스 알고리즘|단체법
+polynomial|다항식|다항식 연산
+interpolation|다항식 보간법|라그랑주 보간법|lagrange interpolation
+formal_power_series|형식적 거듭제곱 급수|형식적 멱급수|fps
+convolution|합성곱|컨볼루션
+ntt|수론적 변환|정수론적 변환|number theoretic transform
+fwht|고속 월시 아다마르 변환|fast walsh hadamard transform
+fwt|고속 웨이블릿 변환|fast wavelet transform
+subset_convolution|부분집합 합성곱
+newton|뉴턴 방법|뉴턴 랩슨법|newton raphson
+bisection|이분법|수치 이분 탐색
+numerical_optimization|수치 최적화
+numerical_integration|수치 적분|심프슨 공식|simpson rule
+gradient_descent|경사 하강법
+least_squares|최소 제곱법
+[기하학]
+vector|벡터 연산|벡터|vectors
+dot_product|내적
+ccw|방향 판정|외적|cross product|반시계 방향
+distance|거리 계산|유클리드 거리|euclidean distance
+manhattan|맨해튼 거리|택시 거리|manhattan distance
+line_intersection|직선 교점
+segment_intersection|선분 교차 판정|선분 교차|선분 교점
+rectangle_intersection|직사각형 교집합
+circle|원과 직선|원|원 교점|circle intersection
+polygon_area|다각형 넓이|신발끈 공식|shoelace formula
+point_in_polygon|다각형 내부 판정|점의 포함 판정|ray casting
+convex_hull|볼록 껍질|컨벡스 헐
+graham_scan|그레이엄 스캔
+monotone_chain|모노톤 체인
+rotating_calipers|회전하는 캘리퍼스|회전하는 캘리퍼|회전하는 캘리퍼즈
+closest_pair|가장 가까운 두 점|closest pair of points
+farthest_pair|가장 먼 두 점|평면 점 집합의 지름
+polar_sort|각도 정렬|편각 정렬|angle sorting
+half_plane_intersection|반평면 교집합|반평면 교차
+minkowski_sum|민코프스키 합
+min_enclosing_circle|최소 외접원|최소 포함 원|smallest enclosing circle
+voronoi|보로노이 다이어그램|voronoi diagram
+delaunay|델로네 삼각분할|delaunay triangulation
+triangulation|다각형 삼각분할
+pick|픽의 정리|pick's theorem
+lattice_points|격자점
+geometry_3d|3차원 기하학|입체 기하|3d geometry
+spherical_geometry|구면 기하학
+geometric_transform|기하 변환|아핀 변환|좌표 변환
+polygon_clipping|다각형 클리핑
+rectangle_union|직사각형 합집합의 넓이
+[게임과 기타]
+nim|님 게임|nim game
+sprague_grundy|스프라그 그런디 정리|그런디 수|grundy number
+minimax|미니맥스|미니맥스 알고리즘
+alpha_beta|알파 베타 가지치기|alpha beta pruning
+strategy_stealing|전략 훔치기
+combinatorial_game|조합 게임 이론
+retrograde|역행 분석|retrograde analysis
+logic|논리학|논리
+boolean_algebra|불 대수|부울 대수
+fractal|프랙털|프랙탈
+calendar|날짜와 시간|달력|날짜 계산|date and time
+units|단위 변환|unit conversion
+ascii|아스키 코드|아스키 아트|ascii art
+unicode|유니코드|utf8
+input_output|입출력|표준 입출력|io
+fast_io|빠른 입출력
+stack_machine|스택 머신
+interpreter|인터프리터|명령어 해석
+compiler|컴파일러
+state_simulation|상태 전이 시뮬레이션
+machine_learning|기계 학습|머신 러닝
+data_compression|데이터 압축
+prefix_infix|표기법 변환|infix to postfix
+interactive|인터랙티브|인터렉티브|상호작용
+output_only|출력 전용|출력만 있는 문제

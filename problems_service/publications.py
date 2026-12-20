@@ -194,6 +194,7 @@ def prepare_request(path, digest, source_id, revision, author):
     from .catalog_migration import normalize_spec
     spec = normalize_spec(spec)
     spec_document = spec["document"]
+    catalog_algorithms.attach_editor_tags(path, spec_document)
     # Initial publications can spend minutes validating the package too. A
     # suspended account must not gain a new pending request from stale identity.
     author_access(author)
@@ -389,7 +390,7 @@ def view(row, *, full=False, review=False, stats=None, progress=None):
         value.update(status=row["status"], requested_at=row["requested_at"],
                      reviewed_at=row["reviewed_at"], review_note=row["review_note"], source_revision=row["source_revision"])
     if full:
-        value["algorithms"] = catalog_algorithms.for_problem(row)
+        value["algorithms"] = catalog_algorithms.for_problem(row, document)
         value.update(parse_statement(document.get("statement") or "", rewrite))
         value["default_language"] = default_language
         value["statement_translations"] = {
@@ -526,7 +527,9 @@ def _catalog_state(db, viewer, state):
 
 
 @router.get("/problem-algorithms")
-def algorithm_options():
+def algorithm_options(details: bool = False):
+    if details:
+        return catalog_algorithms.OPTIONS
     return [{"id": key, "label": label} for key, label in catalog_algorithms.LABELS.items()]
 
 
@@ -769,5 +772,7 @@ def review_decision(problem_id: ProblemId, body: Decision, db: Db, reviewer: Rev
     if result.rowcount != 1:
         raise HTTPException(409, detail="이미 검토를 마쳤거나 존재하지 않는 공개 요청입니다.")
     revisions.ensure_current_revision(db, problem_id)
+    if status == "approved":
+        catalog_algorithms.sync(db, problem_id, json.loads(candidate["document"]))
     db.commit()
     return view(find_problem(db, problem_id, reviewed=True), full=True, review=True)

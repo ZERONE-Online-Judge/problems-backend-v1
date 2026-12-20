@@ -49,3 +49,14 @@ def test_public_algorithm_filters_and_spoilers(monkeypatch, tmp_path):
     assert client.get("/api/problems/random?algorithm=dp,strings").json()["id"] == "1"
     path.write_text('{"editor:one":["geometry"]}')
     assert client.get(base).json()["total"] == 0
+
+
+def test_catalog_aliases_are_unambiguous_and_resolve_to_a_stable_id():
+    from problems_service.catalog_algorithms import canonical_ids
+    options = TestClient(app).get("/api/problem-algorithms?details=true").json()
+    assert len(options) >= 400
+    for choice in options:
+        for name in [choice["label"], choice["id"], *choice["aliases"]]:
+            assert canonical_ids([name]) == [choice["id"]]
+    assert canonical_ids(["ＤＰ", "동적 계획법", "동적계획법", "Dynamic-Programming"]) == ["dp"]
+    assert canonical_ids(["", {"invalid": 1}, None, "알 수 없는 분류"]) == []

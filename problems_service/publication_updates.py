@@ -158,6 +158,11 @@ def prepare_update(path, digest, source_id, source_revision, author, target, exp
         validated = core_judge.validate_package(package)
         from .catalog_migration import normalize_spec
         validated = normalize_spec(validated)
+    from . import catalog_algorithms
+    catalog_algorithms.attach_editor_tags(path, validated["document"])
+    previous_tags = json.loads(current["document"]).get("algorithm_ids")
+    if previous_tags:
+        validated["document"].setdefault("algorithm_ids", previous_tags)
     # Uploading and validation can take minutes. Do not retain an operator's
     # old grants or suspension state from before the upload.
     access = author_access(author)
@@ -309,6 +314,9 @@ def change_diff(current, document, judge, candidate_digest=None, *, candidate_pa
         }
     judge_changed = semantic(old_judge, old_document) != semantic(judge, document)
     sections = (["지문"] if content_changed else []) + (["테스트·채점 설정"] if judge_changed else [])
+    if old_document.get("algorithm_ids") != document.get("algorithm_ids"):
+        sections.append("알고리즘 분류")
+        content_changed = True
     return {"content_changed": content_changed, "judge_changed": judge_changed, "sections": sections}
 
 
@@ -326,7 +334,9 @@ def detail(db, row):
     def rewrite(text):
         return publications.ASSET.sub(lambda match: f"/api/admin/problems/revision-requests/{row['id']}/assets/{match[1]}"
                                       if match[1] in media else match[0], text)
+    from . import catalog_algorithms
     preview = {
+        "algorithms": catalog_algorithms.for_problem(problem, document),
         "id": str(problem["id"]), "title": document["title"],
         **publications.parse_statement(document.get("statement", ""), rewrite),
         "time_limit_ms": document["time_limit_ms"], "memory_limit_mb": document["memory_limit_mb"],

@@ -2,31 +2,90 @@
 
 import json
 import logging
+import re
+import unicodedata
+import zipfile
 from functools import lru_cache
 from pathlib import Path
 
 from fastapi import HTTPException
 
 from .config import settings
+from .package_reader import open_package
 
-LABELS = {
-    "implementation": "구현", "simulation": "시뮬레이션", "strings": "문자열",
-    "parsing": "파싱", "sorting": "정렬", "bruteforce": "완전 탐색",
-    "greedy": "그리디", "dp": "다이나믹 프로그래밍", "backtracking": "백트래킹",
-    "divide": "분할 정복", "binary_search": "이분 탐색", "two_pointers": "투 포인터",
-    "prefix_sum": "누적 합", "sweep": "스위핑", "bitmask": "비트마스킹",
-    "math": "수학", "number_theory": "정수론", "combinatorics": "조합론",
-    "probability": "확률과 기댓값", "geometry": "기하학", "linear_algebra": "선형대수",
-    "numerical": "수치해석", "game": "게임 이론", "constructive": "구성적 알고리즘",
-    "data_structures": "자료 구조", "hash": "해시", "stack": "스택", "queue": "큐와 덱",
-    "heap": "우선순위 큐", "dsu": "분리 집합", "segment_tree": "세그먼트 트리",
-    "fenwick": "펜윅 트리", "trie": "트라이", "tree": "트리",
-    "graph": "그래프", "bfs": "너비 우선 탐색", "dfs": "깊이 우선 탐색",
-    "shortest_path": "최단 경로", "dijkstra": "다익스트라", "mst": "최소 스패닝 트리",
-    "topological": "위상 정렬", "scc": "강한 연결 요소", "matching": "이분 매칭",
-    "flow": "네트워크 플로우", "string_matching": "문자열 매칭",
-    "fft": "고속 푸리에 변환",
-}
+
+def normalize(value: str):
+    return re.sub(r"[\s._–—-]+", "", unicodedata.normalize("NFKC", value).casefold())
+
+
+def _read_catalog():
+    labels, lookup, options = {}, {}, []
+    group = ""
+    for raw in Path(__file__).with_name("algorithms.txt").read_text(encoding="utf8").splitlines():
+        if not raw or raw.startswith("#"):
+            continue
+        if raw.startswith("[") and raw.endswith("]"):
+            group = raw[1:-1]
+            continue
+        key, label, *aliases = raw.split("|")
+        if not group or not re.fullmatch("[a-z][a-z0-9_]*", key) or key in labels:
+            raise ValueError(f"Invalid algorithm id {key!r}")
+        labels[key] = label
+        for name in (key, label, *aliases):
+            term = normalize(name)
+            if not term or lookup.setdefault(term, key) != key:
+                raise ValueError(f"Ambiguous algorithm name {name!r}")
+        options.append(dict(id=key, label=label, group=group, aliases=aliases))
+    return labels, lookup, options
+
+
+LABELS, LOOKUP, OPTIONS = _read_catalog()
+
+
+def canonical_ids(tags):
+    if not isinstance(tags, list) or len(tags) > 30:
+        return []
+    ids = {LOOKUP.get(normalize(t)) for t in tags if isinstance(t, str) and len(t) <= 160}
+    return [key for key in LABELS if key in ids]
+
+
+def attach_editor_tags(path, document):
+    """Only take known IDs from the verified snapshot. Never publish free-form metadata."""
+    document.pop("algorithm_ids", None)
+    try:
+        with open_package(path) as archive:
+            info = archive.getinfo("manifest.json")
+            if info.file_size > 8 * 1024**2:
+                return
+            manifest = json.loads(archive.read(info))
+            assets = [a for a in manifest.get("assets", []) if a.get("original_filename") == "editor-project.json"
+                      and a.get("category") == "package-files/package-resource"]
+            if len(assets) != 1:
+                return
+            info = archive.getinfo(assets[0]["file"])
+            if info.file_size > 128 * 1024**2:
+                raise HTTPException(413, "에디터 원본이 개별 파일 제한을 초과했습니다.")
+            snapshot = json.loads(archive.read(info))
+            if snapshot.get("format") != "zoj-editor-source-v1" or snapshot.get("verified") is not True:
+                return
+            ids = canonical_ids(snapshot["document"]["info"].get("tags"))
+            if ids:
+                document["algorithm_ids"] = ids
+    except (KeyError, ValueError, TypeError, AttributeError, RecursionError, zipfile.BadZipFile):
+        # Earlier packages may have no structured Editor snapshot.
+        return
+
+
+def sync(db, problem_id, document):
+    """Only approved revisions update the catalog index, inside the publication transaction."""
+    ids = document.get("algorithm_ids")
+    if ids:
+        db.execute("INSERT OR REPLACE INTO publication_algorithms(problem_id, tags) VALUES(?, ?)",
+                   (problem_id, json.dumps(ids)))
+
+
+def display(ids):
+    return [{"id": key, "label": LABELS[key]} for key in ids if key in LABELS]
 
 
 @lru_cache(maxsize=2)
@@ -51,9 +110,11 @@ def _index():
         return {}
 
 
-def for_problem(row):
+def for_problem(row, document):
+    if document.get("algorithm_ids"):
+        return display(document["algorithm_ids"])
     tags = _index().get(f"{row['source_kind']}:{row['source_id']}", ())
-    return [{"id": key, "label": label} for key, label in LABELS.items() if key in tags]
+    return display(key for key in LABELS if key in tags)
 
 
 def predicate(algorithm: str, match: str):
@@ -66,4 +127,18 @@ def predicate(algorithm: str, match: str):
         origin for origin, labels in _index().items()
         if (tags <= labels if match == "all" else not tags.isdisjoint(labels))
     ]
-    return " AND (p.source_kind || ':' || p.source_id) IN (SELECT value FROM json_each(?))", (json.dumps(sources),)
+    # The release catalog predates author-supplied tags. An approved selection
+    # overrides that fallback, including on an updated Contest publication.
+    sql = """
+        AND (
+          p.id IN (
+            SELECT a.problem_id FROM publication_algorithms a, json_each(a.tags) tag
+            WHERE tag.value IN (SELECT value FROM json_each(?))
+            GROUP BY a.problem_id HAVING count(*) >= ?
+          )
+          OR (
+            (p.source_kind || ':' || p.source_id) IN (SELECT value FROM json_each(?))
+            AND p.id NOT IN (SELECT problem_id FROM publication_algorithms)
+          )
+        )"""
+    return sql, (json.dumps(sorted(tags)), len(tags) if match == "all" else 1, json.dumps(sources))

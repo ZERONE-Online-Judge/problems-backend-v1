@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS submissions (
 CREATE INDEX IF NOT EXISTS submission_owner ON submissions(account_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS submission_job ON submissions(status, next_attempt_at, lease_until);
 CREATE INDEX IF NOT EXISTS submission_problem_stats ON submissions(problem_id, status, account_id);
+CREATE INDEX IF NOT EXISTS submission_public_solves ON submissions(account_id, problem_id, created_at)
+    WHERE status='accepted';
 CREATE INDEX IF NOT EXISTS submission_recent_stats ON submissions(created_at, status, problem_id, account_id);
 CREATE TABLE IF NOT EXISTS submission_batch_runs (
     submission_id TEXT NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,

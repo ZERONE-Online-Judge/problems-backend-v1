@@ -323,6 +323,7 @@ def history(
 def problem_history(
     problem_id: ProblemId, db: Db, viewer: Member,
     scope: Literal["mine", "all"] = "all",
+    sort: Literal["latest", "shortest"] = "latest",
     submission_number: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     handle: Annotated[str | None, Query(max_length=24, pattern=r"^[A-Za-z0-9_.]{1,24}$")] = None,
     language: Annotated[str | None, Query(max_length=30)] = None,
@@ -332,6 +333,10 @@ def problem_history(
     offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
 ):
     find_problem(db,problem_id)
+    if sort == "shortest":
+        if status not in (None, "accepted"):
+            raise HTTPException(422, detail="숏 코딩 순은 정답 제출만 조회할 수 있습니다.")
+        status = "accepted"
     conditions,values = filter_conditions(handle=handle,language=language,language_family=language_family,status=status)
     conditions.append("submissions.problem_id=?")
     values.append(problem_id)
@@ -344,7 +349,12 @@ def problem_history(
     where = " WHERE " + " AND ".join(conditions)
     db.execute("BEGIN")
     total = db.execute("SELECT count(*) FROM submissions"+submission_sharing.SHARING_JOIN+where,values).fetchone()[0]
-    rows = db.execute(SELECT+where+" ORDER BY sharing.submission_number DESC LIMIT ? OFFSET ?",(*values,limit,offset)).fetchall()
+    order = "sharing.submission_number DESC, submissions.id DESC"
+    if sort == "shortest":
+        order = "source_length_bytes ASC, " + order
+    rows = db.execute(
+        SELECT + where + " ORDER BY " + order + " LIMIT ? OFFSET ?", (*values,limit,offset)
+    ).fetchall()
     solved = submission_sharing.personal_progress(db,[problem_id],viewer)[problem_id]["has_solved"]
     items = [view(row,viewer=viewer,solved=solved)for row in rows]
     estimate_rows(db,rows,items,judge_status.snapshot() if any(row["status"]=="waiting" for row in rows) else None)

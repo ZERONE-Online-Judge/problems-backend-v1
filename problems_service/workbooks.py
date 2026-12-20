@@ -175,6 +175,24 @@ def _favorites(db: Connection, viewer: ProblemsUser | None, rows: list[Row]) -> 
     )}
 
 
+def _attach_progress(db, viewer, items):
+    if not viewer or not items:
+        return
+    # A group can have more workbooks than a single catalog page.
+    for start in range(0, len(items), 500):
+        batch = items[start:start + 500]
+        placeholders = ",".join("?" for _ in batch)
+        counts = dict(db.execute(f"""
+            SELECT wp.workbook_id,COUNT(DISTINCT wp.problem_id)
+            FROM workbook_problems wp
+            JOIN publications p ON p.id=wp.problem_id AND p.status='approved'
+            JOIN submissions s ON s.problem_id=wp.problem_id AND s.account_id=? AND s.status='accepted'
+            WHERE wp.workbook_id IN ({placeholders}) GROUP BY wp.workbook_id
+        """, (viewer.account_id, *(item["id"] for item in batch))))
+        for item in batch:
+            item["my_progress"] = {"solved_count": counts.get(item["id"], 0)}
+
+
 def group_workbooks(db: Connection, group_id: str, role: str | None, viewer: ProblemsUser | None) -> list[dict]:
     where = " WHERE workbooks.group_id = ?"
     if role is None:
@@ -184,7 +202,9 @@ def group_workbooks(db: Connection, group_id: str, role: str | None, viewer: Pro
         "SELECT f.workbook_id FROM workbook_favorites AS f JOIN workbooks AS w ON w.id = f.workbook_id "
         "WHERE f.account_id = ? AND w.group_id = ?", (groups.account_id(viewer), group_id),
     )}
-    return [_summary(row, role in groups.MANAGERS, bool(row["is_public"] and row["id"] in favorite_ids)) for row in rows]
+    items = [_summary(row, role in groups.MANAGERS, bool(row["is_public"] and row["id"] in favorite_ids)) for row in rows]
+    _attach_progress(db, viewer, items)
+    return items
 
 
 def _visible_workbook(db: Connection, workbook_id: str, viewer: ProblemsUser | None) -> Row:
@@ -326,17 +346,7 @@ def list_workbooks(
     response.headers["Cache-Control"] = "no-store"
     favorite_ids = _favorites(db, viewer, rows)
     items = [_summary(row, _can_edit(db, row, viewer), row["id"] in favorite_ids) for row in rows]
-    if viewer and rows:
-        placeholders = ",".join("?" for _ in rows)
-        counts = dict(db.execute(f"""
-            SELECT wp.workbook_id,COUNT(DISTINCT wp.problem_id)
-            FROM workbook_problems wp
-            JOIN publications p ON p.id=wp.problem_id AND p.status='approved'
-            JOIN submissions s ON s.problem_id=wp.problem_id AND s.account_id=? AND s.status='accepted'
-            WHERE wp.workbook_id IN ({placeholders}) GROUP BY wp.workbook_id
-        """, (viewer.account_id, *(row["id"] for row in rows))))
-        for item in items:
-            item["my_progress"] = {"solved_count": counts.get(item["id"], 0)}
+    _attach_progress(db, viewer, items)
     return {"items": items, "total": total}
 
 

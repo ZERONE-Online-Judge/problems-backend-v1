@@ -1,6 +1,7 @@
 """Account-scoped study groups, membership and invitations."""
 
 from datetime import datetime, timezone
+from html import escape
 from sqlite3 import Connection, Row
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -213,8 +214,14 @@ def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
         "ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, joined_at, handle",
         (row["id"],),
     ) if row["role"] else []
+    sent = {}
+    if row["role"] == "owner":
+        sent["sent_invitations"] = [dict(item) for item in db.execute(
+            "SELECT id, target_handle, inviter_handle, created_at, status FROM study_group_invitations "
+            "WHERE group_id = ? ORDER BY status = 'pending' DESC, created_at DESC, id", (row["id"],)
+        )]
     return {
-        **_summary(row),
+        **_summary(row), **sent,
         "members": [marked_row(member) for member in members],
         "workbooks": group_workbooks(db, row["id"], row["role"], viewer),
     }
@@ -342,6 +349,33 @@ def join_group(group_id: GroupId, db: Db, member: Member):
     return _detail(db, _group(db, group_id, member), member)
 
 
+def _queue_invite(invitation, target, group, inviter):
+    recipient = target.get("email")
+    if not recipient or target.get("suspended"):
+        return False
+    link = "https://problems.zoj.kr/problems/groups?scope=invitations"
+    name = " ".join(group["name"].split())
+    message = f"@{inviter} 님이 ‘{name}’ 그룹에 초대했습니다."
+    tip = "ZOJ 문제집의 받은 초대에서 수락하거나 거절할 수 있습니다."
+    try:
+        receipt = sso.call("mail", {
+            "delivery_id": "group-invite-" + invitation["id"],
+            "recipient": recipient,
+            "subject": "[ZOJ 문제집] 그룹 초대가 도착했습니다",
+            "body_text": f"{message}\n{tip}\n\n받은 초대 보기\n{link}",
+            "body_html": (
+                '<main style="max-width:520px;margin:24px auto;color:#17223b;font:16px/1.7 sans-serif">'
+                '<strong style="color:#5046df">ZOJ 문제집</strong><h2>그룹 초대가 도착했습니다</h2>'
+                f'<p>{escape(message)}</p><p>{tip}</p>'
+                f'<a href="{link}" style="display:inline-block;padding:10px 18px;background:#5046df;'
+                'color:white;border-radius:10px;text-decoration:none">받은 초대 보기</a></main>'
+            ),
+        })
+        return receipt.get("status") in {"queued", "sending", "sent", "delivered"}
+    except HTTPException:
+        return False
+
+
 @router.post("/{group_id}/invitations")
 def invite(group_id: GroupId, payload: GroupInvite, db: Db, member: Member):
     _group(db, group_id, member, MANAGERS)
@@ -356,12 +390,12 @@ def invite(group_id: GroupId, payload: GroupInvite, db: Db, member: Member):
     if not isinstance(target.get("account_id"), str) or not isinstance(target.get("handle"), str) or not target["handle"]:
         raise HTTPException(404, detail="아이디를 등록한 ZOJ 계정을 찾을 수 없습니다.")
     db.execute("BEGIN IMMEDIATE")
-    _group(db, group_id, member, MANAGERS)
+    group = _group(db, group_id, member, MANAGERS)
     if db.execute(
         "SELECT 1 FROM study_group_members WHERE group_id = ? AND account_id = ?", (group_id, target["account_id"]),
     ).fetchone():
         raise HTTPException(409, detail="이미 그룹에 가입한 계정입니다.")
-    db.execute(
+    changed = db.execute(
         "INSERT INTO study_group_invitations (id, group_id, account_id, target_handle, inviter_handle, inviter_account_id, status, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?) ON CONFLICT(group_id, account_id) DO UPDATE "
         "SET id = excluded.id, target_handle = excluded.target_handle, inviter_handle = excluded.inviter_handle, "
@@ -369,10 +403,17 @@ def invite(group_id: GroupId, payload: GroupInvite, db: Db, member: Member):
         "status = 'pending', created_at = excluded.created_at WHERE study_group_invitations.status != 'pending'",
         (uuid4().hex, group_id, target["account_id"], target["handle"], member.handle, member.account_id, now()),
     )
-    return dict(db.execute(
+    invitation = dict(db.execute(
         "SELECT id, target_handle, status FROM study_group_invitations WHERE group_id = ? AND account_id = ?",
         (group_id, target["account_id"]),
     ).fetchone())
+    # Send only after committing. The SSO queue retries delivery with the same ID.
+    db.commit()
+    if changed.rowcount:
+        invitation["mail_queued"] = _queue_invite(invitation, target, group, member.handle)
+    else:
+        invitation["mail_queued"] = None
+    return invitation
 
 
 @router.delete("/{group_id}/members/me", status_code=204)

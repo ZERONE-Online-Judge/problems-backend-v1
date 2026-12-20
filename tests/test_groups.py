@@ -32,7 +32,12 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     monkeypatch.setattr("problems_service.sso.enabled", lambda: True)
 
+    deliveries = []
+
     def call(action, data):
+        if action == "mail":
+            deliveries.append(data)
+            return {"status": "queued"}
         if action == "access-token/introspect":
             handle = data["access_token"]
         elif action == "accounts/by-email" and data == {"email": "member@example.org"}:
@@ -41,7 +46,7 @@ def client(monkeypatch, tmp_path):
             handle = "helper"
         else:
             raise HTTPException(404, detail="ZOJ 계정을 찾을 수 없습니다.")
-        return {"account_id": handle + "-private-id", "handle": None if handle == "unregistered" else handle}
+        return {"email":handle+"@example.org","account_id": handle + "-private-id", "handle": None if handle == "unregistered" else handle}
 
     monkeypatch.setattr("problems_service.sso.call", call)
     init_db()
@@ -53,7 +58,9 @@ def client(monkeypatch, tmp_path):
             "VALUES (?, 'editor', ?, 1, ?, 'writer-private-id', 'writer', '연습 문제', ?, '{}', 'approved', ?)",
             [(pid, str(pid), str(pid), doc, datetime.now(timezone.utc).isoformat()) for pid in (1, 2)],
         )
-    return TestClient(app)
+    browser = TestClient(app)
+    browser.deliveries = deliveries
+    return browser
 
 
 def test_private_group_members_workbooks_progress_and_board(client):
@@ -74,7 +81,11 @@ def test_private_group_members_workbooks_progress_and_board(client):
     invited = client.post(invite_path, json={"identifier": "member@example.org"}, headers=owner)
     assert invited.status_code == 200 and invited.json()["target_handle"] == "member"
     assert "@" not in invited.text and "private-id" not in invited.text
-    assert client.post(invite_path, json={"identifier": "member@example.org"}, headers=owner).json() == invited.json()
+    duplicate = client.post(invite_path, json={"identifier": "member@example.org"}, headers=owner).json()
+    assert duplicate["id"] == invited.json()["id"] and invited.json()["mail_queued"]
+    assert len(client.deliveries) == 1 and client.deliveries[0]["recipient"] == "member@example.org"
+    assert "groups?scope=invitations" in client.deliveries[0]["body_text"]
+    assert client.get(path, headers=owner).json()["sent_invitations"][0]["status"] == "pending"
     mailbox = client.get(GROUPS + "/invitations", headers=member).json()["items"]
     assert mailbox[0]["id"] == invited.json()["id"]
     decision = GROUPS + "/invitations/" + invited.json()["id"]
@@ -120,6 +131,12 @@ def test_private_group_members_workbooks_progress_and_board(client):
                 for at in ((created_at + timedelta(seconds=sec)).isoformat(),)
             ],
         )
+    overview = client.get(path, headers=member).json()
+    assert [w["my_progress"]["solved_count"] for w in overview["workbooks"]] == [1, 1]
+    assert "sent_invitations" not in overview
+    assert "sent_invitations" not in client.get(path, headers=helper).json()
+    assert all(x["status"] == "accepted" for x in client.get(path, headers=owner).json()["sent_invitations"])
+    assert client.deliveries[1]["recipient"] == "helper@example.org"
     progress = f"{path}/workbooks/{set_id}/progress"
     assert client.get(progress, headers=outsider).status_code == 404
     score = client.get(progress, headers=member).json()

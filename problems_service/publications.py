@@ -23,6 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from . import core_judge, revisions, sso, statistics, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
 from .catalog_sources import source_label
+from . import catalog_algorithms
 from .config import settings
 from .db import connect, get_db, now
 
@@ -388,6 +389,7 @@ def view(row, *, full=False, review=False, stats=None, progress=None):
         value.update(status=row["status"], requested_at=row["requested_at"],
                      reviewed_at=row["reviewed_at"], review_note=row["review_note"], source_revision=row["source_revision"])
     if full:
+        value["algorithms"] = catalog_algorithms.for_problem(row)
         value.update(parse_statement(document.get("statement") or "", rewrite))
         value["default_language"] = default_language
         value["statement_translations"] = {
@@ -410,13 +412,19 @@ def parse_statement(statement, rewrite):
         except ValueError:
             pass
         statement = statement[match.end():]
+    def example(item):
+        result = {key: rewrite(str(item.get(key) or "")) for key in ("input", "output", "note")}
+        if re.fullmatch(r"(?:(?:공식\s*)?예제|(?:official\s+)?sample(?:\s+case)?)\s*(?:#?\d+)?[.:]?",
+                        result["note"].strip(), re.IGNORECASE):
+            result["note"] = ""
+        return result
+
     examples = metadata.get("examples")
     return {
         "description": rewrite(statement), "input": rewrite(str(metadata.get("inputDescription") or "")),
         "output": rewrite(str(metadata.get("outputDescription") or "")), "note": rewrite(str(metadata.get("note") or "")),
         "examples": [
-            {key: rewrite(str(item.get(key) or "")) for key in ("input", "output", "note")}
-            for item in examples if isinstance(item, dict)
+            example(item) for item in examples if isinstance(item, dict)
         ] if isinstance(examples, list) else [],
     }
 
@@ -517,9 +525,15 @@ def _catalog_state(db, viewer, state):
     return f" AND p.id {operator} (SELECT value FROM json_each(?))", (json.dumps(matches),)
 
 
+@router.get("/problem-algorithms")
+def algorithm_options():
+    return [{"id": key, "label": label} for key, label in catalog_algorithms.LABELS.items()]
+
+
 @router.get("/problems")
 def catalog(
     db: Db, q: Annotated[str, Query(max_length=120)] = "",
+    algorithm: Annotated[str, Query(max_length=800)] = "", algorithm_match: Literal["all", "any"] = "all",
     limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
     state: Literal["", "solved", "attempted", "unsolved", "unsubmitted", "marked"] = "",
     sort: CatalogSort = "number", days: Annotated[int, Query(ge=1, le=365)] = 30,
@@ -527,7 +541,9 @@ def catalog(
 ):
     term = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     where = " AND (p.title LIKE ? ESCAPE '\\' OR CAST(p.id AS TEXT)=?)"
-    arguments = (term, q.strip())
+    clause, params = catalog_algorithms.predicate(algorithm, algorithm_match)
+    where += clause
+    arguments = (term, q.strip(), *params)
     db.execute("BEGIN")
     if state:
         clause, params = _catalog_state(db, viewer, state)
@@ -604,9 +620,11 @@ def find_problem(db, problem_id, *, reviewed=False):
 
 
 @router.get("/problems/random")
-def random_problem(db: Db):
+def random_problem(db: Db, algorithm: Annotated[str, Query(max_length=800)] = "",
+                   algorithm_match: Literal["all", "any"] = "all"):
+    where, params = catalog_algorithms.predicate(algorithm, algorithm_match)
     row = db.execute(
-        "SELECT id FROM publications WHERE status = 'approved' ORDER BY RANDOM() LIMIT 1"
+        "SELECT id FROM publications AS p WHERE p.status = 'approved'" + where + " ORDER BY RANDOM() LIMIT 1", params
     ).fetchone()
     if row is None:
         raise HTTPException(404, detail="공개된 문제가 없습니다.")

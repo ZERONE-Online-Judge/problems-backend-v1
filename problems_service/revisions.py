@@ -108,8 +108,6 @@ def _publish(db, publication, current, *, title, document, judge_spec, digest, a
     )
     if result.rowcount != 1:
         raise HTTPException(409, "문제 버전이 변경되었습니다. 다시 확인해 주세요.")
-    from . import catalog_algorithms
-    catalog_algorithms.sync(db, publication["id"], document)
     db.execute("INSERT INTO problem_revision_audit(problem_id,revision_id,previous_revision_id,actor,reason,created_at) VALUES(?,?,?,?,?,?)",
                (publication["id"], revision["id"], current["id"], actor.strip(), reason.strip(), revision["created_at"]))
     return revision

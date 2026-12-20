@@ -772,7 +772,5 @@ def review_decision(problem_id: ProblemId, body: Decision, db: Db, reviewer: Rev
     if result.rowcount != 1:
         raise HTTPException(409, detail="이미 검토를 마쳤거나 존재하지 않는 공개 요청입니다.")
     revisions.ensure_current_revision(db, problem_id)
-    if status == "approved":
-        catalog_algorithms.sync(db, problem_id, json.loads(candidate["document"]))
     db.commit()
     return view(find_problem(db, problem_id, reviewed=True), full=True, review=True)

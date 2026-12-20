@@ -76,14 +76,6 @@ def attach_editor_tags(path, document):
         return
 
 
-def sync(db, problem_id, document):
-    """Only approved revisions update the catalog index, inside the publication transaction."""
-    ids = document.get("algorithm_ids")
-    if ids:
-        db.execute("INSERT OR REPLACE INTO publication_algorithms(problem_id, tags) VALUES(?, ?)",
-                   (problem_id, json.dumps(ids)))
-
-
 def display(ids):
     return [{"id": key, "label": LABELS[key]} for key in ids if key in LABELS]
 
@@ -130,15 +122,10 @@ def predicate(algorithm: str, match: str):
     # The release catalog predates author-supplied tags. An approved selection
     # overrides that fallback, including on an updated Contest publication.
     sql = """
-        AND (
-          p.id IN (
-            SELECT a.problem_id FROM publication_algorithms a, json_each(a.tags) tag
-            WHERE tag.value IN (SELECT value FROM json_each(?))
-            GROUP BY a.problem_id HAVING count(*) >= ?
-          )
-          OR (
-            (p.source_kind || ':' || p.source_id) IN (SELECT value FROM json_each(?))
-            AND p.id NOT IN (SELECT problem_id FROM publication_algorithms)
-          )
-        )"""
+        AND CASE WHEN json_type(p.document, '$.algorithm_ids') = 'array' THEN
+          (SELECT count(*) FROM json_each(p.document, '$.algorithm_ids') tag
+            WHERE tag.value IN (SELECT value FROM json_each(?))) >= ?
+        ELSE
+          (p.source_kind || ':' || p.source_id) IN (SELECT value FROM json_each(?))
+        END"""
     return sql, (json.dumps(sorted(tags)), len(tags) if match == "all" else 1, json.dumps(sources))

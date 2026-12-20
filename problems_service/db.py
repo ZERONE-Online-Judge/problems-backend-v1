@@ -29,10 +29,6 @@ CREATE TABLE IF NOT EXISTS publications (
     UNIQUE(source_kind, source_id, source_revision, digest)
 );
 CREATE INDEX IF NOT EXISTS publications_status ON publications(status, id);
-CREATE TABLE IF NOT EXISTS publication_algorithms (
-    problem_id INTEGER PRIMARY KEY REFERENCES publications(id) ON DELETE CASCADE,
-    tags TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS submissions (
     id TEXT PRIMARY KEY,
     problem_id INTEGER NOT NULL REFERENCES publications(id),

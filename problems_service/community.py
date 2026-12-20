@@ -7,6 +7,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
 
+from .operator_badges import badge
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
 from .db import get_db, now
 
@@ -90,6 +91,7 @@ def _post(row: Row, account: ProblemsUser | None) -> dict:
     return {
         "post_id": row["post_id"],
         "author_handle": row["author_handle"],
+        **badge(row["author_account_id"], row["author_handle"]),
         "title": row["title"],
         "body": row["body"],
         "category": row["category"],
@@ -106,6 +108,7 @@ def _comment(row: Row, account: ProblemsUser | None) -> dict:
     return {
         "comment_id": row["comment_id"],
         "author_handle": row["author_handle"],
+        **badge(row["author_account_id"], row["author_handle"]),
         "body": row["body"],
         "created_at": row["created_at"],
         "can_delete": _can_delete(row, account),

@@ -150,6 +150,9 @@ def test_only_explicit_live_judge_view_management_permission_bypasses_code_priva
     grants = ['problems.judge.view']
     calls = []
     def identity(action,body):
+        if action == 'operator-badges':
+            assert body == {}
+            return {'badges': {'manager': 'manager'}}
         calls.append((action,body))
         return {'account_id':'manager','handle':'manager','can_access_admin':True,
                 'permissions':list(grants),'is_service_master':True}
@@ -160,6 +163,21 @@ def test_only_explicit_live_judge_view_management_permission_bypasses_code_priva
         'X-Core-Admin-Actor':'manager','X-Core-Admin-Session':'forged','X-Permissions':'problems.judge.view'})
     assert denied.status_code==403
     assert len(calls)==2 and all(action=='access-token/introspect'for action,_ in calls)
+
+
+def test_operator_marks_require_current_account_and_handle(sharing, monkeypatch):
+    from problems_service import operator_badges
+
+    browser, _ = sharing
+    create(browser, public=True)
+    monkeypatch.setattr(operator_badges, "_operators", lambda: {"author": "author"})
+    for url in ["/api/public/submissions", "/api/submissions", "/api/problems/1/submissions"]:
+        item = browser.get(url, headers=headers("author")).json()["items"][0]
+        assert item["service_admin"] is True
+        assert "account_id" not in item
+    monkeypatch.setattr(operator_badges, "_operators", lambda: {"other": "author"})
+    item = browser.get("/api/public/submissions").json()["items"][0]
+    assert "service_admin" not in item
 
 
 def test_problem_feeds_are_authenticated_scoped_paginated_and_never_contain_source(sharing):

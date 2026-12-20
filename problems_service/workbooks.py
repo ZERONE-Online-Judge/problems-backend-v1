@@ -7,6 +7,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from .operator_badges import badge
 from . import groups, statistics
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
 from .db import get_db, now
@@ -135,6 +136,7 @@ def _summary(row: Row, can_edit: bool = False, is_favorite: bool = False) -> dic
     return {
         "id": row["id"], "title": row["title"], "description": row["description"],
         "visibility": row["visibility"], "author_handle": row["author_handle"],
+        **badge(row["author_account_id"], row["author_handle"]),
         "created_at": row["created_at"], "updated_at": row["updated_at"],
         "problem_count": row["problem_count"], "can_edit": can_edit, "group_id": row["group_id"],
         "is_public": bool(row["is_public"]), "favorite_count": row["favorite_count"], "is_favorite": is_favorite,

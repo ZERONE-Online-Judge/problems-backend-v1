@@ -21,7 +21,7 @@ def call(action, body):
             str(settings.sso_api_url).rstrip("/") + "/services/problems/" + action,
             json=body,
             headers={"Authorization": "Bearer " + secret.get_secret_value()},
-            timeout=5, trust_env=False, follow_redirects=False,
+            timeout=0.6 if action == "operator-badges" else 5, trust_env=False, follow_redirects=False,
         )
         data = response.json()
     except (httpx.HTTPError, ValueError):

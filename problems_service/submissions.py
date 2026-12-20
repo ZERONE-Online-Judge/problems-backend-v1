@@ -1,3 +1,4 @@
+from .operator_badges import badge
 from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, ACTIVE_LANGUAGES, PROFILES
 from .submission_catalog import metadata as language_metadata, current as current_catalog, require_current as require_current_catalog
 import asyncio
@@ -87,6 +88,7 @@ def view(row, *, detail=False, viewer=None, solved=False):
     public["estimate_reason"] = None
     if "author_handle" in row.keys():
         public["author_handle"] = public_handle(row["author_handle"])
+        public.update(badge(row["account_id"], public["author_handle"]))
     public["problem_id"] = str(public["problem_id"])
     if public["status"] in ACTIVE:
         for key in ("runtime_ms", "memory_kb", "score"):
@@ -265,6 +267,7 @@ def public_submissions(
             **{field: row[field] for field in PUBLIC_FIELDS}, **language_metadata(row), "problem_id": str(row["problem_id"]),
             "problem_revision": row["problem_revision"],
             "author_handle": public_handle(row["author_handle"]),
+            **badge(row["account_id"], public_handle(row["author_handle"])),
             "problem_title": row["problem_title"], "source_length_bytes": row["source_length_bytes"],
             "estimated_start_seconds": None, "estimate_reason": None,
             **submission_sharing.source_access(row, viewer, solved=progress.get(row["problem_id"],{}).get("has_solved",False)),

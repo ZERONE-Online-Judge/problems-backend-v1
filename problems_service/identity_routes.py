@@ -57,7 +57,8 @@ def logout(request: Request, response: Response):
 
 @router.get("/problems-id")
 def current_profile(viewer: Viewer):
-    return {"data": {"handle": viewer.handle, "is_service_master": viewer.is_service_master}}
+    return {"data": {"handle": viewer.handle, "is_service_master": viewer.is_service_master,
+                     "service_admin": viewer.can_access_admin or viewer.is_service_master}}
 
 
 @router.put("/problems-id")
@@ -68,4 +69,5 @@ def register(body: HandleUpdate, request: Request, viewer: Viewer):
     if session["account_id"] != viewer.account_id:
         raise HTTPException(401, detail="계정이 변경되었습니다. 다시 로그인해 주세요.")
     changed = sso.call("profile", {"session_token": session_token, "handle": body.handle})
-    return {"data": {"handle": changed["handle"], "is_service_master": changed["is_service_master"]}}
+    return {"data": {"handle": changed["handle"], "is_service_master": changed["is_service_master"],
+                     "service_admin": changed.get("can_access_admin", viewer.can_access_admin) or changed["is_service_master"]}}

@@ -11,6 +11,7 @@ from pydantic import (
     field_validator, model_validator,
 )
 
+from .operator_badges import badge, marked_row
 from . import sso, statistics
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
 from .db import get_db, now
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS study_group_invitations (
     account_id TEXT NOT NULL,
     target_handle TEXT NOT NULL,
     inviter_handle TEXT NOT NULL,
+    inviter_account_id TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'declined')),
     created_at TEXT NOT NULL,
     UNIQUE(group_id, account_id)
@@ -154,6 +156,8 @@ class PracticeInput(Payload):
 
 def init_groups(db: Connection) -> None:
     db.executescript(SCHEMA)
+    if not any(column["name"] == "inviter_account_id" for column in db.execute("PRAGMA table_info(study_group_invitations)")):
+        db.execute("ALTER TABLE study_group_invitations ADD COLUMN inviter_account_id TEXT")
     if not any(column["name"] == "edited_at" for column in db.execute("PRAGMA table_info(study_group_posts)")):
         db.execute("ALTER TABLE study_group_posts ADD COLUMN edited_at TEXT")
 
@@ -172,6 +176,7 @@ def role_for(db: Connection, group_id: str, viewer: ProblemsUser | None) -> str 
 
 SELECTION = """
 SELECT g.*,
+       (SELECT account_id FROM study_group_members WHERE group_id = g.id AND role = 'owner') AS owner_id,
        (SELECT COUNT(*) FROM study_group_members WHERE group_id = g.id) AS member_count,
        (SELECT COUNT(*) FROM workbooks WHERE group_id = g.id) AS workbook_count,
        (SELECT COUNT(*) FROM workbooks WHERE group_id = g.id AND visibility = 'public') AS public_workbook_count,
@@ -193,6 +198,7 @@ def _summary(row: Row) -> dict:
     return {
         "id": row["id"], "name": row["name"], "description": row["description"],
         "visibility": row["visibility"], "owner_handle": row["owner_handle"],
+        **badge(row["owner_id"], row["owner_handle"]),
         "member_count": row["member_count"], "role": row["role"],
         "created_at": row["created_at"], "updated_at": row["updated_at"],
         "workbook_count": row["workbook_count"] if row["role"] else row["public_workbook_count"],
@@ -203,13 +209,13 @@ def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
     from .workbooks import group_workbooks
 
     members = db.execute(
-        "SELECT handle, role, joined_at FROM study_group_members WHERE group_id = ? "
+        "SELECT account_id, handle, role, joined_at FROM study_group_members WHERE group_id = ? "
         "ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, joined_at, handle",
         (row["id"],),
     ) if row["role"] else []
     return {
         **_summary(row),
-        "members": [dict(member) for member in members],
+        "members": [marked_row(member) for member in members],
         "workbooks": group_workbooks(db, row["id"], row["role"], viewer),
     }
 
@@ -262,12 +268,12 @@ def create_group(payload: GroupInput, db: Db, member: Member):
 @router.get("/invitations")
 def invitations(db: Db, member: Member):
     rows = db.execute(
-        "SELECT i.id, i.group_id, i.created_at, i.status, i.inviter_handle, g.name AS group_name "
+        "SELECT i.id, i.group_id, i.created_at, i.status, i.inviter_account_id, i.inviter_handle, g.name AS group_name "
         "FROM study_group_invitations AS i JOIN study_groups AS g ON g.id = i.group_id "
         "WHERE i.account_id = ? AND i.status = 'pending' ORDER BY i.created_at DESC, i.id DESC LIMIT 100",
         (member.account_id,),
     )
-    return {"items": [dict(row) for row in rows]}
+    return {"items": [marked_row(row, "inviter_handle", "inviter_account_id") for row in rows]}
 
 
 @router.post("/invitations/{invitation_id}")
@@ -356,11 +362,12 @@ def invite(group_id: GroupId, payload: GroupInvite, db: Db, member: Member):
     ).fetchone():
         raise HTTPException(409, detail="이미 그룹에 가입한 계정입니다.")
     db.execute(
-        "INSERT INTO study_group_invitations (id, group_id, account_id, target_handle, inviter_handle, status, created_at) "
-        "VALUES (?, ?, ?, ?, ?, 'pending', ?) ON CONFLICT(group_id, account_id) DO UPDATE "
+        "INSERT INTO study_group_invitations (id, group_id, account_id, target_handle, inviter_handle, inviter_account_id, status, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?) ON CONFLICT(group_id, account_id) DO UPDATE "
         "SET id = excluded.id, target_handle = excluded.target_handle, inviter_handle = excluded.inviter_handle, "
+        "inviter_account_id = excluded.inviter_account_id, "
         "status = 'pending', created_at = excluded.created_at WHERE study_group_invitations.status != 'pending'",
-        (uuid4().hex, group_id, target["account_id"], target["handle"], member.handle, now()),
+        (uuid4().hex, group_id, target["account_id"], target["handle"], member.handle, member.account_id, now()),
     )
     return dict(db.execute(
         "SELECT id, target_handle, status FROM study_group_invitations WHERE group_id = ? AND account_id = ?",
@@ -432,7 +439,7 @@ def _workbook_progress(db: Connection, group_id: str, workbook_id: str, starts_a
     ).fetchone()[0]
     rows = db.execute(
         f"""
-        SELECT m.handle, COUNT(DISTINCT s.problem_id) AS attempted_count,
+        SELECT m.account_id, m.handle, COUNT(DISTINCT s.problem_id) AS attempted_count,
                COUNT(DISTINCT s.problem_id) FILTER (WHERE s.status = 'accepted') AS solved_count,
                MAX(s.created_at) AS last_activity_at
         FROM study_group_members AS m
@@ -449,7 +456,7 @@ def _workbook_progress(db: Connection, group_id: str, workbook_id: str, starts_a
         ORDER BY solved_count DESC, attempted_count DESC, m.handle
         """, (starts_at, ends_at, ends_at, workbook_id, group_id),
     )
-    return {"problem_count": count, "items": [dict(row) for row in rows]}
+    return {"problem_count": count, "items": [marked_row(row) for row in rows]}
 
 
 @router.get("/{group_id}/workbooks/{workbook_id}/progress")
@@ -551,6 +558,7 @@ def delete_practice(group_id: GroupId, practice_id: GroupId, db: Db, member: Mem
 def _post(row: Row, group: Row, member: ProblemsUser) -> dict:
     author = row["author_account_id"] == member.account_id
     return {
+        **badge(row["author_account_id"], row["author_handle"]),
         **{key: row[key] for key in ("id", "title", "body", "author_handle", "created_at", "edited_at")},
         "can_edit": author, "can_delete": author or group["role"] in MANAGERS,
     }
@@ -613,6 +621,7 @@ def delete_post(group_id: GroupId, post_id: GroupId, db: Db, member: Member):
 
 def _comment(row: Row, group: Row, member: ProblemsUser) -> dict:
     return {
+        **badge(row["author_account_id"], row["author_handle"]),
         **{key: row[key] for key in ("id", "body", "author_handle", "created_at")},
         "can_delete": row["author_account_id"] == member.account_id or group["role"] in MANAGERS,
     }

@@ -1,3 +1,4 @@
+from .operator_badges import marked_row
 from .temporary_workspaces import directory as temporary_directory
 import base64
 import hashlib
@@ -647,7 +648,7 @@ def records(
             SELECT *, ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY {order}) AS personal_rank
             FROM qualifying
         )
-        SELECT author_handle, language, score, runtime_ms, memory_kb, source_bytes, created_at
+        SELECT account_id, author_handle, language, score, runtime_ms, memory_kb, source_bytes, created_at
         FROM ranked WHERE personal_rank = 1 ORDER BY {order} LIMIT ? OFFSET ?
         """,
         (*args, limit, offset),
@@ -657,7 +658,7 @@ def records(
             WHERE problem_id = ? AND {author} AND {eligible} {condition}""",
         args,
     ).fetchone()[0]
-    return {"items": [dict(row) for row in rows], "total": total}
+    return {"items": [marked_row(row, "author_handle") for row in rows], "total": total}
 
 
 @router.get("/problems/{problem_id}/assets/{asset_id}")

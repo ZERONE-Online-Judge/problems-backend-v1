@@ -284,3 +284,27 @@ def test_group_column_migration_retains_legacy_workbooks(monkeypatch, tmp_path):
     init_db()
     data = TestClient(app).get(WORKBOOKS).json()
     assert data["total"] == 1 and data["items"][0]["group_id"] is None
+
+
+def test_group_counts_and_transfer_require_current_owner(client):
+    owner, member = signed_in("owner"), signed_in("member")
+    path = GROUPS + "/" + client.post(GROUPS, headers=owner, json=group()).json()["id"]
+    counts = GROUPS + "/counts"
+    assert client.get(counts).status_code == 401
+    assert client.get(counts, headers=owner).json() == {"mine": 1, "invitations": 0}
+    invitation = client.post(path + "/invitations", json={"identifier": "member@example.org"}, headers=owner).json()
+    assert client.get(counts, headers=member).json() == {"mine": 0, "invitations": 1}
+    transfer = path + "/members/member/ownership"
+    assert client.put(transfer, headers=owner).status_code == 404
+    client.post(GROUPS + "/invitations/" + invitation["id"], headers=member, json={"decision": "accept"})
+    assert client.get(counts, headers=member).json() == {"mine": 1, "invitations": 0}
+    assert client.put(transfer, headers=member).status_code == 403
+    assert client.put(path + "/members/owner/ownership", headers=owner).status_code == 409
+    data = client.put(transfer, headers=owner).json()
+    assert data["owner_handle"] == "member" and data["role"] == "member"
+    assert "sent_invitations" not in data and sum(m["role"] == "owner" for m in data["members"]) == 1
+    assert client.delete(path, headers=owner).status_code == 403
+    assert client.delete(path + "/members/me", headers=member).status_code == 409
+    assert client.delete(path + "/members/me", headers=owner).status_code == 204
+    assert client.get(counts, headers=owner).json()["mine"] == 0
+    assert client.delete(path, headers=member).status_code == 204

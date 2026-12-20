@@ -272,6 +272,16 @@ def create_group(payload: GroupInput, db: Db, member: Member):
     return _detail(db, _group(db, ident, member), member)
 
 
+@router.get("/counts")
+def group_counts(db: Db, member: Member, response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
+    return dict(db.execute(
+        "SELECT (SELECT count(*) FROM study_group_members WHERE account_id=?) AS mine, "
+        "(SELECT count(*) FROM study_group_invitations WHERE account_id=? AND status='pending') AS invitations",
+        (member.account_id, member.account_id),
+    ).fetchone())
+
+
 @router.get("/invitations")
 def invitations(db: Db, member: Member):
     rows = db.execute(
@@ -428,7 +438,7 @@ def leave_group(group_id: GroupId, db: Db, member: Member):
 
 def _member(db: Connection, group_id: str, handle: str) -> Row:
     rows = db.execute(
-        "SELECT account_id, role FROM study_group_members WHERE group_id = ? AND lower(handle) = lower(?) LIMIT 2",
+        "SELECT account_id, role, handle FROM study_group_members WHERE group_id = ? AND lower(handle) = lower(?) LIMIT 2",
         (group_id, handle),
     ).fetchall()
     if len(rows) != 1:
@@ -445,6 +455,22 @@ def remove_member(group_id: GroupId, handle: Annotated[str, Path(min_length=1, m
         raise HTTPException(403, detail="이 멤버를 내보낼 권한이 없습니다.")
     db.execute("DELETE FROM study_group_members WHERE group_id = ? AND account_id = ?", (group_id, target["account_id"]))
     return Response(status_code=204)
+
+
+@router.put("/{group_id}/members/{handle}/ownership")
+def transfer_ownership(group_id: GroupId, handle: Annotated[str, Path(min_length=1, max_length=24)], db: Db, member: Member):
+    db.execute("BEGIN IMMEDIATE")
+    _group(db, group_id, member, {"owner"})
+    target = _member(db, group_id, handle)
+    if target["role"] == "owner":
+        raise HTTPException(409, detail="이미 그룹장입니다.")
+    db.execute("UPDATE study_group_members SET role='member' WHERE group_id=? AND account_id=?",
+               (group_id, member.account_id))
+    db.execute("UPDATE study_group_members SET role='owner' WHERE group_id=? AND account_id=?",
+               (group_id, target["account_id"]))
+    db.execute("UPDATE study_groups SET owner_handle=?, updated_at=? WHERE id=?",
+               (target["handle"], now(), group_id))
+    return _detail(db, _group(db, group_id, member), member)
 
 
 @router.put("/{group_id}/members/{handle}/role")

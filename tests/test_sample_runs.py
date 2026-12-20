@@ -49,3 +49,15 @@ def test_diagnostics_and_separate_result_files():
     assert result["error"] == "Main.cc:1" and result["done"]
     error = sample_runs.progress("id", dict(id="id", status="failed", error="sensitive"), lambda: None)
     assert error["status"] == "system_error" and not error["error"]
+
+
+def test_complete_sample_console_preserves_caret_and_first_error():
+    diagnostic = "Main.c:3:16: error: expected ';' before 'return'\n    3 |     puts(\"hi\")\n      |               ^\n" + "note\n" * 4000
+    result = sample_runs.progress("id", dict(id="id", status="completed", result={
+        "final_status": "compile_error", "compile_message": diagnostic
+    }), lambda: None)
+    assert result["error"] == diagnostic
+    result = sample_runs.progress("id", dict(id="id", status="judging", testcase_results=[
+        dict(index=1, final_status="runtime_error", judge_message=diagnostic)
+    ]), lambda: None)
+    assert result["cases"][0]["error"] == diagnostic

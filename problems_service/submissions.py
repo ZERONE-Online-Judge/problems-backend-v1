@@ -1,3 +1,5 @@
+from . import sample_runs
+from .judge_catalog import effective_limits
 from .operator_badges import badge
 from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, ACTIVE_LANGUAGES, PROFILES
 from .submission_catalog import metadata as language_metadata, current as current_catalog, require_current as require_current_catalog
@@ -156,14 +158,77 @@ def estimate_rows(db, rows, items, queue):
             item.update(estimated_start_seconds=value, estimate_reason=reason)
 
 
-@router.post("/problems/{problem_id}/submissions", status_code=202)
-def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
+def _validate_source(body: Source):
     try:
         source_length = len(body.source_code.encode("utf-8"))
     except UnicodeError:
         raise HTTPException(422, detail="올바른 UTF-8 소스 코드를 입력해 주세요.") from None
     if not body.source_code.strip() or source_length > CODE_LIMIT:
         raise HTTPException(422, detail="1 MiB 이하의 소스 코드를 입력해 주세요.")
+
+
+class SampleRequest(Source):
+    statement_language: str | None = Field(default=None, max_length=100)
+
+
+def _sample_ticket(viewer, problem_id, token=None):
+    secret = core_judge.settings.core_judge_token
+    if not secret or not core_judge.enabled():
+        raise HTTPException(503, "예제 실행을 사용할 수 없습니다.")
+    try:
+        return sample_runs.ticket(secret.get_secret_value(), ["problems", problem_id, viewer.account_id], token)
+    except ValueError:
+        raise HTTPException(404, "예제 실행 기록을 찾을 수 없습니다.") from None
+
+
+@router.post("/problems/{problem_id}/sample-runs", status_code=202)
+def start_sample_run(problem_id: ProblemId, body: SampleRequest, db: Db, viewer: Member):
+    _validate_source(body)
+    problem = find_problem(db, problem_id)
+    document = json.loads(problem["document"])
+    spec = json.loads(problem["judge_spec"])
+    languages = programming_languages(document)
+    if not can_judge(problem, spec, languages):
+        raise HTTPException(503, "현재 이 문제의 채점을 사용할 수 없습니다.")
+    if body.language not in ACTIVE_LANGUAGES or body.language not in languages:
+        raise HTTPException(422, "이 문제에서 사용할 수 있는 언어를 선택해 주세요.")
+    translations = document.get("translations") or {}
+    alternate = translations.get(body.statement_language) if isinstance(translations, dict) else None
+    pairs = sample_runs.examples(alternate.get("statement") if isinstance(alternate, dict) else "",
+                                 document.get("statement"))
+    if not pairs:
+        raise HTTPException(422, "실행할 수 있는 입출력 예제가 없습니다.")
+    signed, job_id = _sample_ticket(viewer, problem_id)
+    if sample_runs.throttle(viewer.account_id):
+        raise HTTPException(429, "잠시 후 다시 실행해 주세요.")
+    overrides = spec["language_resource_limits"].get(body.language, {})
+    limits = effective_limits(document["time_limit_ms"], document["memory_limit_mb"], body.language, overrides)
+    target = {
+        "problem_id": str(problem_id), "title": problem["title"],
+        "time_limit_ms": document["time_limit_ms"], "memory_limit_mb": document["memory_limit_mb"],
+        "language_resource_limits": {body.language: limits},
+    }
+    core_judge.request("/jobs", "POST", payload=sample_runs.job(job_id, body.language, body.source_code, target, pairs),
+                       actor_account_id=viewer.account_id, problem_label=(problem_id, problem["title"]))
+    return {"token": signed, "examples": pairs}
+
+
+@router.get("/problems/{problem_id}/sample-runs/{token}")
+def read_sample_run(problem_id: ProblemId, token: str, db: Db, viewer: Member, response: Response):
+    _, job_id = _sample_ticket(viewer, problem_id, token)
+    if db.execute("SELECT 1 FROM publications WHERE id=? AND status='approved'", (problem_id,)).fetchone() is None:
+        raise HTTPException(404, "문제를 찾을 수 없습니다.")
+    path = "/jobs/" + job_id
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return sample_runs.progress(job_id, core_judge.request(path), lambda: core_judge.request(path + "/result"))
+    except LookupError:
+        raise HTTPException(404, "예제 실행 기록을 찾을 수 없습니다.") from None
+
+
+@router.post("/problems/{problem_id}/submissions", status_code=202)
+def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
+    _validate_source(body)
     db.execute("BEGIN IMMEDIATE")
     problem = find_problem(db, problem_id)
     revision = revisions.ensure_current_revision(db, problem_id)

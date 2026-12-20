@@ -308,3 +308,44 @@ def test_group_counts_and_transfer_require_current_owner(client):
     assert client.delete(path + "/members/me", headers=owner).status_code == 204
     assert client.get(counts, headers=owner).json()["mine"] == 0
     assert client.delete(path, headers=member).status_code == 204
+
+
+def test_copy_public_workbook_into_group_and_export_without_moving_source(client):
+    owner, author, member = map(signed_in, ("owner", "author", "member"))
+    gid = client.post(GROUPS, headers=owner, json=group("public")).json()["id"]
+    group_url = f"{GROUPS}/{gid}"
+    assert client.post(group_url + "/join", headers=member).is_success
+    path = group_url + "/workbook-copies"
+    original = workbook(None, "연습 1") | {"problem_ids": ["2", "1"], "description": "순서를 지켜 주세요."}
+    src = client.post(WORKBOOKS, headers=author, json=original).json()
+    data = {"workbook_id": src["id"], "updated_at": src["updated_at"], "direction": "import"}
+    assert client.post(path, json=data).status_code == 401
+    assert client.post(path, json=data, headers=member).status_code == 403
+    assert client.post(path, json=data, headers=author).status_code == 403
+    assert client.post(path, json=data | {"visibility": "public"}, headers=owner).status_code == 422
+    assert client.post(path, json=data | {"updated_at": "stale"}, headers=owner).status_code == 409
+    assert client.post(path, json=data | {"direction": "export"}, headers=owner).status_code == 404
+    clone = client.post(path, json=data, headers=owner).json()
+    assert clone["id"] != src["id"] and clone["group_id"] == gid and not clone["is_public"]
+    assert clone["visibility"] == "private" and clone["description"] == original["description"]
+    assert [str(p["id"]) for p in clone["problems"]] == ["2", "1"]
+    assert client.get(WORKBOOKS + "/" + clone["id"], headers=author).status_code == 404
+    export = {"workbook_id": clone["id"], "updated_at": clone["updated_at"], "direction": "export"}
+    assert client.post(path, json=export, headers=member).status_code == 403
+    assert client.put(group_url + "/members/member/role", json={"role":"admin"}, headers=owner).is_success
+    copy = client.post(path, json=export, headers=member).json()
+    assert copy["id"] not in {src["id"], clone["id"]} and copy["group_id"] is None
+    assert copy["visibility"] == "private" and copy["author_handle"] == "member"
+    assert client.get(WORKBOOKS + "/" + copy["id"], headers=owner).status_code == 404
+    published = client.post(path, json=export | {"visibility":"public"}, headers=owner).json()
+    assert published["is_public"] and published["group_id"] is None
+    assert client.get(WORKBOOKS + "/" + published["id"]).status_code == 200
+    assert client.get(WORKBOOKS + "/" + clone["id"]).status_code == 404
+    assert client.get(group_url, headers=owner).json()["workbook_count"] == 1
+    assert client.put(WORKBOOKS + "/" + src["id"], headers=author, json=original | {"visibility":"private"}).is_success
+    assert client.post(path, json=data, headers=owner).status_code == 404
+    with connect() as db:
+        db.execute("UPDATE publications SET status='rejected' WHERE id=2")
+    assert client.post(path, json=export, headers=owner).status_code == 409
+    with connect() as db:
+        assert db.execute("SELECT count(*) FROM workbooks").fetchone()[0] == 4

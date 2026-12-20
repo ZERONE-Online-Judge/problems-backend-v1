@@ -350,11 +350,54 @@ def list_workbooks(
     return {"items": items, "total": total}
 
 
+class WorkbookCopy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    workbook_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    updated_at: str = Field(min_length=1, max_length=64)
+    direction: Literal["import", "export"]
+    visibility: Visibility = "private"
+
+
+@router.post("/groups/{group_id}/workbook-copies", status_code=201)
+def copy_group_workbook(group_id: groups.GroupId, payload: WorkbookCopy, db: Db, member: Member):
+    # Check both endpoints in the same snapshot as the copy. A workbook made
+    # private after opening the picker must never be imported from cached IDs.
+    db.execute("BEGIN IMMEDIATE")
+    if groups.role_for(db, group_id, member) not in groups.MANAGERS:
+        raise HTTPException(403, detail="그룹장과 관리자만 문제셋을 가져오거나 내보낼 수 있습니다.")
+    source = _visible_workbook(db, payload.workbook_id, member)
+    importing = payload.direction == "import"
+    if importing:
+        if not source["is_public"] or source["group_id"] == group_id:
+            raise HTTPException(409, detail="다른 공개 문제셋을 선택해 주세요.")
+        if payload.visibility != "private":
+            raise HTTPException(422, detail="가져온 문제셋은 그룹 전용으로 저장됩니다.")
+    elif source["group_id"] != group_id:
+        raise HTTPException(404, detail="그룹 문제셋을 찾을 수 없습니다.")
+    if source["updated_at"] != payload.updated_at:
+        raise HTTPException(409, detail="문제셋이 수정되었습니다. 새로고침 후 다시 선택해 주세요.")
+    ids = [str(row[0]) for row in db.execute(
+        "SELECT problem_id FROM workbook_problems WHERE workbook_id = ? ORDER BY position",
+        (payload.workbook_id,),
+    )]
+    if not ids or len(ids) != source["problem_count"]:
+        raise HTTPException(409, detail="공개되지 않은 문제가 있거나 문제셋이 비어 있어 복사할 수 없습니다.")
+    return _insert_workbook(db, member, WorkbookInput(
+        title=source["title"], description=source["description"], problem_ids=ids,
+        visibility=payload.visibility, group_id=group_id if importing else None,
+    ))
+
+
 @router.post("/workbooks", status_code=201)
 def create_workbook(payload: WorkbookInput, db: Db, member: Member):
+    db.execute("BEGIN IMMEDIATE")
+    return _insert_workbook(db, member, payload)
+
+
+def _insert_workbook(db: Connection, member: ProblemsUser, payload: WorkbookInput):
     workbook_id = uuid4().hex
     date = now()
-    db.execute("BEGIN IMMEDIATE")
     if payload.group_id and groups.role_for(db, payload.group_id, member) not in groups.MANAGERS:
         raise HTTPException(403, detail="이 그룹에 문제셋을 추가할 권한이 없습니다.")
     db.execute(

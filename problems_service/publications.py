@@ -45,7 +45,7 @@ SOURCE_NAMES = {language: source_filename(language) for language in ACTIVE_LANGU
 SOURCE_NAMES.update({"python3":"Main.py", "c17":"Main.c", "java17":"Main.java"})
 
 STATEMENT_LANGUAGE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,99}$")
-CatalogSort = Literal["number", "difficulty_asc", "difficulty_desc", "latest", "popular", "most_missed", "attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc", "submissions_desc", "solved_desc", "acceptance_rate_asc", "acceptance_rate_desc"]
+CatalogSort = Literal["number", "number_desc", "difficulty_asc", "difficulty_desc", "latest", "popular", "most_missed", "attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc", "submissions_desc", "solved_desc", "acceptance_rate_asc", "acceptance_rate_desc"]
 PUBLISHED_ORDER = "COALESCE(julianday(p.reviewed_at), julianday(p.requested_at)) DESC, p.id DESC"
 
 
@@ -596,7 +596,7 @@ def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), r
                  tier_join="", level=""):
     eligible = " WHERE p.status = 'approved'" + where
     fields, cte, join, parameters = "p.*", "", "", ()
-    ordering = "p.id ASC" if sort == "number" else PUBLISHED_ORDER
+    ordering = {"number": "p.id ASC", "number_desc": "p.id DESC"}.get(sort, PUBLISHED_ORDER)
     if sort in ("difficulty_asc", "difficulty_desc"):
         direction = "ASC" if sort == "difficulty_asc" else "DESC"
         # Avoid sorting thousands of large statements. Fetch only the selected page.

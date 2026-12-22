@@ -110,6 +110,7 @@ def test_catalog_difficulty_is_global_stable_and_shared_with_random(sharing):
             '$.difficulty', CASE id WHEN 1 THEN '실버 IV' WHEN 3 THEN 'diamond 1' END,
             '$.algorithm_ids',json('["dp"]'))""")
         db.execute("UPDATE publications SET status='pending' WHERE id=7")
+        db.execute("UPDATE publications SET reviewed_at=CASE id WHEN 2 THEN '2026-05-02' ELSE '2026-05-01' END")
     with difficulty.store(write=True) as db:
         db.executemany("INSERT INTO tier_assignments VALUES(?,1,?,?,'모델','',NULL,'now')",
                        [(1,12,1),(2,3,0),(5,12,0),(6,35,1),(7,13,0)])
@@ -118,6 +119,10 @@ def test_catalog_difficulty_is_global_stable_and_shared_with_random(sharing):
         assert result.status_code == 200, result.text
         data = result.json()
         return data["total"], [int(r["id"]) for r in data["items"]]
+    assert page('') == (6,[1,2,3,4,5,6])
+    assert page('sort=number_desc') == (6,[6,5,4,3,2,1])
+    assert page('sort=number_desc&offset=2&limit=2') == (6,[4,3])
+    assert page('sort=latest') == (6,[2,6,5,4,3,1])
     assert page('sort=difficulty_asc') == (6,[2,1,5,3,6,4])
     assert page('sort=difficulty_desc') == (6,[6,3,1,5,2,4])
     assert page('sort=difficulty_desc&limit=2&offset=2') == (6,[1,5])
@@ -125,7 +130,7 @@ def test_catalog_difficulty_is_global_stable_and_shared_with_random(sharing):
     assert page('min_level=25') == (2,[3,6])
     assert page('max_level=3') == (1,[2])
     assert page('min_level=0&max_level=0') == (1,[4])
-    for sort in ('number','latest','popular','most_missed','attempted_asc','acceptance_rate_desc'):
+    for sort in ('number','number_desc','latest','popular','most_missed','attempted_asc','acceptance_rate_desc'):
         count, found = page('min_level=3&max_level=12&sort='+sort)
         assert count==3 and set(found)=={1,2,5}
     finish(create(client,"reader")["id"])

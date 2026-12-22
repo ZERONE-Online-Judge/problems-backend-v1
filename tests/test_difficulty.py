@@ -1,7 +1,10 @@
+from typing import get_args
+
 import pytest
 
 from problems_service import difficulty, difficulty_admin
 from problems_service.db import connect
+from problems_service.publications import CatalogSort
 from problems_service.seed_difficulties import seed
 from test_management import setup, BASE
 from test_revisions import problem
@@ -130,9 +133,11 @@ def test_catalog_difficulty_is_global_stable_and_shared_with_random(sharing):
     assert page('min_level=25') == (2,[3,6])
     assert page('max_level=3') == (1,[2])
     assert page('min_level=0&max_level=0') == (1,[4])
-    for sort in ('number','number_desc','latest','popular','most_missed','attempted_asc','acceptance_rate_desc'):
-        count, found = page('min_level=3&max_level=12&sort='+sort)
-        assert count==3 and set(found)=={1,2,5}
+    for sort in get_args(CatalogSort):
+        query = 'min_level=3&max_level=12&sort=' + sort
+        count, found = page(query)
+        assert count == 3 and set(found) == {1, 2, 5}, sort
+        assert page(query + '&offset=1&limit=1') == (count, found[1:2]), sort
     finish(create(client,"reader")["id"])
     conditions = '?state=solved&min_level=12&max_level=13&q=Test&algorithm=dp'
     assert page(conditions[1:]) == (1,[1])

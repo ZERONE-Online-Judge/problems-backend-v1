@@ -181,3 +181,18 @@ def test_public_catalog_counts_people_separately_and_ranks_only_judged_public_ac
     catalog = client.get("/api/problems", params={"sort": "most_missed", "limit": 1, "offset": 1}).json()
     assert catalog["total"] == 4 and catalog["items"][0]["id"] == "1"
     assert client.get("/api/problems", params={"sort": "popular", "q": "4"}).json()["items"][0]["id"] == "4"
+
+    for order, expected in {
+        "oldest": [4, 10, 2, 1],
+        "least_popular": [10, 4, 2, 1], "popular": [1, 2, 10, 4],
+        "least_missed": [10, 4, 1, 2], "most_missed": [2, 1, 10, 4],
+        "submissions_asc": [4, 10, 2, 1], "submissions_desc": [1, 2, 4, 10],
+        "accepted_asc": [2, 4, 10, 1], "accepted_desc": [1, 2, 4, 10],
+        "solved_asc": [2, 4, 10, 1], "solved_desc": [1, 2, 4, 10],
+        "acceptance_rate_asc": [2, 1, 4, 10], "acceptance_rate_desc": [1, 2, 4, 10],
+        "attempted_asc": [4, 10, 1, 2], "attempted_desc": [1, 2, 4, 10],
+        "solve_rate_asc": [2, 1, 4, 10], "solve_rate_desc": [1, 2, 4, 10],
+    }.items():
+        result = client.get("/api/problems", params={"sort": order})
+        assert result.status_code == 200, result.text
+        assert [int(r["id"]) for r in result.json()["items"]] == expected, order

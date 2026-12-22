@@ -45,8 +45,17 @@ SOURCE_NAMES = {language: source_filename(language) for language in ACTIVE_LANGU
 SOURCE_NAMES.update({"python3":"Main.py", "c17":"Main.c", "java17":"Main.java"})
 
 STATEMENT_LANGUAGE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,99}$")
-CatalogSort = Literal["number", "number_desc", "difficulty_asc", "difficulty_desc", "latest", "popular", "most_missed", "attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc", "submissions_desc", "solved_desc", "acceptance_rate_asc", "acceptance_rate_desc"]
-PUBLISHED_ORDER = "COALESCE(julianday(p.reviewed_at), julianday(p.requested_at)) DESC, p.id DESC"
+CatalogSort = Literal[
+    "number", "number_desc", "difficulty_asc", "difficulty_desc",
+    "oldest", "latest", "least_popular", "popular", "least_missed", "most_missed",
+    "submissions_asc", "submissions_desc", "accepted_asc", "accepted_desc",
+    "solved_asc", "solved_desc", "acceptance_rate_asc", "acceptance_rate_desc",
+    "attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc",
+]
+PUBLISHED_TIME = "COALESCE(julianday(p.reviewed_at), julianday(p.requested_at))"
+PUBLISHED_ORDER = f"{PUBLISHED_TIME} DESC, p.id DESC"
+COUNT_METRICS = {"submissions": "submissions", "accepted": "accepted",
+                 "solved": "solved_count", "attempted": "attempted_count"}
 
 
 class Decision(BaseModel):
@@ -596,7 +605,8 @@ def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), r
                  tier_join="", level=""):
     eligible = " WHERE p.status = 'approved'" + where
     fields, cte, join, parameters = "p.*", "", "", ()
-    ordering = {"number": "p.id ASC", "number_desc": "p.id DESC"}.get(sort, PUBLISHED_ORDER)
+    ordering = {"number": "p.id ASC", "number_desc": "p.id DESC",
+                "oldest": f"{PUBLISHED_TIME} ASC, p.id ASC"}.get(sort, PUBLISHED_ORDER)
     if sort in ("difficulty_asc", "difficulty_desc"):
         direction = "ASC" if sort == "difficulty_asc" else "DESC"
         # Avoid sorting thousands of large statements. Fetch only the selected page.
@@ -607,7 +617,8 @@ def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), r
             )
             SELECT p.* FROM page JOIN publications p ON p.id=page.id
             ORDER BY page.rank_level {direction} NULLS LAST, p.id ASC""", (*arguments, limit, offset)).fetchall()
-    if sort in {"attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc", "submissions_desc", "solved_desc", "acceptance_rate_asc", "acceptance_rate_desc"}:
+    metric, _, direction = sort.rpartition("_")
+    if metric in COUNT_METRICS or metric in {"acceptance_rate", "solve_rate"}:
         # Aggregate before ordering/pagination. These are people, not attempts,
         # and a problem without a judged attempt has no success percentage.
         cte = f"""WITH people AS (
@@ -617,33 +628,32 @@ def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), r
             FROM submissions WHERE status IN {statistics.JUDGED_SQL} GROUP BY problem_id
         )"""
         join = " LEFT JOIN people ON people.problem_id=p.id"
-        direction = "ASC" if sort.endswith("_asc") else "DESC"
-        if sort in {"submissions_desc", "solved_desc"}:
-            column = "submissions" if sort == "submissions_desc" else "solved_count"
-            ordering = f"COALESCE(people.{column},0) DESC, p.id ASC"
-        elif sort.startswith("acceptance_rate_"):
-            ordering = f"1.0 * people.accepted / NULLIF(people.submissions,0) {direction} NULLS LAST, p.id ASC"
-        elif sort.startswith("attempted_"):
-            ordering = f"COALESCE(people.attempted_count,0) {direction}, p.id ASC"
+        direction = "ASC" if direction == "asc" else "DESC"
+        if metric in COUNT_METRICS:
+            ordering = f"COALESCE(people.{COUNT_METRICS[metric]},0) {direction}, p.id ASC"
         else:
-            ordering = ("1.0 * people.solved_count / NULLIF(people.attempted_count,0) "
-                        + direction + " NULLS LAST, p.id ASC")
-    if sort in {"popular", "most_missed"}:
+            fraction = ("people.accepted / NULLIF(people.submissions,0)" if metric == "acceptance_rate"
+                        else "people.solved_count / NULLIF(people.attempted_count,0)")
+            ordering = f"1.0 * {fraction} {direction} NULLS LAST, p.id ASC"
+    if sort in {"least_popular", "popular", "least_missed", "most_missed"}:
+        ascending = sort in {"least_popular", "least_missed"}
+        direction = "ASC" if ascending else "DESC"
         cte, join, parameters = statistics.RECENT, " LEFT JOIN recent AS r ON r.problem_id = p.id", period
         fields += ", " + ", ".join(
             f"COALESCE(r.{metric}, 0) AS {metric}"
             for metric in ("recent_submission_count", "recent_accepted_count", "recent_attempted_count")
         )
         misses = "COALESCE(r.recent_submission_count - r.recent_accepted_count, 0)"
-        if sort == "popular":
+        if sort in {"least_popular", "popular"}:
             if ranked_only:
                 eligible += " AND r.recent_submission_count > 0"
-            ordering = "recent_submission_count DESC, recent_attempted_count DESC, " + ordering
+            ordering = f"recent_submission_count {direction}, recent_attempted_count {direction}, " + ordering
         else:
             if ranked_only:
                 eligible += f" AND {misses} > 0"
+            rate_order = "DESC" if ascending else "ASC"
             ordering = (
-                f"{misses} DESC, 1.0 * r.recent_accepted_count / r.recent_submission_count ASC NULLS LAST, "
+                f"{misses} {direction}, 1.0 * r.recent_accepted_count / r.recent_submission_count {rate_order} NULLS LAST, "
                 + ordering
             )
     rows = db.execute(

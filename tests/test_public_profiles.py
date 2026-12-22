@@ -41,6 +41,10 @@ def test_profile_counts_distinct_public_solves_and_ties(sharing, monkeypatch):
     assert profile("other").json()["rank"]==1
     assert set(data["problems"][0])=={"id","title","difficulty"}
     assert data["problems"][0]["difficulty"]=="골드 III"
+    with connect() as db:
+        db.execute("""UPDATE publications SET document=json_set(document,
+                   '$.difficulty_provisional', json('true')) WHERE id=2""")
+    assert profile(limit=1).json()["problems"][0] == {**data["problems"][0], "difficulty_provisional": True}
     assert [p["id"] for p in data["problems"]+profile(limit=1,offset=1).json()["problems"]]==["2","1"]
     assert profile("previous").json()["rank"] is None
     assert profile("previous").json()["problems"]==[]

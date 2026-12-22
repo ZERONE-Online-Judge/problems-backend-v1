@@ -99,9 +99,17 @@ def test_status_feed_filters_public_rows_and_hides_private_fields(monkeypatch, t
         rated = browser.get(path)
         assert {item["difficulty"] for item in rated.json()["items"]} == {"골드 IV"}
         assert "not-for-feed" not in rated.text
+        assert all("difficulty_provisional" not in item for item in rated.json()["items"])
+        with connect() as db:
+            db.execute("""UPDATE publications SET document=json_set(document,
+                          '$.difficulty_provisional', json('true')) WHERE id=1""")
+        provisional = browser.get(path).json()["items"]
+        assert all(item["difficulty_provisional"] is True and item["difficulty"] == "골드 IV"
+                   for item in provisional)
         with connect() as db:
             db.execute("""UPDATE publications SET document = json_set(document, '$.difficulty', 'invalid') WHERE id = 1""")
-        assert all(item["difficulty"] is None for item in browser.get(path).json()["items"])
+        assert all(item["difficulty"] is None and "difficulty_provisional" not in item
+                   for item in browser.get(path).json()["items"])
         by_id = {item["id"]: item for item in payload["items"]}
         assert by_id[queued]["estimated_start_seconds"] == 8
         # Undispatched local work follows the Core queue instead of losing its

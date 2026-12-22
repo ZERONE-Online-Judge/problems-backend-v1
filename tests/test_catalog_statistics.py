@@ -137,6 +137,19 @@ def test_public_catalog_counts_people_separately_and_ranks_only_judged_public_ac
     assert empty["acceptance_rate"] is None and empty["submission_count"] == 0
     assert empty["languages"] == [] and empty["statement_languages"] == [] and not empty["judging_enabled"]
     assert empty["effective_language_limits"] == {}
+    assert "difficulty_provisional" not in detail
+    with connect() as db:
+        db.execute("""UPDATE publications SET document=json_set(document,
+                   '$.difficulty_provisional', json('true')) WHERE id IN (1, 2)""")
+        db.execute("UPDATE publications SET document=json_set(document,'$.difficulty','골드 III') WHERE id=1")
+    ranked, pending = client.get("/api/problems?limit=2").json()["items"]
+    assert ranked["difficulty"] == "골드 III" and ranked["difficulty_provisional"] is True
+    assert pending["difficulty"] is None and pending["difficulty_provisional"] is True
+    assert client.get("/api/problems/1").json()["difficulty_provisional"] is True
+    with connect() as db:
+        db.execute("""UPDATE publications SET document=json_set(document,
+                   '$.difficulty_provisional', 'true') WHERE id=1""")
+    assert "difficulty_provisional" not in client.get("/api/problems/1").json()
 
     response = client.get("/api/discovery", params={"days": 30, "limit": 2})
     data = response.json()

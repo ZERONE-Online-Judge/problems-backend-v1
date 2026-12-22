@@ -67,7 +67,8 @@ def public_profile(
         SELECT solved, position FROM ranked WHERE account_id=?
     """, (owner,)).fetchone()
     problems = db.execute("""
-        SELECT p.id, p.title, json_extract(p.document, '$.difficulty') AS difficulty
+        SELECT p.id, p.title, json_extract(p.document, '$.difficulty') AS difficulty,
+               json_type(p.document, '$.difficulty_provisional') AS provisional_type
         FROM publications p
         JOIN (
             SELECT problem_id, MIN(created_at) AS solved_at FROM submissions
@@ -87,7 +88,7 @@ def public_profile(
         "rank": stats["position"] if stats else None,
         "problems": [
             {"id": str(row["id"]), "title": row["title"],
-             "difficulty": publications.public_difficulty(row["difficulty"])}
+             **publications.difficulty_fields(row["difficulty"], row["provisional_type"] == "true")}
             for row in problems
         ],
     }

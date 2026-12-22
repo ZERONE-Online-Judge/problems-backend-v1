@@ -332,6 +332,15 @@ def public_difficulty(value):
     return None
 
 
+def difficulty_fields(value, provisional):
+    """Only explicitly provisional public ratings get the clock badge."""
+    grade = public_difficulty(value)
+    fields = {"difficulty": grade}
+    if provisional is True and (value is None or grade is not None):
+        fields["difficulty_provisional"] = True
+    return fields
+
+
 def view(row, *, full=False, review=False, stats=None, progress=None):
     document = json.loads(row["document"])
     spec = json.loads(row["judge_spec"])
@@ -374,7 +383,7 @@ def view(row, *, full=False, review=False, stats=None, progress=None):
         "score_mode": ("ioi" if subtasks else "acm") if isinstance(subtasks, list) else None,
         "source_kind": row["source_kind"] if row["source_kind"] in {"editor", "contest"} else None,
         "published_at": (row["reviewed_at"] or row["requested_at"]) if row["status"] == "approved" else None,
-        "difficulty": public_difficulty(document.get("difficulty")),
+        **difficulty_fields(document.get("difficulty"), document.get("difficulty_provisional")),
         "max_score": submission_sharing.maximum_score(spec),
         "my_status": None, "my_score": None, "my_score_max": None, "has_solved": False,
         **(progress or {}),

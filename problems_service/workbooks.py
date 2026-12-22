@@ -27,6 +27,11 @@ CREATE TABLE IF NOT EXISTS workbooks (
     updated_at TEXT NOT NULL,
     group_id TEXT REFERENCES study_groups(id)
 );
+CREATE TABLE IF NOT EXISTS workbook_steps (
+    step INTEGER PRIMARY KEY CHECK(step > 0),
+    chapter TEXT NOT NULL,
+    workbook_id TEXT NOT NULL UNIQUE REFERENCES workbooks(id) ON DELETE CASCADE
+);
 CREATE INDEX IF NOT EXISTS workbooks_visibility_recent
     ON workbooks(visibility, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS workbooks_author_recent
@@ -248,6 +253,40 @@ def _my_progress(db: Connection, workbook_id: str, viewer: ProblemsUser) -> dict
     }
 
 
+def _steps(db: Connection) -> list[dict]:
+    # Only show public, non-group workbooks with at least one visible problem.
+    rows = db.execute("""
+        SELECT w.id, st.step, st.chapter, w.title, w.description, COUNT(*) AS problem_count
+        FROM workbook_steps st JOIN workbooks w ON w.id = st.workbook_id
+        JOIN workbook_problems wp ON wp.workbook_id = w.id
+        JOIN publications p ON p.id = wp.problem_id AND p.status = 'approved'
+        WHERE w.visibility = 'public' AND w.group_id IS NULL
+        GROUP BY st.step ORDER BY st.step
+    """)
+    return [dict(row) for row in rows]
+
+
+@router.get("/workbook-steps")
+def workbook_steps(db: Db, viewer: Viewer, response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
+    db.execute("BEGIN")
+    items = _steps(db)
+    _attach_progress(db, viewer, items)
+    return {"items": items}
+
+
+def _step_links(db: Connection, workbook_id: str) -> dict:
+    if not db.execute("SELECT 1 FROM workbook_steps WHERE workbook_id = ?", (workbook_id,)).fetchone():
+        return {}
+    items = _steps(db)
+    for index, step in enumerate(items):
+        if step["id"] == workbook_id:
+            return {"step": step["step"],
+                    "previous_step": items[index - 1]["id"] if index else None,
+                    "next_step": items[index + 1]["id"] if index + 1 < len(items) else None}
+    return {}
+
+
 def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
     problems = db.execute(
         """
@@ -265,6 +304,7 @@ def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
     ).fetchone())
     result = {
         **_summary(row, _can_edit(db, row, viewer), row["id"] in favorites),
+        **_step_links(db, row["id"]),
         "has_reported": has_reported, "problems": problem_summaries(db, problems, viewer=viewer),
     }
     if viewer and viewer.handle:
@@ -395,7 +435,7 @@ def create_workbook(payload: WorkbookInput, db: Db, member: Member):
     return _insert_workbook(db, member, payload)
 
 
-def _insert_workbook(db: Connection, member: ProblemsUser, payload: WorkbookInput):
+def insert_workbook_row(db: Connection, member: ProblemsUser, payload: WorkbookInput) -> str:
     workbook_id = uuid4().hex
     date = now()
     if payload.group_id and groups.role_for(db, payload.group_id, member) not in groups.MANAGERS:
@@ -411,6 +451,11 @@ def _insert_workbook(db: Connection, member: ProblemsUser, payload: WorkbookInpu
         ),
     )
     _replace_problems(db, workbook_id, payload.problem_ids)
+    return workbook_id
+
+
+def _insert_workbook(db: Connection, member: ProblemsUser, payload: WorkbookInput):
+    workbook_id = insert_workbook_row(db, member, payload)
     result = _detail(db, _visible_workbook(db, workbook_id, member), member)
     db.commit()
     return result

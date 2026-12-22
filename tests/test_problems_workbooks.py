@@ -188,3 +188,52 @@ def test_workbook_favorites_and_reports_remain_public_and_account_scoped(client)
     assert client.post(reports, headers=OWNER, json={"reason": "비공개 문제셋"}).status_code == 404
     assert client.delete(path, headers=OWNER).status_code == 204
     assert client.get(report_list, headers=reviewer).json()["total"] == 1
+
+
+def test_learning_steps_are_ordered_public_and_personalized(client, monkeypatch):
+    from problems_service.auth import ProblemsUser
+    from problems_service.seed_steps import seed
+
+    monkeypatch.setattr("problems_service.publications.can_judge", lambda *args: True)
+    owner = ProblemsUser(account_id="owner-internal-account-id", handle="owner")
+    records = [dict(chapter="기초", title=f"연습 {i}", description="연습합니다.",
+                    problems=[dict(id=i, title=f"문제 {i}", revision=1)]) for i in (2, 1)]
+    steps = "/api/workbook-steps"
+    assert seed(records, owner)["new"] == 2
+    assert client.get(steps).json()["items"] == []
+    with pytest.raises(ValueError):
+        seed(records + records, owner, True)
+    with pytest.raises(ValueError):
+        seed([dict(records[0], problems=[dict(id=3, title="문제 3", revision=1)]), records[1]], owner, True)
+    assert client.get(WORKBOOKS).json()["total"] == 0
+    assert seed(records, owner, True)["new"] == 2
+    assert seed(records, owner, True)["new"] == 0
+    assert client.get(WORKBOOKS).json()["total"] == 2
+    client.post(WORKBOOKS, headers=OTHER, json=payload(title="01단계 · 연습 2", visibility="public"))
+    init_db()
+    guest = client.get(steps)
+    assert "no-store" in guest.headers["Cache-Control"]
+    one, two = guest.json()["items"]
+    assert one["step"] == 1 and one["chapter"] == "기초" and one["problem_count"] == 1
+    assert two["step"] == 2 and "my_progress" not in one
+    first, last = (WORKBOOKS + "/" + x["id"] for x in (one, two))
+    assert client.get(first).json()["next_step"] == two["id"]
+    assert client.get(last).json()["previous_step"] == one["id"]
+    with connect() as db:
+        for i in range(2):
+            db.execute("""INSERT INTO submissions(id,problem_id,account_id,language,source_code,status,created_at,updated_at)
+                          VALUES(?,2,'other-internal-account-id','cpp17','','accepted','now','now')""", (str(i),))
+    def solved(headers):
+        return [s["my_progress"]["solved_count"] for s in client.get(steps, headers=headers).json()["items"]]
+    assert solved(OTHER) == [1, 0] and solved(OWNER) == [0, 0]
+    assert client.put(first, headers=OWNER, json=payload()).status_code == 200
+    with pytest.raises(ValueError):
+        seed(records, owner, True)
+    assert client.get(steps).json()["items"] == [two]
+    assert client.get(last).json()["previous_step"] is None
+    with connect() as db:
+        db.execute("UPDATE publications SET status='rejected' WHERE id=1")
+    assert client.get(steps).json()["items"] == []
+    assert client.delete(last, headers=OWNER).status_code == 204
+    with connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM workbook_steps").fetchone()[0] == 1

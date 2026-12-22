@@ -97,3 +97,50 @@ def test_report_requires_content_permission(setup):
     assert browser.get(path+"/2").status_code == 404
     access["permissions"] = {"problems.judge.view"}
     assert browser.get(path).status_code == browser.get(path+"/1").status_code == 403
+
+
+def test_catalog_difficulty_is_global_stable_and_shared_with_random(sharing):
+    from test_submission_sharing import another_problem
+    client, _ = sharing
+    difficulty.init_difficulty()
+    for pid in range(2, 8):
+        another_problem(pid)
+    with connect() as db:
+        db.execute("""UPDATE publications SET title='Test '||id,document=json_set(document,
+            '$.difficulty', CASE id WHEN 1 THEN '실버 IV' WHEN 3 THEN 'diamond 1' END,
+            '$.algorithm_ids',json('["dp"]'))""")
+        db.execute("UPDATE publications SET status='pending' WHERE id=7")
+    with difficulty.store(write=True) as db:
+        db.executemany("INSERT INTO tier_assignments VALUES(?,1,?,?,'모델','',NULL,'now')",
+                       [(1,12,1),(2,3,0),(5,12,0),(6,35,1),(7,13,0)])
+    def page(query):
+        result = client.get('/api/problems?'+query,headers=headers('reader'))
+        assert result.status_code == 200, result.text
+        data = result.json()
+        return data["total"], [int(r["id"]) for r in data["items"]]
+    assert page('sort=difficulty_asc') == (6,[2,1,5,3,6,4])
+    assert page('sort=difficulty_desc') == (6,[6,3,1,5,2,4])
+    assert page('sort=difficulty_desc&limit=2&offset=2') == (6,[1,5])
+    assert page('min_level=12&max_level=12&algorithm=dp') == (2,[1,5])
+    assert page('min_level=25') == (2,[3,6])
+    assert page('max_level=3') == (1,[2])
+    assert page('min_level=0&max_level=0') == (1,[4])
+    for sort in ('number','latest','popular','most_missed','attempted_asc','acceptance_rate_desc'):
+        count, found = page('min_level=3&max_level=12&sort='+sort)
+        assert count==3 and set(found)=={1,2,5}
+    finish(create(client,"reader")["id"])
+    conditions = '?state=solved&min_level=12&max_level=13&q=Test&algorithm=dp'
+    assert page(conditions[1:]) == (1,[1])
+    assert client.get('/api/problems/random'+conditions,headers=headers('reader')).json()=={'id':'1'}
+    assert client.get('/api/problems/random?min_level=13&max_level=13').status_code==404
+    assert client.get('/api/problems/random?state=marked').status_code==401
+    for query in ('min_level=-1','max_level=36','min_level=6&max_level=4','min_level=0&max_level=5'):
+        assert client.get('/api/problems?'+query).status_code==422
+
+
+def test_catalog_rank_fallback_without_assignments(sharing):
+    client, _ = sharing
+    with connect() as db:
+        db.execute("""UPDATE publications SET document=json_set(document,'$.difficulty','platinum III')""")
+    assert client.get('/api/problems?sort=difficulty_asc&min_level=18&max_level=18').json()['total']==1
+    assert client.get('/api/problems?max_level=17').json()['total']==0

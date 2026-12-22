@@ -45,7 +45,7 @@ SOURCE_NAMES = {language: source_filename(language) for language in ACTIVE_LANGU
 SOURCE_NAMES.update({"python3":"Main.py", "c17":"Main.c", "java17":"Main.java"})
 
 STATEMENT_LANGUAGE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,99}$")
-CatalogSort = Literal["number", "latest", "popular", "most_missed", "attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc", "submissions_desc", "solved_desc", "acceptance_rate_asc", "acceptance_rate_desc"]
+CatalogSort = Literal["number", "difficulty_asc", "difficulty_desc", "latest", "popular", "most_missed", "attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc", "submissions_desc", "solved_desc", "acceptance_rate_asc", "acceptance_rate_desc"]
 PUBLISHED_ORDER = "COALESCE(julianday(p.reviewed_at), julianday(p.requested_at)) DESC, p.id DESC"
 
 
@@ -542,15 +542,11 @@ def algorithm_options(details: bool = False):
     return [{"id": key, "label": label} for key, label in catalog_algorithms.LABELS.items()]
 
 
-@router.get("/problems")
-def catalog(
-    db: Db, q: Annotated[str, Query(max_length=120)] = "",
-    algorithm: Annotated[str, Query(max_length=800)] = "", algorithm_match: Literal["all", "any"] = "all",
-    limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
-    state: Literal["", "solved", "attempted", "unsolved", "unsubmitted", "marked"] = "",
-    sort: CatalogSort = "number", days: Annotated[int, Query(ge=1, le=365)] = 30,
-    viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None,
-):
+Level = Annotated[int | None, Query(ge=0, le=difficulty.MAX_LEVEL)]
+CatalogState = Literal["", "solved", "attempted", "unsolved", "unsubmitted", "marked"]
+
+
+def _catalog_scope(db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort="number"):
     term = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     where = " AND (p.title LIKE ? ESCAPE '\\' OR CAST(p.id AS TEXT)=?)"
     clause, params = catalog_algorithms.predicate(algorithm, algorithm_match)
@@ -561,16 +557,56 @@ def catalog(
         clause, params = _catalog_state(db, viewer, state)
         where += clause
         arguments += params
-    total = db.execute("SELECT count(*) FROM publications AS p WHERE p.status = 'approved'" + where, arguments).fetchone()[0]
-    rows = catalog_rows(db, sort=sort, period=statistics.window(days), where=where,
-                        arguments=arguments, limit=limit, offset=offset)
+    tier_join, level = "", ""
+    bounded = min_level is not None or max_level is not None
+    if bounded or sort in ("difficulty_asc", "difficulty_desc"):
+        low = min_level if min_level is not None else 1
+        high = max_level if max_level is not None else difficulty.MAX_LEVEL
+        if low > high or (low == 0 and high != 0):
+            raise HTTPException(422, "난이도 범위를 확인해 주세요.")
+        tier_join, level = difficulty.catalog_tiers(db)
+        if high == 0:
+            where += f" AND {level} IS NULL"
+        elif bounded:
+            where += f" AND {level} BETWEEN ? AND ?"
+            arguments += (low, high)
+    return where, arguments, tier_join, level
+
+
+@router.get("/problems")
+def catalog(
+    db: Db, q: Annotated[str, Query(max_length=120)] = "",
+    algorithm: Annotated[str, Query(max_length=800)] = "", algorithm_match: Literal["all", "any"] = "all",
+    limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+    state: CatalogState = "",
+    sort: CatalogSort = "number", days: Annotated[int, Query(ge=1, le=365)] = 30,
+    min_level: Level = None, max_level: Level = None,
+    viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None,
+):
+    where, arguments, tier_join, level = _catalog_scope(
+        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort)
+    total = db.execute("SELECT count(*) FROM publications AS p" + tier_join +
+                       " WHERE p.status = 'approved'" + where, arguments).fetchone()[0]
+    rows = catalog_rows(db, sort=sort, period=statistics.window(days), where=where, arguments=arguments,
+                        limit=limit, offset=offset, tier_join=tier_join, level=level)
     return {"items": summaries(db, rows, viewer=viewer), "total": total}
 
 
-def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), ranked_only=False):
+def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), ranked_only=False,
+                 tier_join="", level=""):
     eligible = " WHERE p.status = 'approved'" + where
     fields, cte, join, parameters = "p.*", "", "", ()
     ordering = "p.id ASC" if sort == "number" else PUBLISHED_ORDER
+    if sort in ("difficulty_asc", "difficulty_desc"):
+        direction = "ASC" if sort == "difficulty_asc" else "DESC"
+        # Avoid sorting thousands of large statements. Fetch only the selected page.
+        return db.execute(f"""
+            WITH page AS MATERIALIZED (
+              SELECT p.id, {level} AS rank_level FROM publications AS p{tier_join}{eligible}
+              ORDER BY rank_level {direction} NULLS LAST, p.id ASC LIMIT ? OFFSET ?
+            )
+            SELECT p.* FROM page JOIN publications p ON p.id=page.id
+            ORDER BY page.rank_level {direction} NULLS LAST, p.id ASC""", (*arguments, limit, offset)).fetchall()
     if sort in {"attempted_asc", "attempted_desc", "solve_rate_asc", "solve_rate_desc", "submissions_desc", "solved_desc", "acceptance_rate_asc", "acceptance_rate_desc"}:
         # Aggregate before ordering/pagination. These are people, not attempts,
         # and a problem without a judged attempt has no success percentage.
@@ -611,7 +647,7 @@ def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), r
                 + ordering
             )
     rows = db.execute(
-        f"{cte} SELECT {fields} FROM publications AS p{join}{eligible} ORDER BY {ordering} LIMIT ? OFFSET ?",
+        f"{cte} SELECT {fields} FROM publications AS p{join}{tier_join}{eligible} ORDER BY {ordering} LIMIT ? OFFSET ?",
         (*parameters, *arguments, limit, offset),
     )
     return rows.fetchall()
@@ -633,13 +669,18 @@ def find_problem(db, problem_id, *, reviewed=False):
 
 @router.get("/problems/random")
 def random_problem(db: Db, algorithm: Annotated[str, Query(max_length=800)] = "",
-                   algorithm_match: Literal["all", "any"] = "all"):
-    where, params = catalog_algorithms.predicate(algorithm, algorithm_match)
+                   algorithm_match: Literal["all", "any"] = "all",
+                   q: Annotated[str, Query(max_length=120)] = "", state: CatalogState = "",
+                   min_level: Level = None, max_level: Level = None,
+                   viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None):
+    where, params, tier_join, _ = _catalog_scope(
+        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level)
     row = db.execute(
-        "SELECT id FROM publications AS p WHERE p.status = 'approved'" + where + " ORDER BY RANDOM() LIMIT 1", params
+        "SELECT p.id FROM publications AS p" + tier_join +
+        " WHERE p.status = 'approved'" + where + " ORDER BY RANDOM() LIMIT 1", params
     ).fetchone()
     if row is None:
-        raise HTTPException(404, detail="공개된 문제가 없습니다.")
+        raise HTTPException(404, detail="검색 조건에 맞는 문제가 없습니다.")
     return {"id": str(row["id"])}
 
 

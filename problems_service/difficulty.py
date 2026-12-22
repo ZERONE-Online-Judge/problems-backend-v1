@@ -83,6 +83,20 @@ def store(write=False):
         raise HTTPException(503, "난이도 저장소에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.") from exc
 
 
+def catalog_tiers(db):
+    """Resolve the same public ranks before filtering, counting and slicing pages."""
+    db.create_function("tier_level", 1, level_of, deterministic=True)
+    fallback = "tier_level(json_extract(p.document,'$.difficulty'))"
+    if not path().is_file():
+        return "", fallback
+    # The database connection is request-scoped. An attached snapshot keeps both
+    # the count and the page on the same assignment set, even during a new import.
+    db.execute("PRAGMA query_only=ON")
+    db.execute("ATTACH DATABASE ? AS ratings", (str(path()),))
+    return (" LEFT JOIN ratings.tier_assignments AS rating ON rating.problem_id=p.id",
+            f"COALESCE(rating.level,{fallback})")
+
+
 def apply_assignments(items, key="id"):
     """Load each page in one query. Never send seed metadata to public clients."""
     if not items or not path().is_file():

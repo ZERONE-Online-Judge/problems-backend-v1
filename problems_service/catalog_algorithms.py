@@ -129,3 +129,17 @@ def predicate(algorithm: str, match: str):
           (p.source_kind || ':' || p.source_id) IN (SELECT value FROM json_each(?))
         END"""
     return sql, (json.dumps(sorted(tags)), len(tags) if match == "all" else 1, json.dumps(sources))
+
+
+def approved_tags(db):
+    """Use the same author override (including an empty array) as predicate()."""
+    fallback = _index()
+    rows = db.execute("""
+        SELECT id, source_kind, source_id,
+               CASE WHEN json_type(document, '$.algorithm_ids') = 'array'
+                    THEN json_extract(document, '$.algorithm_ids') END
+        FROM publications WHERE status='approved'
+    """)
+    for pid, kind, source, tags in rows:
+        labels = json.loads(tags) if tags is not None else fallback.get(f"{kind}:{source}", ())
+        yield pid, (key for key in labels if isinstance(key, str))

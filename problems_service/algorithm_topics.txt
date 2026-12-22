@@ -1,0 +1,78 @@
+# id | title | learning objective | any matching canonical tag
+[기초·구현]
+implementation|구현|문제의 조건을 코드로 옮기고 입출력 형식을 맞춘다.|implementation input_output fast_io ascii unicode units calendar precomputation lookup_table
+simulation|시뮬레이션|규칙에 따라 상태를 한 단계씩 바꾼다.|simulation state_simulation stack_machine interpreter
+sorting|정렬|비교 기준을 세워 순서를 정하고 순위를 구한다.|sorting bubble_sort insertion_sort selection_sort quick_sort merge_sort heap_sort counting_sort radix_sort bucket_sort quickselect median_of_medians inversion_count
+bits|비트 연산과 비트마스킹|정수의 각 비트로 상태와 집합을 표현한다.|bitmask bit_operations bitset submask gray_code
+observation|관찰과 경우 나누기|홀짝성이나 변하지 않는 성질을 찾아 경우를 줄인다.|ad_hoc case_work parity invariant pigeonhole induction contradiction reverse logic boolean_algebra
+construction|구성적 알고리즘|주어진 조건을 만족하는 답을 직접 만든다.|constructive output_only
+interactive|인터랙티브|질문과 응답을 주고받으며 답을 좁혀 간다.|interactive
+
+[탐색·최적화]
+bruteforce|완전 탐색|가능한 답을 빠짐없이 만들어 조건을 검사한다.|bruteforce permutations next_permutation meet_in_the_middle
+backtracking|백트래킹|해가 될 수 없는 선택은 일찍 되돌린다.|backtracking branch_and_bound dancing_links
+divide|재귀와 분할 정복|작은 문제로 나누어 풀고 결과를 합친다.|recursion divide fractal
+greedy|그리디|각 단계에서 어떤 선택이 최적인지 찾는다.|greedy exchange_argument interval_scheduling scheduling
+binary_search|이분 탐색|정렬된 값이나 정답의 범위를 절반씩 줄인다.|binary_search parametric_search parallel_binary_search exponential_search
+prefix_sum|누적 합과 차분 배열|미리 계산한 합으로 구간의 값을 빠르게 구한다.|prefix_sum prefix_xor prefix_2d difference_array
+two_pointers|투 포인터와 슬라이딩 윈도우|두 경계를 움직이며 조건을 만족하는 구간을 찾는다.|two_pointers sliding_window
+sweep|스위핑과 좌표 압축|좌표를 정렬해 필요한 위치에서만 변화를 처리한다.|sweep coordinate_compression offline rectangle_union
+
+[자료 구조]
+structures|자료 구조 종합|조회와 갱신에 알맞은 저장 방식을 고른다.|data_structures array linked_list frequency treap balanced_bst binary_search_tree avl red_black_tree splay_tree implicit_treap order_statistics_tree rope persistent
+hash|해시와 집합·맵|키로 값을 찾고 중복과 등장 횟수를 관리한다.|hash set map ordered_set ordered_map multiset
+stack|스택|마지막에 넣은 값부터 꺼내거나 단조성을 유지한다.|stack monotonic_stack
+queue|큐와 덱|앞뒤에서 값을 넣고 빼며 처리 순서를 관리한다.|queue monotonic_queue circular_queue
+heap|우선순위 큐와 힙|값을 추가하면서 최솟값이나 최댓값을 빠르게 꺼낸다.|heap double_ended_priority_queue sliding_median leftist_heap pairing_heap fibonacci_heap
+dsu|분리 집합|유니온 파인드로 집합을 합치고 연결 여부를 확인한다.|dsu rollback_dsu weighted_dsu dynamic_connectivity
+segment_tree|세그먼트 트리와 구간 질의|구간을 나누어 값의 변경과 구간 질의를 처리한다.|segment_tree lazy_propagation segment_tree_beats dynamic_segment_tree persistent_segment_tree segment_tree_2d merge_sort_tree sparse_table disjoint_sparse_table rmq wavelet_tree mo mo_updates sqrt_decomposition
+fenwick|펜윅 트리|누적 합을 빠르게 조회하고 갱신한다.|fenwick fenwick_2d
+
+[동적 계획법]
+dp|동적 계획법 (DP)|상태와 점화식을 정하고 계산 결과를 재사용한다.|dp memoization tabulation interval_dp grid_dp dag_dp digit_dp probability_dp profile_dp kadane dp_optimization divide_dp knuth cht slope_trick li_chao
+knapsack|배낭 문제|용량이나 비용 한도 안에서 가장 좋은 조합을 찾는다.|knapsack bounded_knapsack unbounded_knapsack subset_sum coin_change
+sequence_dp|부분 수열과 문자열 DP|최장 증가 부분 수열과 최장 공통 부분 수열을 구한다.|lis lcs edit_distance
+tree_dp|트리 DP|자식에서 구한 값을 합쳐 각 정점의 답을 계산한다.|tree_dp rerooting
+bitmask_dp|비트마스크 DP|선택한 원소의 집합을 상태로 삼아 계산한다.|bitmask_dp tsp sos_dp
+
+[그래프·트리]
+graph|그래프 종합|대상 사이의 관계를 정점과 간선으로 표현한다.|graph graph_traversal implicit_graph functional_graph cycle_detection graph_coloring clique independent_set vertex_cover planar_graph dual_graph cactus euler_path hamiltonian_path permutation_cycles steiner_tree
+bfs|너비 우선 탐색 (BFS)|가까운 곳부터 방문해 최소 이동 횟수를 구한다.|bfs multi_source_bfs zero_one_bfs bidirectional_search
+dfs|깊이 우선 탐색 (DFS)|한 경로를 끝까지 탐색한 다음 되돌아간다.|dfs iterative_deepening
+connectivity|연결 요소와 단절점|서로 이어진 영역과 연결을 끊는 지점을 찾는다.|connected_components articulation bridge bcc flood_fill grid_graph block_cut_tree
+bipartite|이분 그래프|인접한 정점이 서로 다른 편이 되도록 나눈다.|bipartite
+topological|위상 정렬|선행 관계를 지키는 처리 순서를 구한다.|topological dag dag_dp
+shortest_path|최단 경로|다익스트라, 벨만 포드, 플로이드 워셜로 거리를 구한다.|shortest_path dijkstra floyd_warshall bellman_ford zero_one_bfs spfa a_star johnson negative_cycle k_shortest difference_constraints
+mst|최소 신장 트리 (MST)|크루스칼이나 프림으로 모든 정점을 최소 비용으로 잇는다.|mst kruskal prim boruvka second_mst kruskal_tree
+tree|트리와 순회|부모와 자식 관계를 활용하고 트리의 지름을 구한다.|tree tree_traversal binary_tree tree_diameter centroid centroid_decomposition dsu_on_tree small_to_large
+tree_query|최소 공통 조상과 트리 질의|LCA와 이진 점프로 조상이나 경로 정보를 찾는다.|lca binary_lifting euler_tour hld virtual_tree link_cut_tree
+scc|강한 연결 요소 (SCC)|방향 그래프에서 서로 도달할 수 있는 정점을 묶는다.|scc tarjan kosaraju two_sat
+matching|매칭|같은 대상을 두 번 쓰지 않고 가능한 한 많은 쌍을 만든다.|matching hungarian hopcroft_karp blossom hall konig
+flow|네트워크 유량|용량 제한이 있는 경로에서 최대 유량과 최소 컷을 구한다.|flow max_flow min_cut dinic ford_fulkerson edmonds_karp push_relabel mcmf circulation
+
+[문자열]
+strings|문자열 처리|문자를 비교하고 바꾸거나 필요한 부분을 추출한다.|strings anagram run_length encoding
+parsing|파싱과 수식 계산|주어진 형식에 맞춰 문자열의 구조와 의미를 해석한다.|parsing regex expression_evaluation prefix_infix context_free compiler
+palindrome|팰린드롬|앞뒤로 읽은 결과가 같은 구간을 찾는다.|palindrome manacher eertree
+pattern|문자열 매칭|KMP나 아호 코라식으로 패턴의 등장 위치를 찾는다.|string_matching kmp rabin_karp rolling_hash aho_corasick z_function wildcard automata
+trie|트라이|같은 접두사를 공유하는 문자열을 트리로 관리한다.|trie binary_trie
+suffix|접미사 배열과 LCP|접미사의 순서와 공통 접두사 길이를 활용한다.|suffix_array suffix_tree suffix_automaton lcp longest_common_substring
+
+[수학·게임]
+math|수학 종합|수의 관계를 식으로 나타내고 정확하게 계산한다.|math arithmetic big_integer fractions floating_point base_conversion logarithm calculus arithmetic_progression geometric_progression quadratic inequality
+number_theory|정수론과 나머지 연산|합동식과 모듈러 역원 등 정수의 성질을 활용한다.|number_theory modular_arithmetic extended_euclid modular_inverse crt diophantine totient fermat euler_theorem wilson mobius multiplicative_function
+gcd|약수와 배수|약수를 세고 최대공약수와 최소공배수를 구한다.|divisors gcd lcm
+primes|소수와 소인수분해|소수를 판별하고 에라토스테네스의 체로 걸러 낸다.|primes prime_factorization sieve linear_sieve segmented_sieve prime_counting
+power|빠른 거듭제곱과 점화식|지수를 절반씩 줄이거나 행렬을 거듭제곱한다.|fast_power matrix_power fibonacci recurrence linear_recurrence kitamasa berlekamp_massey
+combinatorics|조합론|순열과 조합, 포함 배제 원리로 경우의 수를 센다.|combinatorics binomial pascal inclusion_exclusion catalan stirling bell_number derangement partitions partition_dp stars_and_bars burnside polya bijection generating_function lucas
+probability|확률과 기댓값|사건이 일어날 가능성과 결과의 평균을 구한다.|probability conditional_probability bayes linearity_of_expectation markov_chain statistics probability_dp
+linear_algebra|선형대수|행렬을 다루고 가우스 소거법으로 연립방정식을 푼다.|linear_algebra matrix matrix_rank gaussian_elimination determinant xor_basis linear_programming simplex least_squares
+numerical|수치 해석|오차에 유의하며 함수의 근이나 최적값을 근사한다.|numerical ternary_search newton bisection numerical_optimization numerical_integration gradient_descent
+fft|다항식과 합성곱|FFT와 NTT로 다항식의 곱을 빠르게 계산한다.|fft polynomial convolution ntt fwht fwt subset_convolution interpolation formal_power_series
+game|게임 이론|두 사람이 최선을 다할 때 승패와 전략을 구한다.|game nim sprague_grundy minimax alpha_beta strategy_stealing combinatorial_game retrograde
+
+[기하]
+geometry|계산 기하|점과 도형의 위치, 거리, 각도를 계산한다.|geometry distance manhattan circle trigonometry geometry_3d complex_numbers spherical_geometry geometric_transform
+orientation|벡터와 방향 판정|내적과 외적, CCW로 각도와 회전 방향을 판별한다.|vector dot_product ccw polar_sort
+intersection|교차 판정과 다각형|선분의 교차나 다각형의 내부를 판별하고 넓이를 구한다.|line_intersection segment_intersection rectangle_intersection polygon_area point_in_polygon half_plane_intersection polygon_clipping
+convex_hull|볼록 껍질|점들을 감싸는 최소 볼록 다각형과 가장 먼 점 쌍을 찾는다.|convex_hull graham_scan monotone_chain rotating_calipers farthest_pair minkowski_sum

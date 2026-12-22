@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from . import core_judge, revisions, sso, statistics, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
 from .catalog_sources import source_label
-from . import catalog_algorithms, difficulty
+from . import algorithm_topics, catalog_algorithms, difficulty
 from .config import settings
 from .db import connect, get_db, now
 
@@ -526,20 +526,39 @@ def edit_bookmark(problem_id: ProblemId, request: Request, db: Db,
     return result
 
 
+def _attempted(db, viewer):
+    return [r[0] for r in db.execute(
+        "SELECT DISTINCT problem_id FROM submissions WHERE account_id=?", (viewer.account_id,))]
+
+
+def _solved(db, viewer, attempted):
+    # Use the same pinned revision and full-score rules as the visible badges.
+    solved = set()
+    for i in range(0, len(attempted), 300):
+        progress = submission_sharing.personal_progress(db, attempted[i:i+300], viewer)
+        solved.update(pid for pid, item in progress.items() if item["has_solved"])
+    return solved
+
+
+@router.get("/algorithm-topics")
+def topic_overview(db: Db, response: Response,
+                   viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None):
+    response.headers["Cache-Control"] = "private, no-store"
+    db.execute("BEGIN")
+    solved = _solved(db, viewer, _attempted(db, viewer)) if viewer and viewer.handle else None
+    return algorithm_topics.summary(db, solved)
+
+
 def _catalog_state(db, viewer, state):
     if viewer is None:
         raise HTTPException(401, detail="로그인이 필요합니다.")
     if state == "marked":
         return " AND p.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))", (json.dumps(_bookmarks(db, viewer)),)
-    attempted = [r[0] for r in db.execute(
-        "SELECT DISTINCT problem_id FROM submissions WHERE account_id=?", (viewer.account_id,))]
+    attempted = _attempted(db, viewer)
     if state == "unsubmitted":
         return " AND p.id NOT IN (SELECT value FROM json_each(?))", (json.dumps(attempted),)
-    # Use the same pinned revision and full-score rules as the visible badges.
-    matches = []
-    for i in range(0, len(attempted), 300):
-        progress = submission_sharing.personal_progress(db, attempted[i:i+300], viewer)
-        matches.extend(pid for pid, item in progress.items() if item["has_solved"] == (state != "attempted"))
+    solved = _solved(db, viewer, attempted)
+    matches = [pid for pid in attempted if (pid in solved) == (state != "attempted")]
     operator = "NOT IN" if state == "unsolved" else "IN"
     return f" AND p.id {operator} (SELECT value FROM json_each(?))", (json.dumps(matches),)
 
@@ -552,15 +571,21 @@ def algorithm_options(details: bool = False):
 
 
 Level = Annotated[int | None, Query(ge=0, le=difficulty.MAX_LEVEL)]
+Topic = Annotated[str, Query(max_length=64)]
 CatalogState = Literal["", "solved", "attempted", "unsolved", "unsubmitted", "marked"]
 
 
-def _catalog_scope(db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort="number"):
+def _catalog_scope(db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort="number", topic=""):
     term = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     where = " AND (p.title LIKE ? ESCAPE '\\' OR CAST(p.id AS TEXT)=?)"
     clause, params = catalog_algorithms.predicate(algorithm, algorithm_match)
     where += clause
     arguments = (term, q.strip(), *params)
+    if topic:
+        # A topic is a union of tags. Additional filters narrow that union.
+        clause, params = catalog_algorithms.predicate(",".join(algorithm_topics.get(topic)["tags"]), "any")
+        where += clause
+        arguments += params
     db.execute("BEGIN")
     if state:
         clause, params = _catalog_state(db, viewer, state)
@@ -589,16 +614,19 @@ def catalog(
     limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
     state: CatalogState = "",
     sort: CatalogSort = "number", days: Annotated[int, Query(ge=1, le=365)] = 30,
-    min_level: Level = None, max_level: Level = None,
+    min_level: Level = None, max_level: Level = None, topic: Topic = "",
     viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None,
 ):
     where, arguments, tier_join, level = _catalog_scope(
-        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort)
+        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort, topic)
     total = db.execute("SELECT count(*) FROM publications AS p" + tier_join +
                        " WHERE p.status = 'approved'" + where, arguments).fetchone()[0]
     rows = catalog_rows(db, sort=sort, period=statistics.window(days), where=where, arguments=arguments,
                         limit=limit, offset=offset, tier_join=tier_join, level=level)
-    return {"items": summaries(db, rows, viewer=viewer), "total": total}
+    result = {"items": summaries(db, rows, viewer=viewer), "total": total}
+    if topic:
+        result["topic_title"] = algorithm_topics.get(topic)["title"]
+    return result
 
 
 def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), ranked_only=False,
@@ -681,10 +709,10 @@ def find_problem(db, problem_id, *, reviewed=False):
 def random_problem(db: Db, algorithm: Annotated[str, Query(max_length=800)] = "",
                    algorithm_match: Literal["all", "any"] = "all",
                    q: Annotated[str, Query(max_length=120)] = "", state: CatalogState = "",
-                   min_level: Level = None, max_level: Level = None,
+                   min_level: Level = None, max_level: Level = None, topic: Topic = "",
                    viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None):
     where, params, tier_join, _ = _catalog_scope(
-        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level)
+        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, topic=topic)
     row = db.execute(
         "SELECT p.id FROM publications AS p" + tier_join +
         " WHERE p.status = 'approved'" + where + " ORDER BY RANDOM() LIMIT 1", params

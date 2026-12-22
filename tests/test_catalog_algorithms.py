@@ -60,3 +60,65 @@ def test_catalog_aliases_are_unambiguous_and_resolve_to_a_stable_id():
             assert canonical_ids([name]) == [choice["id"]]
     assert canonical_ids(["ＤＰ", "동적 계획법", "동적계획법", "Dynamic-Programming"]) == ["dp"]
     assert canonical_ids(["", {"invalid": 1}, None, "알 수 없는 분류"]) == []
+
+
+def test_topic_totals_follow_the_catalog_with_duplicate_tags_overrides_and_private_progress(monkeypatch, tmp_path):
+    from problems_service.auth import ProblemsUser, optional_problems_user
+    from problems_service.algorithm_topics import TOPICS
+    assert len({topic['section'] for topic in TOPICS.values()}) == 8
+    assert len(TOPICS) >= 50
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings, "core_judge_api_url", None)
+    init_db()
+    (tmp_path / 'catalog-algorithms.json').write_text(json.dumps({
+        'editor:1': ['shortest_path', 'dijkstra', 'graph'], 'editor:2': ['strings'],
+        'editor:3': ['shortest_path'], 'editor:4': ['graph'], 'editor:5': ['graph'],
+    }))
+    with connect() as db:
+        for pid, status, tags in [(1, 'approved', None), (2, 'approved', ['dijkstra', 'bellman_ford']),
+                                  (3, 'pending', None), (4, 'approved', []), (5, 'rejected', None)]:
+            doc = {'time_limit_ms': 1000, 'memory_limit_mb': 128}
+            if tags is not None:
+                doc['algorithm_ids'] = tags
+            db.execute("""INSERT INTO publications(id,source_kind,source_id,source_revision,digest,author_id,
+                          author_name,title,document,judge_spec,status,requested_at)
+                          VALUES (?,'editor',?,1,'abc','a','author',?,?,'{}',?,'now')""",
+                       (pid, str(pid), f'문제 {pid}', json.dumps(doc), status))
+        for pid, score in [(1, 15), (2, 14)]:
+            revision = db.execute("""INSERT INTO problem_revisions
+                (problem_id,number,digest,asset_digest,document_digest,title,document,judge_spec,actor,reason,source,created_at)
+                VALUES(?,2,'d','a','t','제목','{}',?,'admin','test','editor','now')""",
+                (pid, json.dumps({"subtasks": [{"points": 8}, {"points": 7}]}))).lastrowid
+            for attempt in range(2):
+                db.execute("""INSERT INTO submissions(id,problem_id,account_id,language,source_code,status,created_at,
+                              updated_at,score,problem_revision_id)
+                              VALUES(?,?,'solver','cpp17','','wrong_answer','now','now',?,?)""",
+                           (f'{pid}-{attempt}', pid, score, revision))
+
+    client = TestClient(app)
+    def topics():
+        res = client.get('/api/algorithm-topics')
+        assert res.status_code == 200 and 'no-store' in res.headers['cache-control']
+        return {t['id']: t for t in res.json()['items']}
+
+    visible = topics()
+    assert {k: t['problem_count'] for k, t in visible.items()} == {'graph': 1, 'shortest_path': 2}
+    assert 'solved_count' not in visible['graph'] and '다익스트라' in visible['shortest_path']['keywords']
+    base = '/api/problems?topic=shortest_path'
+    result = client.get(base + '&sort=difficulty_asc').json()
+    assert result['total'] == 2 and result['topic_title'] == '최단 경로'
+    assert all('algorithms' not in row for row in result['items'])
+    assert client.get(base + '&algorithm=graph').json()['total'] == 1
+    assert client.get('/api/problems/random?topic=shortest_path&algorithm=graph').json()['id'] == '1'
+    for route in ['/api/problems', '/api/problems/random']:
+        assert client.get(route + '?topic=invalid').status_code == 422
+    monkeypatch.setitem(app.dependency_overrides, optional_problems_user,
+                        lambda: ProblemsUser(account_id='solver', handle='solver'))
+    assert topics()['shortest_path']['solved_count'] == 1
+    assert client.get(base + '&state=unsolved').json()['items'][0]['id'] == '2'
+    monkeypatch.setitem(app.dependency_overrides, optional_problems_user,
+                        lambda: ProblemsUser(account_id='other', handle='other'))
+    assert topics()['shortest_path']['solved_count'] == 0
+    with connect() as db:
+        db.execute("UPDATE publications SET status='rejected' WHERE id=1")
+    assert set(topics()) == {'shortest_path'}

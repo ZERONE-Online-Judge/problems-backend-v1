@@ -34,6 +34,7 @@ async def background():
     from . import management, rejudging, submissions
     from .db import init_db
     from .workspace import init_workspace
+    from .difficulty import init_difficulty
     from .temporary_workspaces import recover
 
     settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -45,6 +46,7 @@ async def background():
             raise RuntimeError("A Problems dispatcher is already running") from exc
         await asyncio.to_thread(init_db)
         await asyncio.to_thread(init_workspace)
+        await asyncio.to_thread(init_difficulty)
         await asyncio.to_thread(recover)
         stop = asyncio.Event()
         tasks = [asyncio.create_task(dispatch(stop)) for dispatch in

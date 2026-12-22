@@ -5,7 +5,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 
-from . import publications, sso, statistics, submission_sharing, workbooks
+from . import difficulty, publications, sso, statistics, submission_sharing, workbooks
 from .auth import ProblemsUser, optional_problems_user
 from .db import get_db
 
@@ -29,7 +29,7 @@ def discover(
     ids = sorted({row["id"] for rows in problems.values() for row in rows})
     stats = statistics.problem_statistics(db, ids)
     progress = submission_sharing.personal_progress(db, ids, viewer)
-    return {
+    result = {
         "window_days": days,
         "window_start": period[0],
         "window_end": period[1],
@@ -39,6 +39,8 @@ def discover(
         },
         "popular_workbooks": workbooks.popular_public(db, period, limit),
     }
+    difficulty.apply_assignments([item for key in problems for item in result[key]])
+    return result
 
 
 @router.get("/public/profiles/{handle}")
@@ -86,9 +88,9 @@ def public_profile(
         "service_admin": bool(account.get("is_service_master") or account.get("can_access_admin")),
         "solved_count": stats["solved"] if stats else 0,
         "rank": stats["position"] if stats else None,
-        "problems": [
+        "problems": difficulty.apply_assignments([
             {"id": str(row["id"]), "title": row["title"],
              **publications.difficulty_fields(row["difficulty"], row["provisional_type"] == "true")}
             for row in problems
-        ],
+        ]),
     }

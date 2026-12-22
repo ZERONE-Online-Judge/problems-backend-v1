@@ -19,7 +19,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
-from . import core_judge, judge_batches, judge_status, revisions, submission_sharing, upstream
+from . import difficulty, core_judge, judge_batches, judge_status, revisions, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
 from .db import connect, get_db, now
 from .publications import SOURCE_NAMES, ProblemId, can_judge, difficulty_fields, find_problem, programming_languages
@@ -346,6 +346,7 @@ def public_submissions(
         if item["score"] is not None:
             item["max_score"] = submission_sharing.submission_maximum(row)
         items.append(item)
+    difficulty.apply_assignments(items, "problem_id")
     estimate_rows(db,rows,items,queue)
     response.headers["Cache-Control"] = "no-store"
     return {

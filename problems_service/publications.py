@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from . import core_judge, revisions, sso, statistics, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
 from .catalog_sources import source_label
-from . import catalog_algorithms
+from . import catalog_algorithms, difficulty
 from .config import settings
 from .db import connect, get_db, now
 
@@ -621,7 +621,7 @@ def summaries(db, rows, *, viewer=None):
     ids = [row["id"] for row in rows]
     counts = statistics.problem_statistics(db, ids)
     progress = submission_sharing.personal_progress(db, ids, viewer)
-    return [view(row, stats=counts.get(row["id"]), progress=progress.get(row["id"])) for row in rows]
+    return difficulty.apply_assignments([view(row, stats=counts.get(row["id"]), progress=progress.get(row["id"])) for row in rows])
 
 
 def find_problem(db, problem_id, *, reviewed=False):
@@ -651,7 +651,31 @@ def detail(problem_id: ProblemId, db: Db,
     counts = statistics.problem_statistics(db, [problem_id])
     problem = view(row, full=True, stats=counts.get(problem_id),
                    progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id))
+    difficulty.add_detail(db, row, problem, viewer)
     return problem | statistics.result_distribution(db, problem_id, scored=problem["score_mode"] == "ioi")
+
+
+class DifficultyVote(BaseModel):
+    model_config = {"extra": "forbid", "strict": True}
+    action: Literal["rate", "skip", "withdraw"]
+    version: int = Field(ge=0)
+    revision: int = Field(ge=1)
+    baseline: int | None = Field(ge=1, le=difficulty.MAX_LEVEL)
+    target: int | None = Field(default=None, ge=1, le=difficulty.MAX_LEVEL)
+
+
+@router.put("/problems/{problem_id}/difficulty-vote")
+def submit_difficulty(problem_id: ProblemId, body: DifficultyVote, db: Db,
+                      viewer: Annotated[ProblemsUser, Depends(require_problems_user)]):
+    if (body.action == "rate") != (body.target is not None):
+        raise HTTPException(422, "평가할 티어를 확인해 주세요.")
+    db.execute("BEGIN")
+    row = find_problem(db, problem_id)
+    if not difficulty.eligible(row, viewer):
+        raise HTTPException(403, "출제자와 심사자는 해당 문제를 평가할 수 없습니다.")
+    if not submission_sharing.personal_progress(db, [problem_id], viewer)[problem_id]["has_solved"]:
+        raise HTTPException(403, "해결한 문제만 평가할 수 있습니다.")
+    return difficulty.save(row, viewer, body)
 
 
 @router.get("/problems/{problem_id}/records")

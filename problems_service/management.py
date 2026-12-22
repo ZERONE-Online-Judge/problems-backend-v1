@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import core_admin, core_judge, publications, rejudging, revisions
+from . import core_admin, core_judge, difficulty_admin, publications, rejudging, revisions
 from .admin_access import AdminActor, require
 from .config import settings
 from .db import connect, now
@@ -125,6 +125,21 @@ def lookup(db: Db, actor: Summary, q: str = Query(default="", max_length=200),
         return {"data": summary(publications.find_problem(db, problem_id))}
     rows = db.execute("SELECT * FROM publications WHERE status='approved' AND (CAST(id AS TEXT)=? OR title=?) LIMIT 20", (q,q)).fetchall()
     return {"data": {"items": [summary(row) for row in rows]}}
+
+
+@router.get("/difficulty")
+def difficulty_report(db: Db, actor: Content, q: str = Query(default="", max_length=200),
+                      state: Literal["all","confirmed","provisional","unrated"] = "all",
+                      response: Literal["all","rated","none"] = "all",
+                      order: Literal["id","votes","recent"] = "id",
+                      limit: int = Query(default=30, ge=1, le=100), offset: int = Query(default=0, ge=0)):
+    return {"data": difficulty_admin.listing(db, q, state, response, order, limit, offset)}
+
+
+@router.get("/difficulty/{problem_id}")
+def difficulty_detail(problem_id: Pid, db: Db, actor: Content,
+                      limit: int = Query(default=20, ge=1, le=100), offset: int = Query(default=0, ge=0)):
+    return {"data": difficulty_admin.detail(db, problem_id, limit, offset)}
 
 
 @router.get("/{problem_id}")

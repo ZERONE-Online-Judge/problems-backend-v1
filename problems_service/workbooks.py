@@ -1,5 +1,6 @@
 """User-curated collections of approved Problems publications."""
 
+from collections import Counter
 from sqlite3 import Connection, Row
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -8,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from .operator_badges import badge
-from . import groups, statistics
+from . import groups, statistics, submission_sharing
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
 from .db import get_db, now
 from .publications import summaries as problem_summaries
@@ -187,13 +188,21 @@ def _attach_progress(db, viewer, items):
     for start in range(0, len(items), 500):
         batch = items[start:start + 500]
         placeholders = ",".join("?" for _ in batch)
-        counts = dict(db.execute(f"""
-            SELECT wp.workbook_id,COUNT(DISTINCT wp.problem_id)
+        rows = db.execute(f"""
+            SELECT wp.workbook_id,wp.problem_id,MAX(s.status='accepted') AS has_ac
             FROM workbook_problems wp
             JOIN publications p ON p.id=wp.problem_id AND p.status='approved'
-            JOIN submissions s ON s.problem_id=wp.problem_id AND s.account_id=? AND s.status='accepted'
-            WHERE wp.workbook_id IN ({placeholders}) GROUP BY wp.workbook_id
-        """, (viewer.account_id, *(item["id"] for item in batch))))
+            JOIN submissions s ON s.problem_id=wp.problem_id AND s.account_id=?
+            WHERE wp.workbook_id IN ({placeholders}) AND (s.status='accepted' OR s.score IS NOT NULL)
+            GROUP BY wp.workbook_id,wp.problem_id
+        """, (viewer.account_id, *(item["id"] for item in batch))).fetchall()
+        # A full score on an earlier revision also counts, using that revision's maximum.
+        scored = sorted({row["problem_id"] for row in rows if not row["has_ac"]})
+        full_scores = set()
+        for offset in range(0, len(scored), 500):
+            progress = submission_sharing.personal_progress(db, scored[offset:offset + 500], viewer)
+            full_scores.update(pid for pid, state in progress.items() if state["has_solved"])
+        counts = Counter(row["workbook_id"] for row in rows if row["has_ac"] or row["problem_id"] in full_scores)
         for item in batch:
             item["my_progress"] = {"solved_count": counts.get(item["id"], 0)}
 
@@ -233,10 +242,10 @@ def _editable_workbook(db: Connection, workbook_id: str, member: ProblemsUser) -
     return row
 
 
-def _my_progress(db: Connection, workbook_id: str, viewer: ProblemsUser) -> dict:
+def _my_progress(db: Connection, workbook_id: str, viewer: ProblemsUser, problems: list[dict]) -> dict:
     rows = db.execute(
         f"""
-        SELECT wp.problem_id, MAX(s.status = 'accepted') AS solved
+        SELECT wp.problem_id
         FROM workbook_problems AS wp
         JOIN publications AS p ON p.id = wp.problem_id AND p.status = 'approved'
         JOIN submissions AS s ON s.problem_id = wp.problem_id AND s.account_id = ?
@@ -246,7 +255,7 @@ def _my_progress(db: Connection, workbook_id: str, viewer: ProblemsUser) -> dict
         (viewer.account_id, workbook_id),
     ).fetchall()
     attempted = [str(row["problem_id"]) for row in rows]
-    solved = [str(row["problem_id"]) for row in rows if row["solved"]]
+    solved = [problem["id"] for problem in problems if problem["has_solved"]]
     return {
         "attempted_count": len(attempted), "solved_count": len(solved),
         "problem_ids_attempted": attempted, "problem_ids_solved": solved,
@@ -308,7 +317,7 @@ def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
         "has_reported": has_reported, "problems": problem_summaries(db, problems, viewer=viewer),
     }
     if viewer and viewer.handle:
-        result["my_progress"] = _my_progress(db, row["id"], viewer)
+        result["my_progress"] = _my_progress(db, row["id"], viewer, result["problems"])
     return result
 
 

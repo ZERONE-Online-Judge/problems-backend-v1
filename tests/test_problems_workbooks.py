@@ -237,3 +237,21 @@ def test_learning_steps_are_ordered_public_and_personalized(client, monkeypatch)
     assert client.delete(last, headers=OWNER).status_code == 204
     with connect() as db:
         assert db.execute("SELECT COUNT(*) FROM workbook_steps").fetchone()[0] == 1
+
+
+def test_step_counts_full_scores_against_the_submitted_revision(client):
+    book = client.post(WORKBOOKS, headers=OWNER, json=payload(visibility="public")).json()
+    with connect() as db:
+        db.execute("INSERT INTO workbook_steps VALUES(1,'기초',?)", (book["id"],))
+        for pid, score in [(1, 15), (2, 14)]:
+            revision = db.execute("""INSERT INTO problem_revisions
+                (problem_id,number,digest,asset_digest,document_digest,title,document,judge_spec,actor,reason,source,created_at)
+                VALUES(?,2,'d','a','t','제목','{}',?,'admin','test','editor','now')""",
+                (pid, json.dumps({"subtasks": [{"points": 8}, {"points": 7}]}))).lastrowid
+            db.execute("""INSERT INTO submissions(id,problem_id,account_id,language,source_code,status,created_at,
+                          updated_at,score,problem_revision_id)
+                          VALUES(?,?,'other-internal-account-id','cpp17','','wrong_answer','now','now',?,?)""",
+                       (str(pid), pid, score, revision))
+    for path in ('/api/workbook-steps', WORKBOOKS):
+        assert client.get(path, headers=OTHER).json()['items'][0]['my_progress']['solved_count'] == 1
+    assert client.get(WORKBOOKS + '/' + book['id'], headers=OTHER).json()['my_progress']['problem_ids_solved'] == ['1']

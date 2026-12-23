@@ -97,7 +97,8 @@ def personal_progress(db, problem_ids, viewer):
             MAX(s.status='accepted') AS has_ac,
             SUM(s.status NOT IN {active_sql}) AS completed,
             MAX(s.score) FILTER (WHERE s.status IN {statistics.JUDGED_SQL}) AS best_score,
-            CASE WHEN r.id IS NOT NULL THEN r.judge_spec ELSE '{{}}' END AS pinned_judge_spec
+            CASE WHEN r.id IS NOT NULL AND MAX(s.score) FILTER (WHERE s.status IN {statistics.JUDGED_SQL}) IS NOT NULL
+                 THEN r.judge_spec ELSE '{{}}' END AS pinned_judge_spec
         FROM submissions AS s JOIN publications AS p ON p.id=s.problem_id
         LEFT JOIN problem_revisions AS r ON r.id=s.problem_revision_id AND r.problem_id=s.problem_id
         WHERE s.account_id=? AND s.problem_id IN ({placeholders})

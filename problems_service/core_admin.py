@@ -121,11 +121,13 @@ def reviews(
     limit: Annotated[int, Query(ge=1, le=30)] = 15,
     offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
 ):
+    db.execute("BEGIN")
     rows = db.execute(
-        "SELECT * FROM publications WHERE status=? ORDER BY id DESC LIMIT ? OFFSET ?", (status, limit, offset)
+        f"""SELECT {publications.SUMMARY_COLUMNS}, p.source_revision,p.review_note
+            FROM publications p WHERE status=? ORDER BY id DESC LIMIT ? OFFSET ?""", (status, limit, offset)
     ).fetchall()
     total = db.execute("SELECT count(*) FROM publications WHERE status=?", (status,)).fetchone()[0]
-    return {"data": {"items": [publications.view(row, review=True) for row in rows], "total": total}}
+    return {"data": {"items": publications.page_views(db, rows, review=True), "total": total}}
 
 
 @router.get("/reviews/{problem_id}")

@@ -83,6 +83,10 @@ def can_request(row, author, access, source_id=None, db=None):
     ).fetchone())
 
 
+REQUEST_FIELDS = """id,problem_id,title,source_problem_id,source_revision,base_revision,status,
+                    created_at,reviewed_at,review_note,author_id,author_name"""
+
+
 def request_view(row):
     return {
         "id": row["id"], "request_kind": "update", "target_problem_id": str(row["problem_id"]),
@@ -99,10 +103,11 @@ def target_rows(db, author, access, source_id):
     linked = {row[0] for row in db.execute(
         "SELECT DISTINCT problem_id FROM problem_update_requests WHERE source_problem_id=? AND status='approved'", (source_id,),
     )}
+    fields = "id,title,revision_number,source_kind,source_id"
     if UPDATE_SCOPE.intersection(access.get("permissions", [])):
-        rows = db.execute("SELECT * FROM publications WHERE status='approved' ORDER BY id DESC LIMIT 200")
+        rows = db.execute(f"SELECT {fields} FROM publications WHERE status='approved' ORDER BY id DESC LIMIT 200")
     else:
-        rows = db.execute("""SELECT * FROM publications WHERE status='approved' AND
+        rows = db.execute(f"""SELECT {fields} FROM publications WHERE status='approved' AND
                           (author_id=? OR (source_kind='editor' AND source_id=?) OR id IN
                            (SELECT problem_id FROM problem_update_requests WHERE source_problem_id=? AND status='approved'))
                           ORDER BY id DESC LIMIT 200""", (author["account_id"], source_id, source_id))
@@ -124,7 +129,7 @@ def author_requests(source_problem_id: publications.SourceId, auth=Depends(publi
     access = author_access(author)
     with connect() as db:
         rows = db.execute(
-            "SELECT * FROM problem_update_requests WHERE source_problem_id=? AND author_id=? ORDER BY created_at DESC LIMIT 100",
+            f"SELECT {REQUEST_FIELDS} FROM problem_update_requests WHERE source_problem_id=? AND author_id=? ORDER BY created_at DESC LIMIT 100",
             (source_problem_id, author["account_id"]),
         ).fetchall()
         return {"data": {"requests": [request_view(row) for row in rows],
@@ -268,7 +273,7 @@ def management_access(viewer: Annotated[ProblemsUser, Depends(require_problems_u
 
 @router.get("/me/publication-updates")
 def my_updates(db: Db, viewer: Annotated[ProblemsUser, Depends(require_problems_user)]):
-    rows = db.execute("SELECT * FROM problem_update_requests WHERE author_id=? ORDER BY created_at DESC LIMIT 100",
+    rows = db.execute(f"SELECT {REQUEST_FIELDS} FROM problem_update_requests WHERE author_id=? ORDER BY created_at DESC LIMIT 100",
                       (viewer.account_id,)).fetchall()
     return {"items": [request_view(row) for row in rows]}
 
@@ -362,7 +367,7 @@ def review_list(
     if problem_id is not None:
         condition += " AND problem_id=?"
         values.append(problem_id)
-    rows = db.execute("SELECT * FROM problem_update_requests WHERE " + condition + " ORDER BY created_at DESC LIMIT ? OFFSET ?",
+    rows = db.execute(f"SELECT {REQUEST_FIELDS} FROM problem_update_requests WHERE " + condition + " ORDER BY created_at DESC LIMIT ? OFFSET ?",
                       (*values, limit, offset)).fetchall()
     return {"data": {"items": [request_view(row) for row in rows],
                      "total": db.execute("SELECT count(*) FROM problem_update_requests WHERE " + condition, values).fetchone()[0]}}

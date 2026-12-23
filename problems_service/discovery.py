@@ -34,7 +34,7 @@ def discover(
         "window_start": period[0],
         "window_end": period[1],
         **{
-            key: [publications.view(row, stats=stats.get(row["id"]), progress=progress.get(row["id"])) for row in rows]
+            key: publications.page_views(db, rows, stats=stats, progress=progress)
             for key, rows in problems.items()
         },
         "popular_workbooks": workbooks.popular_public(db, period, limit),

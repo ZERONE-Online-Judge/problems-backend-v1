@@ -1,5 +1,7 @@
 from .operator_badges import marked_row
 from .temporary_workspaces import directory as temporary_directory
+from collections import OrderedDict
+from dataclasses import dataclass
 import base64
 import hashlib
 import hmac
@@ -119,7 +121,7 @@ def my_publications(
     scope = "WHERE source_kind = 'editor' AND author_id = ?"
     total = db.execute("SELECT count(*) FROM publications " + scope, (viewer.account_id,)).fetchone()[0]
     rows = db.execute(
-        "SELECT * FROM publications " + scope + " ORDER BY id DESC LIMIT ? OFFSET ?",
+        "SELECT id,source_id,source_revision,title,status,requested_at,review_note FROM publications " + scope + " ORDER BY id DESC LIMIT ? OFFSET ?",
         (viewer.account_id, limit, offset),
     ).fetchall()
     return {
@@ -320,14 +322,20 @@ def configured_judge():
 
 
 def can_judge(row, spec, languages):
-    if row["status"] != "approved" or not languages or not configured_judge():
-        return False
+    return _judge_available(row, _has_judge_inputs(spec), languages)
+
+
+def _judge_available(row, ready, languages):
+    return (row["status"] == "approved" and bool(languages) and ready and configured_judge()
+            and archive_path(row["digest"]).is_file())
+
+
+def _has_judge_inputs(spec):
     cases, resources = spec.get("testcases"), spec.get("resources")
     return (
         isinstance(cases, list) and bool(cases) and isinstance(resources, list)
         and isinstance(spec.get("subtasks"), list) and isinstance(spec.get("language_resource_limits"), dict)
         and any(isinstance(item, dict) and item.get("role") == "checker" for item in resources)
-        and archive_path(row["digest"]).is_file()
     )
 
 
@@ -350,22 +358,26 @@ def difficulty_fields(value, provisional):
     return fields
 
 
-def view(row, *, full=False, review=False, stats=None, progress=None):
-    document = json.loads(row["document"])
-    spec = json.loads(row["judge_spec"])
-    media = document.get("assets", {})
-    id = str(row["id"])
-
-    def rewrite(text):
-        return ASSET.sub(lambda m: asset_url(row, m[1], review) if m[1] in media else m[0], text)
-
-    languages = programming_languages(document)
-    default_language = document.get("default_language")
+def _translations(document):
     translations = document.get("translations")
-    translations = {
+    return {
         language: item for language, item in translations.items()
         if STATEMENT_LANGUAGE.fullmatch(language) and isinstance(item, dict)
     } if isinstance(translations, dict) else {}
+
+
+@dataclass(frozen=True)
+class SummaryFields:
+    public: dict
+    contest_title: str | None
+    has_judge_inputs: bool
+
+
+def _summary_fields(document, spec) -> SummaryFields:
+    """Only revision-owned metadata. Never retain statements, tests, scores or user data."""
+    languages = programming_languages(document)
+    default_language = document.get("default_language")
+    translations = _translations(document)
     statement_languages = [
         language for language, item in translations.items() if isinstance(item.get("statement"), str) and item["statement"].strip()
     ]
@@ -375,29 +387,38 @@ def view(row, *, full=False, review=False, stats=None, progress=None):
         and default_language not in statement_languages
     ):
         statement_languages.insert(0, default_language)
-    counts = dict.fromkeys(("submission_count", "accepted_count", "attempted_count", "solved_count"), 0) | (stats or {})
     subtasks = spec.get("subtasks")
     resources = spec.get("resources")
-    value = {
-        "id": id, "title": row["title"], "created_at": row["requested_at"],
-        "revision": row["revision_number"] or 1,
-        "revision_id": str(row["current_revision_id"]) if row["current_revision_id"] is not None else None,
-        "revision_created_at": row["revision_created_at"] or row["reviewed_at"] or row["requested_at"],
+    origin = document.get("contest_import")
+    contest_title = origin.get("contest_title") if isinstance(origin, dict) else None
+    return SummaryFields({
         "time_limit_ms": document["time_limit_ms"], "memory_limit_mb": document["memory_limit_mb"],
-        "author_name": row["author_name"],
-        "source_label": source_label(row, document),
         "interactive": isinstance(resources, list) and any(
             isinstance(item, dict) and item.get("role") == "interactor" for item in resources
         ),
         "score_mode": ("ioi" if subtasks else "acm") if isinstance(subtasks, list) else None,
-        "source_kind": row["source_kind"] if row["source_kind"] in {"editor", "contest"} else None,
-        "published_at": (row["reviewed_at"] or row["requested_at"]) if row["status"] == "approved" else None,
         **difficulty_fields(document.get("difficulty"), document.get("difficulty_provisional")),
         "max_score": submission_sharing.maximum_score(spec),
+        "languages": languages, "statement_languages": statement_languages,
+    }, contest_title if isinstance(contest_title, str) else None, _has_judge_inputs(spec))
+
+
+def _summary(row, fields, *, judging_enabled, review=False, stats=None, progress=None):
+    static, contest_title = fields.public, fields.contest_title
+    counts = dict.fromkeys(("submission_count", "accepted_count", "attempted_count", "solved_count"), 0) | (stats or {})
+    value = {
+        **static,
+        "id": str(row["id"]), "title": row["title"], "created_at": row["requested_at"],
+        "revision": row["revision_number"] or 1,
+        "revision_id": str(row["current_revision_id"]) if row["current_revision_id"] is not None else None,
+        "revision_created_at": row["revision_created_at"] or row["reviewed_at"] or row["requested_at"],
+        "author_name": row["author_name"],
+        "source_label": source_label(row, {"contest_import": {"contest_title": contest_title}}),
+        "source_kind": row["source_kind"] if row["source_kind"] in {"editor", "contest"} else None,
+        "published_at": (row["reviewed_at"] or row["requested_at"]) if row["status"] == "approved" else None,
         "my_status": None, "my_score": None, "my_score_max": None, "has_solved": False,
         **(progress or {}),
-        "languages": languages, "statement_languages": statement_languages,
-        "judging_enabled": can_judge(row, spec, languages),
+        "judging_enabled": judging_enabled,
         **counts,
         "acceptance_rate": statistics.acceptance_rate(counts["submission_count"], counts["accepted_count"]),
     }
@@ -407,10 +428,26 @@ def view(row, *, full=False, review=False, stats=None, progress=None):
     if review:
         value.update(status=row["status"], requested_at=row["requested_at"],
                      reviewed_at=row["reviewed_at"], review_note=row["review_note"], source_revision=row["source_revision"])
+    return value
+
+
+def view(row, *, full=False, review=False, stats=None, progress=None):
+    document = json.loads(row["document"])
+    spec = json.loads(row["judge_spec"])
+    media = document.get("assets", {})
+
+    def rewrite(text):
+        return ASSET.sub(lambda m: asset_url(row, m[1], review) if m[1] in media else m[0], text)
+
+    fields = _summary_fields(document, spec)
+    languages = fields.public["languages"]
+    value = _summary(row, fields, judging_enabled=can_judge(row, spec, languages),
+                     review=review, stats=stats, progress=progress)
     if full:
+        translations = _translations(document)
         value["algorithms"] = catalog_algorithms.for_problem(row, document)
         value.update(parse_statement(document.get("statement") or "", rewrite))
-        value["default_language"] = default_language
+        value["default_language"] = document.get("default_language")
         value["statement_translations"] = {
             language: {"title": item.get("title") or "", **parse_statement(item.get("statement") or "", rewrite)}
             for language, item in translations.items()
@@ -576,11 +613,12 @@ CatalogState = Literal["", "solved", "attempted", "unsolved", "unsubmitted", "ma
 
 
 def _catalog_scope(db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort="number", topic=""):
-    term = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-    where = " AND (p.title LIKE ? ESCAPE '\\' OR CAST(p.id AS TEXT)=?)"
-    clause, params = catalog_algorithms.predicate(algorithm, algorithm_match)
-    where += clause
-    arguments = (term, q.strip(), *params)
+    where, arguments = catalog_algorithms.predicate(algorithm, algorithm_match)
+    # Leave the status index covering the unfiltered count.
+    if q.strip():
+        term = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        where += " AND (p.title LIKE ? ESCAPE '\\' OR CAST(p.id AS TEXT)=?)"
+        arguments += (term, q.strip())
     if topic:
         # A topic is a union of tags. Additional filters narrow that union.
         clause, params = catalog_algorithms.predicate(",".join(algorithm_topics.get(topic)["tags"]), "any")
@@ -629,10 +667,15 @@ def catalog(
     return result
 
 
+# Keep the sort and page selection independent of large JSON columns.
+SUMMARY_COLUMNS = """p.id, p.current_revision_id, p.revision_number, p.revision_created_at, p.digest,
+                     p.status, p.title, p.author_name, p.source_kind, p.source_id, p.requested_at, p.reviewed_at"""
+
+
 def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), ranked_only=False,
                  tier_join="", level=""):
     eligible = " WHERE p.status = 'approved'" + where
-    fields, cte, join, parameters = "p.*", "", "", ()
+    fields, cte, join, parameters = SUMMARY_COLUMNS, "", "", ()
     ordering = {"number": "p.id ASC", "number_desc": "p.id DESC",
                 "oldest": f"{PUBLISHED_TIME} ASC, p.id ASC"}.get(sort, PUBLISHED_ORDER)
     if sort in ("difficulty_asc", "difficulty_desc"):
@@ -643,7 +686,7 @@ def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), r
               SELECT p.id, {level} AS rank_level FROM publications AS p{tier_join}{eligible}
               ORDER BY rank_level {direction} NULLS LAST, p.id ASC LIMIT ? OFFSET ?
             )
-            SELECT p.* FROM page JOIN publications p ON p.id=page.id
+            SELECT {SUMMARY_COLUMNS} FROM page JOIN publications p ON p.id=page.id
             ORDER BY page.rank_level {direction} NULLS LAST, p.id ASC""", (*arguments, limit, offset)).fetchall()
     metric, _, direction = sort.rpartition("_")
     if metric in COUNT_METRICS or metric in {"acceptance_rate", "solve_rate"}:
@@ -691,11 +734,59 @@ def catalog_rows(db, *, sort, period, limit, offset=0, where="", arguments=(), r
     return rows.fetchall()
 
 
+# Per-process bounded LRU. All list callers hold a read snapshot for the keys
+# and the single batched fallback. A new revision gets a different key even
+# when a statement-only edit kept the same package digest.
+_FIELD_LIMIT = 8192
+_field_cache = OrderedDict()
+_field_lock = threading.Lock()
+
+
+def summary_fields_for(db, rows):
+    result = {}
+    missing = {}
+    with _field_lock:
+        for row in rows:
+            pid = row["id"]
+            key = (settings.data_dir, pid, row["current_revision_id"], row["revision_created_at"], row["digest"])
+            if key in _field_cache:
+                result[pid] = _field_cache[key]
+                _field_cache.move_to_end(key)
+            else:
+                missing[pid] = key
+    if missing:
+        # Stream large rows individually, without keeping the full page in memory.
+        for row in db.execute("SELECT id,document,judge_spec FROM publications WHERE id IN "
+                              "(SELECT value FROM json_each(?))", (json.dumps(list(missing)),)):
+            pid = row["id"]
+            spec = json.loads(row["judge_spec"])
+            result[pid] = _summary_fields(json.loads(row["document"]), spec)
+        with _field_lock:
+            for pid, key in missing.items():
+                if key[2] is not None:
+                    _field_cache[key] = result[pid]
+            while len(_field_cache) > _FIELD_LIMIT:
+                _field_cache.popitem(last=False)
+    return result
+
+
+def page_views(db, rows, *, stats=None, progress=None, review=False):
+    fields = summary_fields_for(db, rows)
+    items = []
+    for row in rows:
+        pid = row["id"]
+        card = fields[pid]
+        available = _judge_available(row, card.has_judge_inputs, card.public["languages"])
+        items.append(_summary(row, card, judging_enabled=available, review=review,
+                              stats=(stats or {}).get(pid), progress=(progress or {}).get(pid)))
+    return items
+
+
 def summaries(db, rows, *, viewer=None):
     ids = [row["id"] for row in rows]
     counts = statistics.problem_statistics(db, ids)
     progress = submission_sharing.personal_progress(db, ids, viewer)
-    return difficulty.apply_assignments([view(row, stats=counts.get(row["id"]), progress=progress.get(row["id"])) for row in rows])
+    return difficulty.apply_assignments(page_views(db, rows, stats=counts, progress=progress))
 
 
 def find_problem(db, problem_id, *, reviewed=False):

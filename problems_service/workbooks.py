@@ -12,7 +12,7 @@ from .operator_badges import badge
 from . import groups, statistics, submission_sharing
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
 from .db import get_db, now
-from .publications import summaries as problem_summaries
+from .publications import SUMMARY_COLUMNS, summaries as problem_summaries
 
 
 router = APIRouter(tags=["workbooks"])
@@ -298,10 +298,10 @@ def _step_links(db: Connection, workbook_id: str) -> dict:
 
 def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
     problems = db.execute(
-        """
-        SELECT publications.* FROM workbook_problems
-        JOIN publications ON publications.id = workbook_problems.problem_id
-        WHERE workbook_problems.workbook_id = ? AND publications.status = 'approved'
+        f"""
+        SELECT {SUMMARY_COLUMNS} FROM workbook_problems
+        JOIN publications p ON p.id = workbook_problems.problem_id
+        WHERE workbook_problems.workbook_id = ? AND p.status = 'approved'
         ORDER BY workbook_problems.position
         """,
         (row["id"],),

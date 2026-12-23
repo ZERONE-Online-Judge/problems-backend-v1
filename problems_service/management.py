@@ -113,7 +113,10 @@ def listing(db: Db, actor: ListView, q: str = Query(default="", max_length=200),
             limit: int = Query(default=30, ge=1, le=100), offset: int = Query(default=0, ge=0)):
     values = ("%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%", q)
     clause = "status='approved' AND (title LIKE ? ESCAPE '\\' OR CAST(id AS TEXT)=?)"
-    rows = db.execute(f"SELECT * FROM publications WHERE {clause} ORDER BY id LIMIT ? OFFSET ?", (*values, limit, offset)).fetchall()
+    if not q:
+        clause, values = "status='approved'", ()
+    rows = db.execute(f"SELECT {publications.SUMMARY_COLUMNS} FROM publications p WHERE {clause} "
+                      "ORDER BY id LIMIT ? OFFSET ?", (*values, limit, offset)).fetchall()
     count = db.execute(f"SELECT count(*) FROM publications WHERE {clause}", values).fetchone()[0]
     return {"data": {"items": [summary(row) for row in rows], "total": count}}
 
@@ -123,7 +126,8 @@ def lookup(db: Db, actor: Summary, q: str = Query(default="", max_length=200),
            problem_id: int | None = Query(default=None, ge=1)):
     if problem_id is not None:
         return {"data": summary(publications.find_problem(db, problem_id))}
-    rows = db.execute("SELECT * FROM publications WHERE status='approved' AND (CAST(id AS TEXT)=? OR title=?) LIMIT 20", (q,q)).fetchall()
+    rows = db.execute(f"SELECT {publications.SUMMARY_COLUMNS} FROM publications p WHERE status='approved' "
+                      "AND (CAST(id AS TEXT)=? OR title=?) LIMIT 20", (q, q)).fetchall()
     return {"data": {"items": [summary(row) for row in rows]}}
 
 
@@ -235,7 +239,8 @@ def file(problem_id: Pid, file_id: str, db: Db, actor: Judge, preview: bool = Fa
 @router.get("/{problem_id}/revisions")
 def history(problem_id: Pid, db: Db, actor: Annotated[AdminActor, Depends(require("problems.content.view", "problems.judge.view", any_of=True))]):
     current(db, problem_id)
-    rows = db.execute("SELECT * FROM problem_revisions WHERE problem_id=? ORDER BY number DESC", (problem_id,)).fetchall()
+    rows = db.execute("SELECT id,number,created_at,actor,reason,source FROM problem_revisions "
+                      "WHERE problem_id=? ORDER BY number DESC", (problem_id,)).fetchall()
     return {"data": {"items": [revision_metadata(row) for row in rows]}}
 
 

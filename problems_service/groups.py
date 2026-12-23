@@ -364,6 +364,10 @@ def _queue_invite(invitation, target, group, inviter):
     if not recipient or target.get("suspended"):
         return False
     link = "https://problems.zoj.kr/problems/groups?scope=invitations"
+    # Only the public group id is shareable. Membership still requires an
+    # authenticated decision on the recipient's existing invitation.
+    if group["visibility"] == "public":
+        link += "&group=" + group["id"]
     name = " ".join(group["name"].split())
     message = f"@{inviter} 님이 ‘{name}’ 그룹에 초대했습니다."
     tip = "ZOJ 문제집의 받은 초대에서 수락하거나 거절할 수 있습니다."
@@ -377,7 +381,7 @@ def _queue_invite(invitation, target, group, inviter):
                 '<main style="max-width:520px;margin:24px auto;color:#17223b;font:16px/1.7 sans-serif">'
                 '<strong style="color:#5046df">ZOJ 문제집</strong><h2>그룹 초대가 도착했습니다</h2>'
                 f'<p>{escape(message)}</p><p>{tip}</p>'
-                f'<a href="{link}" style="display:inline-block;padding:10px 18px;background:#5046df;'
+                f'<a href="{escape(link, quote=True)}" style="display:inline-block;padding:10px 18px;background:#5046df;'
                 'color:white;border-radius:10px;text-decoration:none">받은 초대 보기</a></main>'
             ),
         })

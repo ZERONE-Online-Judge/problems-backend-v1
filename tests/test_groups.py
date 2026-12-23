@@ -84,7 +84,8 @@ def test_private_group_members_workbooks_progress_and_board(client):
     duplicate = client.post(invite_path, json={"identifier": "member@example.org"}, headers=owner).json()
     assert duplicate["id"] == invited.json()["id"] and invited.json()["mail_queued"]
     assert len(client.deliveries) == 1 and client.deliveries[0]["recipient"] == "member@example.org"
-    assert "groups?scope=invitations" in client.deliveries[0]["body_text"]
+    assert client.deliveries[0]["body_text"].endswith("groups?scope=invitations")
+    assert group_id not in client.deliveries[0]["body_html"]
     assert client.get(path, headers=owner).json()["sent_invitations"][0]["status"] == "pending"
     mailbox = client.get(GROUPS + "/invitations", headers=member).json()["items"]
     assert mailbox[0]["id"] == invited.json()["id"]
@@ -349,3 +350,13 @@ def test_copy_public_workbook_into_group_and_export_without_moving_source(client
     assert client.post(path, json=export, headers=owner).status_code == 409
     with connect() as db:
         assert db.execute("SELECT count(*) FROM workbooks").fetchone()[0] == 4
+
+def test_public_invite_link_identifies_only_the_public_group(client):
+    owner = signed_in("owner")
+    gid = client.post(GROUPS, json=group("public"), headers=owner).json()["id"]
+    result = client.post(f"{GROUPS}/{gid}/invitations", json={"identifier": "member@example.org"}, headers=owner)
+    assert result.json()["mail_queued"]
+    message = client.deliveries[0]
+    assert message["body_text"].endswith(f"groups?scope=invitations&group={gid}")
+    assert f"groups?scope=invitations&amp;group={gid}" in message["body_html"]
+    assert result.json()["id"] not in message["body_text"]

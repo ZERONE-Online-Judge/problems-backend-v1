@@ -180,14 +180,26 @@ def test_operator_marks_require_current_account_and_handle(sharing, monkeypatch)
     assert "service_admin" not in item
 
 
-def test_problem_feeds_are_authenticated_scoped_paginated_and_never_contain_source(sharing):
+def test_problem_feeds_are_scoped_paginated_and_never_contain_source(sharing):
     browser,_ = sharing
     another_problem()
     a = create(browser,public=True)
     b = create(browser,'reader')
     c = create(browser)
     create(browser,'other',problem_id=2)
-    assert browser.get('/api/problems/1/submissions').status_code==401
+    guest = browser.get('/api/problems/1/submissions')
+    assert guest.status_code == 200 and guest.json()['total'] == 3
+    assert guest.headers['cache-control'] == 'private, no-store'
+    for row in guest.json()['items']:
+        assert not row['can_view_source'] and not row['is_own']
+        assert row['source_access_reason'] == 'sign_in_required'
+    assert browser.get('/api/problems/1/submissions?scope=mine').status_code == 401
+    assert browser.get('/api/submissions/' + a['id']).status_code == 401
+    assert browser.get('/api/submissions').status_code == 401
+    assert browser.post('/api/problems/1/submissions',json={'language':'python311','source_code':'print(1)'}).status_code == 401
+    with connect() as db:
+        db.execute("UPDATE publications SET status='pending' WHERE id=2")
+    assert browser.get('/api/problems/2/submissions?scope=all').status_code == 404
     all_rows = browser.get('/api/problems/1/submissions?scope=all&limit=2',headers=headers('reader'))
     assert all_rows.status_code==200,all_rows.text
     assert all_rows.json()['total']==3
@@ -204,7 +216,7 @@ def test_problem_feeds_are_authenticated_scoped_paginated_and_never_contain_sour
     assert browser.get('/api/problems/1/submissions?scope=mine&handle=author',headers=headers('reader')).json()['total']==0
     filtered = browser.get('/api/problems/1/submissions?handle=author&language=python311&status=waiting',headers=headers('reader')).json()
     assert {row['id']for row in filtered['items']}=={a['id'],c['id']}
-    for response in (all_rows,browser.get('/api/submissions',headers=headers('reader')),browser.get('/api/public/submissions')):
+    for response in (guest,all_rows,browser.get('/api/submissions',headers=headers('reader')),browser.get('/api/public/submissions')):
         assert 'source_code' not in response.text and 'private-source-marker' not in response.text
         assert 'account_id' not in response.text and 'testcase_results' not in response.text
     assert 'private, no-store'==all_rows.headers['cache-control']

@@ -388,7 +388,8 @@ def history(
 
 @router.get("/problems/{problem_id}/submissions")
 def problem_history(
-    problem_id: ProblemId, db: Db, viewer: Member,
+    problem_id: ProblemId, db: Db, response: Response,
+    viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)],
     scope: Literal["mine", "all"] = "all",
     sort: Literal["latest", "shortest"] = "latest",
     submission_number: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
@@ -399,7 +400,13 @@ def problem_history(
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
 ):
-    find_problem(db,problem_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    if scope == "mine":
+        if viewer is None:
+            raise HTTPException(401, detail="ZOJ에 로그인해 주세요.")
+        require_problems_user(viewer)
+    db.execute("BEGIN")
+    find_problem(db, problem_id)
     if sort == "shortest":
         if status not in (None, "accepted"):
             raise HTTPException(422, detail="숏 코딩 순은 정답 제출만 조회할 수 있습니다.")
@@ -414,7 +421,6 @@ def problem_history(
         conditions.append("submissions.account_id=?")
         values.append(viewer.account_id)
     where = " WHERE " + " AND ".join(conditions)
-    db.execute("BEGIN")
     total = db.execute("SELECT count(*) FROM submissions"+submission_sharing.SHARING_JOIN+where,values).fetchone()[0]
     order = "sharing.submission_number DESC, submissions.id DESC"
     if sort == "shortest":
@@ -422,7 +428,7 @@ def problem_history(
     rows = db.execute(
         SELECT + where + " ORDER BY " + order + " LIMIT ? OFFSET ?", (*values,limit,offset)
     ).fetchall()
-    solved = submission_sharing.personal_progress(db,[problem_id],viewer)[problem_id]["has_solved"]
+    solved = viewer is not None and submission_sharing.personal_progress(db,[problem_id],viewer)[problem_id]["has_solved"]
     items = [view(row,viewer=viewer,solved=solved)for row in rows]
     estimate_rows(db,rows,items,judge_status.snapshot() if any(row["status"]=="waiting" for row in rows) else None)
     return {"items":items,"total":total}

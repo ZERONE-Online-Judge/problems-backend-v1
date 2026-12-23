@@ -69,6 +69,9 @@ def test_shortest_accepted_before_pagination_and_byte_tiebreak(sharing):
     latest=fetch().json()
     assert latest["total"]==5 and latest["items"][0]["status"]=="waiting"
     results = fetch(sort="shortest",language_family="python").json()
+    guest = browser.get("/api/problems/1/submissions?scope=all&sort=shortest&language_family=python&limit=1&offset=1")
+    assert guest.status_code == 200 and guest.json()["total"] == 3
+    assert [row["id"] for row in guest.json()["items"]] == [results["items"][1]["id"]]
     assert results["total"]==3
     assert [item["source_length_bytes"] for item in results["items"]]==[2,2,3]
     assert [item["author_handle"] for item in results["items"]]==["reader","author","author"]

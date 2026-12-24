@@ -394,3 +394,37 @@ def test_summary_cannot_bypass_evidence_checks():
                {**failure, "testcase_results": [{"index": 1, "status": "wrong_answer"}]}]
     for result in invalid:
         assert batches.normalize(result, [1, 2], scored=False)["status"] == "system_error"
+
+
+def test_runtime_error_stores_only_safe_reason(suite, monkeypatch):
+    job, _ = suite
+    def submit(operation, snapshot, **kw):
+        return core_judge.normalize_run({
+            "id": operation, "status": "completed", "progress_current": 1, "progress_total": 2,
+            "result": {"final_status": "runtime_error", "failed_testcase_order": 1,
+                       "judge_message": "Traceback:\n  /private/path\nIndexError: secret input"},
+        }, operation, lambda: pytest.fail("already inline"))
+    monkeypatch.setattr(core_judge, "submit_snapshot", submit)
+    tick(job)
+    assert parent(job)["message"] == "IndexError"
+    assert "secret" not in rows(job)[0]["result"]
+    monkeypatch.setattr(judge_status, "snapshot", lambda: None)
+    client = TestClient(app)
+    for url in ["/api/public/submissions", "/api/problems/1/submissions?scope=all"]:
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        item = response.json()["items"][0]
+        assert item["runtime_reason"] == "IndexError"
+        assert "message" not in item and "secret" not in response.text
+    with connect() as db:
+        db.execute("UPDATE submissions SET message='IndexError: secret' WHERE id=?", (job["id"],))
+    assert client.get("/api/public/submissions").json()["items"][0]["runtime_reason"] is None
+
+
+def test_ioi_reason_belongs_to_the_first_failure_only():
+    spec = {"testcases": [{"index": 1}, {"index": 2}], "subtasks": [{"points": 100, "testcase_orders": [1, 2]}]}
+    def batch(index, code):
+        run = dict(receipt(str(index), [index], ["runtime_error"]), failed_testcase_order=index, runtime_reason=code)
+        return {"status": "runtime_error", "result": json.dumps(run)}
+    assert batches.aggregate(spec, [batch(2, "KeyError"), batch(1, "IndexError")])["message"] == "IndexError"
+    assert batches.aggregate(spec, [batch(1, None), batch(2, "KeyError")])["message"] is None

@@ -10,6 +10,7 @@ import json
 import shutil
 import zipfile
 from .package_reader import open_package
+from .runtime_errors import public_runtime_reason
 
 from .publications import SOURCE_NAMES, archive_path
 
@@ -202,12 +203,19 @@ def aggregate(spec, batches):
         # advance to the next one. Never synthesize unexecuted case results.
         verdict = next((s for s in statuses if s != "accepted"), "accepted")
         result["status"] = verdict if verdict in FINAL else "system_error"
+        if verdict == "runtime_error":
+            result["message"] = public_runtime_reason(runs[statuses.index(verdict)].get("runtime_reason"))
         return result
     outcomes = {case["index"]: case["status"] for run in runs for case in run.get("testcase_results", [])}
     if set(outcomes) != {case["index"] for case in spec["testcases"]}:
         result["status"] = "system_error"
         return result
-    result["status"] = next((outcomes[case["index"]] for case in spec["testcases"] if outcomes[case["index"]] != "accepted"), "accepted")
+    failed = next((case["index"] for case in spec["testcases"] if outcomes[case["index"]] != "accepted"), None)
+    result["status"] = outcomes[failed] if failed is not None else "accepted"
+    if result["status"] == "runtime_error":
+        # Never borrow a diagnostic from another batch or failed testcase.
+        cause = next((run.get("runtime_reason") for run in runs if run.get("failed_testcase_order") == failed), None)
+        result["message"] = public_runtime_reason(cause)
     result["score"] = sum(group["points"] for group in spec["subtasks"]
                           if all(outcomes[index] == "accepted" for index in group["testcase_orders"]))
     return result

@@ -1,4 +1,5 @@
 from . import sample_runs
+from .runtime_errors import public_runtime_reason
 from .judge_catalog import effective_limits
 from .operator_badges import badge
 from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, ACTIVE_LANGUAGES, PROFILES
@@ -95,6 +96,8 @@ def view(row, *, detail=False, viewer=None, solved=False):
     if public["status"] in ACTIVE:
         for key in ("runtime_ms", "memory_kb", "score"):
             public[key] = None
+    if public["status"] == "runtime_error":
+        public["runtime_reason"] = public_runtime_reason(row["message"])
     if public["score"] is not None:
         public["max_score"] = submission_sharing.submission_maximum(row)
     return public
@@ -301,6 +304,7 @@ def public_submissions(
     columns += ",submissions.account_id," + submission_sharing.SHARING_COLUMNS
     rows = db.execute(
         "SELECT " + columns + """,publications.title AS problem_title,
+            CASE WHEN submissions.status='runtime_error' THEN submissions.message END AS runtime_code,
             json_extract(publications.document, '$.difficulty') AS difficulty,
             json_type(publications.document, '$.difficulty_provisional') AS provisional_type,
             length(CAST(submissions.source_code AS BLOB)) AS source_length_bytes,
@@ -343,6 +347,8 @@ def public_submissions(
         if row["status"] in ACTIVE:
             for key in ("runtime_ms", "memory_kb", "score"):
                 item[key] = None
+        if item["status"] == "runtime_error":
+            item["runtime_reason"] = public_runtime_reason(row["runtime_code"])
         if item["score"] is not None:
             item["max_score"] = submission_sharing.submission_maximum(row)
         items.append(item)
@@ -717,7 +723,9 @@ def process_one():
             "progress_current": job["progress_current"] if progress is None else progress,
             "progress_total": run["progress_total"] or job["progress_total"],
             "runtime_ms": run["runtime_ms"], "memory_kb": run["memory_kb"],
-            "score": points_for(spec, run), "message": run.get("message") if status == "compile_error" else None,
+            "score": points_for(spec, run),
+            "message": (run.get("message") if status == "compile_error" else
+                        public_runtime_reason(run.get("runtime_reason")) if status == "runtime_error" else None),
         })
     except HTTPException as exc:
         if exc.status_code == 503:

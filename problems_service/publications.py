@@ -1,3 +1,4 @@
+from .user_rating import account_tiers, tiered
 from .operator_badges import marked_row
 from .temporary_workspaces import directory as temporary_directory
 from collections import OrderedDict
@@ -822,6 +823,7 @@ def detail(problem_id: ProblemId, db: Db,
     problem = view(row, full=True, stats=counts.get(problem_id),
                    progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id))
     difficulty.add_detail(db, row, problem, viewer)
+    problem["user_tier"] = account_tiers([row["author_id"]]).get(row["author_id"])
     return problem | statistics.result_distribution(db, problem_id, scored=problem["score_mode"] == "ioi")
 
 
@@ -892,7 +894,7 @@ def records(
             WHERE problem_id = ? AND {author} AND {eligible} {condition}""",
         args,
     ).fetchone()[0]
-    return {"items": [marked_row(row, "author_handle") for row in rows], "total": total}
+    return {"items": tiered(rows, lambda row: marked_row(row, "author_handle"), "account_id"), "total": total}
 
 
 @router.get("/problems/{problem_id}/assets/{asset_id}")

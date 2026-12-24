@@ -8,6 +8,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from .user_rating import tiered, with_tier
 from .operator_badges import badge
 from . import groups, statistics, submission_sharing
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
@@ -167,7 +168,7 @@ def popular_public(db: Connection, period: tuple[str, str], limit: int) -> list[
         """,
         (*period, limit),
     )
-    return [_summary(row) | {"recent_submission_count": row["recent_submission_count"]} for row in rows]
+    return tiered(rows, lambda row: _summary(row) | {"recent_submission_count": row["recent_submission_count"]})
 
 
 def _favorites(db: Connection, viewer: ProblemsUser | None, rows: list[Row]) -> set[str]:
@@ -216,7 +217,7 @@ def group_workbooks(db: Connection, group_id: str, role: str | None, viewer: Pro
         "SELECT f.workbook_id FROM workbook_favorites AS f JOIN workbooks AS w ON w.id = f.workbook_id "
         "WHERE f.account_id = ? AND w.group_id = ?", (groups.account_id(viewer), group_id),
     )}
-    items = [_summary(row, role in groups.MANAGERS, bool(row["is_public"] and row["id"] in favorite_ids)) for row in rows]
+    items = tiered(rows, lambda row: _summary(row, role in groups.MANAGERS, bool(row["is_public"] and row["id"] in favorite_ids)))
     _attach_progress(db, viewer, items)
     return items
 
@@ -312,7 +313,7 @@ def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
         (row["id"], viewer.account_id),
     ).fetchone())
     result = {
-        **_summary(row, _can_edit(db, row, viewer), row["id"] in favorites),
+        **with_tier(_summary(row, _can_edit(db, row, viewer), row["id"] in favorites), row["author_account_id"]),
         **_step_links(db, row["id"]),
         "has_reported": has_reported, "problems": problem_summaries(db, problems, viewer=viewer),
     }
@@ -394,7 +395,7 @@ def list_workbooks(
     ).fetchall()
     response.headers["Cache-Control"] = "no-store"
     favorite_ids = _favorites(db, viewer, rows)
-    items = [_summary(row, _can_edit(db, row, viewer), row["id"] in favorite_ids) for row in rows]
+    items = tiered(rows, lambda row: _summary(row, _can_edit(db, row, viewer), row["id"] in favorite_ids))
     _attach_progress(db, viewer, items)
     return {"items": items, "total": total}
 

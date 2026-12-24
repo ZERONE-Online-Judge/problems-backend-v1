@@ -12,6 +12,7 @@ from pydantic import (
     field_validator, model_validator,
 )
 
+from .user_rating import account_tiers, tiered, with_tier
 from .operator_badges import badge, marked_row
 from . import sso, statistics
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
@@ -213,16 +214,24 @@ def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
         "SELECT account_id, handle, role, joined_at FROM study_group_members WHERE group_id = ? "
         "ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, joined_at, handle",
         (row["id"],),
-    ) if row["role"] else []
+    ).fetchall() if row["role"] else []
     sent = {}
     if row["role"] == "owner":
         sent["sent_invitations"] = [dict(item) for item in db.execute(
-            "SELECT id, target_handle, inviter_handle, created_at, status FROM study_group_invitations "
+            "SELECT id, account_id, target_handle, inviter_account_id, inviter_handle, created_at, status FROM study_group_invitations "
             "WHERE group_id = ? ORDER BY status = 'pending' DESC, created_at DESC, id", (row["id"],)
         )]
+    invitations = sent.get("sent_invitations", [])
+    owners = {row["owner_id"], *(m["account_id"] for m in members)}
+    for invite in invitations:
+        owners.update((invite["account_id"], invite["inviter_account_id"]))
+    tiers = account_tiers(owners)
+    for invite in invitations:
+        invite["target_tier"] = tiers.get(invite.pop("account_id"))
+        invite["inviter_tier"] = tiers.get(invite.pop("inviter_account_id"))
     return {
-        **_summary(row), **sent,
-        "members": [marked_row(member) for member in members],
+        **_summary(row), **sent, "user_tier": tiers.get(row["owner_id"]),
+        "members": [marked_row(m) | {"user_tier": tiers.get(m["account_id"])} for m in members],
         "workbooks": group_workbooks(db, row["id"], row["role"], viewer),
     }
 
@@ -252,7 +261,7 @@ def list_groups(
         (account_id(viewer), *arguments, limit, offset),
     )
     response.headers["Cache-Control"] = "no-store"
-    return {"items": [_summary(row) for row in rows], "total": count}
+    return {"items": tiered(rows, _summary, "owner_id"), "total": count}
 
 
 @router.post("", status_code=201)
@@ -290,7 +299,7 @@ def invitations(db: Db, member: Member):
         "WHERE i.account_id = ? AND i.status = 'pending' ORDER BY i.created_at DESC, i.id DESC LIMIT 100",
         (member.account_id,),
     )
-    return {"items": [marked_row(row, "inviter_handle", "inviter_account_id") for row in rows]}
+    return {"items": tiered(rows, lambda row: marked_row(row, "inviter_handle", "inviter_account_id"), "inviter_account_id")}
 
 
 @router.post("/invitations/{invitation_id}")
@@ -527,7 +536,7 @@ def _workbook_progress(db: Connection, group_id: str, workbook_id: str, starts_a
         ORDER BY solved_count DESC, attempted_count DESC, m.handle
         """, (starts_at, ends_at, ends_at, workbook_id, group_id),
     )
-    return {"problem_count": count, "items": [marked_row(row) for row in rows]}
+    return {"problem_count": count, "items": tiered(rows, marked_row, "account_id")}
 
 
 @router.get("/{group_id}/workbooks/{workbook_id}/progress")
@@ -651,7 +660,7 @@ def list_posts(group_id: GroupId, db: Db, member: Member, limit: PageLimit = 20,
         "SELECT * FROM study_group_posts WHERE group_id = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
         (group_id, limit, offset),
     )
-    return {"items": [_post(row, group, member) for row in rows], "total": count}
+    return {"items": tiered(rows, lambda row: _post(row, group, member)), "total": count}
 
 
 @router.post("/{group_id}/posts", status_code=201)
@@ -664,7 +673,7 @@ def create_post(group_id: GroupId, payload: BoardPost, db: Db, member: Member):
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (post_id, group_id, member.account_id, member.handle, payload.title, payload.body, now()),
     )
-    return _post(_board_post(db, group_id, post_id), group, member)
+    return with_tier(_post(_board_post(db, group_id, post_id), group, member), member.account_id)
 
 
 @router.put("/{group_id}/posts/{post_id}")
@@ -676,7 +685,7 @@ def update_post(group_id: GroupId, post_id: GroupId, payload: BoardPost, db: Db,
         raise HTTPException(403, detail="글을 작성한 멤버만 수정할 수 있습니다.")
     db.execute("UPDATE study_group_posts SET title = ?, body = ?, edited_at = ? WHERE id = ?",
                (payload.title, payload.body, now(), post_id))
-    return _post(_board_post(db, group_id, post_id), group, member)
+    return with_tier(_post(_board_post(db, group_id, post_id), group, member), member.account_id)
 
 
 @router.delete("/{group_id}/posts/{post_id}", status_code=204)
@@ -706,7 +715,7 @@ def list_comments(group_id: GroupId, post_id: GroupId, db: Db, member: Member, l
     total = db.execute("SELECT COUNT(*) FROM study_group_comments WHERE post_id = ?", (post_id,)).fetchone()[0]
     rows = db.execute("SELECT * FROM study_group_comments WHERE post_id = ? ORDER BY created_at, id LIMIT ? OFFSET ?",
                       (post_id, limit, offset))
-    return {"items": [_comment(row, group, member) for row in rows], "total": total}
+    return {"items": tiered(rows, lambda row: _comment(row, group, member)), "total": total}
 
 
 @router.post("/{group_id}/posts/{post_id}/comments", status_code=201)
@@ -719,7 +728,7 @@ def create_comment(group_id: GroupId, post_id: GroupId, payload: BoardComment, d
         "VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
         (uuid4().hex, post_id, member.account_id, member.handle, payload.body, now()),
     ).fetchone()
-    return _comment(row, group, member)
+    return with_tier(_comment(row, group, member), member.account_id)
 
 
 @router.delete("/{group_id}/posts/{post_id}/comments/{comment_id}", status_code=204)

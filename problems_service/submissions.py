@@ -1,3 +1,4 @@
+from .user_rating import account_tiers, tiered, with_tier
 from . import sample_runs
 from .runtime_errors import public_runtime_reason
 from .judge_catalog import effective_limits
@@ -332,6 +333,7 @@ def public_submissions(
     ahead = queue.waiting_count + counts["pending_dispatch"] if queue else 0
     time_to_start, reason = judge_status.estimate(queue, ahead)
     progress = submission_sharing.personal_progress(db, [row["problem_id"] for row in rows], viewer)
+    tiers = account_tiers(row["account_id"] for row in rows if public_handle(row["author_handle"]))
     items = []
     for row in rows:
         item = {
@@ -344,6 +346,7 @@ def public_submissions(
             "estimated_start_seconds": None, "estimate_reason": None,
             **submission_sharing.source_access(row, viewer, solved=progress.get(row["problem_id"],{}).get("has_solved",False)),
         }
+        with_tier(item, row["account_id"], tiers)
         if row["status"] in ACTIVE:
             for key in ("runtime_ms", "memory_kb", "score"):
                 item[key] = None
@@ -387,7 +390,7 @@ def history(
         SELECT + where + " ORDER BY submissions.created_at DESC, submissions.id DESC LIMIT ? OFFSET ?",
         (*values, limit, offset),
     ).fetchall()
-    items = [view(row, viewer=viewer) for row in rows]
+    items = tiered(rows, lambda row: view(row, viewer=viewer), "account_id")
     estimate_rows(db,rows,items,judge_status.snapshot() if any(row["status"]=="waiting" for row in rows) else None)
     return {"items": items, "total": total}
 
@@ -435,7 +438,7 @@ def problem_history(
         SELECT + where + " ORDER BY " + order + " LIMIT ? OFFSET ?", (*values,limit,offset)
     ).fetchall()
     solved = viewer is not None and submission_sharing.personal_progress(db,[problem_id],viewer)[problem_id]["has_solved"]
-    items = [view(row,viewer=viewer,solved=solved)for row in rows]
+    items = tiered(rows, lambda row: view(row, viewer=viewer, solved=solved), "account_id")
     estimate_rows(db,rows,items,judge_status.snapshot() if any(row["status"]=="waiting" for row in rows) else None)
     return {"items":items,"total":total}
 
@@ -453,7 +456,7 @@ def detail(submission_id: str, db: Db, viewer: Member):
     if not access["can_view_source"]:
         raise HTTPException(403,detail={"code":"submission_source_forbidden","message":
             "문제를 맞힌 후 공개된 제출 코드만 볼 수 있습니다."})
-    result = view(row,detail=True,viewer=viewer,solved=solved)
+    result = with_tier(view(row, detail=True, viewer=viewer, solved=solved), row["account_id"])
     estimate_rows(db,[row],[result],judge_status.snapshot() if row["status"]=="waiting" else None)
     from .rejudging import owner_history
     if access["is_own"] or access["source_access_reason"] == "operator":

@@ -7,7 +7,7 @@ from itertools import islice
 
 from . import difficulty, publications, statistics
 from .submissions import LANGUAGE_FAMILIES
-from .user_rating import user_rating
+from .user_rating import SOLVED, user_rating
 
 # Compile errors count as submissions, but queue entries and infrastructure failures do not.
 ATTEMPTS = f"""
@@ -15,16 +15,6 @@ ATTEMPTS = f"""
     WHERE s.account_id = :owner AND p.status = 'approved'
       AND (s.status IN {statistics.JUDGED_SQL} OR s.status = 'compile_error')
 """
-# Match the catalog's full-score rule even for an older non-AC receipt whose
-# only failed cases were worth zero. Read its pinned scoring rules only then.
-SOLVED = f"""CASE
-    WHEN s.status = 'accepted' THEN 1
-    WHEN s.score > 0 AND s.status IN {statistics.JUDGED_SQL} THEN COALESCE(s.score >= (
-        SELECT NULLIF(SUM(json_extract(g.value, '$.points')), 0)
-        FROM problem_revisions r, json_each(r.judge_spec, '$.subtasks') g
-        WHERE r.id = s.problem_revision_id AND r.problem_id = s.problem_id
-    ), 0)
-    ELSE 0 END"""
 FAMILIES = json.dumps({lang: family for family, versions in LANGUAGE_FAMILIES.items() for lang in versions})
 KST = timezone(timedelta(hours=9))
 

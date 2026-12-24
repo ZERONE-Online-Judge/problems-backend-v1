@@ -261,9 +261,9 @@ def test_scheduled_practices_scope_progress_to_group_members_and_time_window(cli
     detail = client.get(detail_path, headers=member).json()
     assert not detail["can_manage"] and detail["state"] == "ended"
     assert detail["progress"] == {"problem_count": 2, "items": [
-        {"handle": "member", "attempted_count": 2, "solved_count": 1, "last_activity_at": "2026-01-01T00:19:59+00:00"},
-        {"handle": "owner", "attempted_count": 1, "solved_count": 1, "last_activity_at": "2026-01-01T00:00:00+00:00"},
-        {"handle": "helper", "attempted_count": 0, "solved_count": 0, "last_activity_at": None},
+        {"handle": "member", "user_tier": "새싹", "attempted_count": 2, "solved_count": 1, "last_activity_at": "2026-01-01T00:19:59+00:00"},
+        {"handle": "owner", "user_tier": "새싹", "attempted_count": 1, "solved_count": 1, "last_activity_at": "2026-01-01T00:00:00+00:00"},
+        {"handle": "helper", "user_tier": "미배정", "attempted_count": 0, "solved_count": 0, "last_activity_at": None},
     ]}
     assert "private-" not in str(detail)
     assert client.delete(detail_path, headers=member).status_code == 403

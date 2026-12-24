@@ -40,7 +40,9 @@ def test_problem_records_use_best_submission_and_public_handle(tmp_path, monkeyp
     assert [(record["author_handle"], record["runtime_ms"]) for record in runtime["items"]] == [
         ("alice", 30), ("bob", 40),
     ]
+    assert all(record["user_tier"] == "새싹" for record in runtime["items"])
     assert set(runtime["items"][0]) == {
+        "user_tier",
         "author_handle", "language", "score", "runtime_ms", "memory_kb", "source_bytes", "created_at",
     }
     shortest = client.get(path, params={"sort": "length", "language": "cpp17"}).json()

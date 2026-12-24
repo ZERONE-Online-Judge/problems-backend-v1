@@ -1,12 +1,18 @@
 """ZOJ practice rating reconstructed from first solves at current public difficulty."""
 
+import json
+import logging
+import sqlite3
 from bisect import bisect_right
 from heapq import heappush, heappushpop
 from math import floor
 
+from . import difficulty, statistics
+from .db import connect
 from .difficulty import grade
 
 # Each group is V through I. ZOJ has five Master ranks and no class bonus.
+TOP_LIMIT = 100
 THRESHOLDS = (
     30, 60, 90, 120, 150,
     200, 300, 400, 500, 650,
@@ -16,6 +22,22 @@ THRESHOLDS = (
     2700, 2800, 2850, 2900, 2950,
     3000, 3100, 3200, 3300, 3400,
 )
+
+
+# Match the catalog's full-score rule even for an older non-AC receipt whose
+# only failed cases were worth zero. Read its pinned scoring rules only then.
+SOLVED = f"""CASE
+    WHEN s.status = 'accepted' THEN 1
+    WHEN s.score > 0 AND s.status IN {statistics.JUDGED_SQL} THEN COALESCE(s.score >= (
+        SELECT NULLIF(SUM(json_extract(g.value, '$.points')), 0)
+        FROM problem_revisions r, json_each(r.judge_spec, '$.subtasks') g
+        WHERE r.id = s.problem_revision_id AND r.problem_id = s.problem_id
+    ), 0)
+    ELSE 0 END"""
+
+
+def solve_bonus(count):
+    return floor(250 * (1 - 0.9975 ** count) + 0.5)
 
 
 def standing(score):
@@ -44,14 +66,67 @@ def user_rating(solves):
             # Break equal levels by smaller public problem number, independent of solve order.
             entry = (level, -problem_id)
             base += level
-            if len(top) < 100:
+            if len(top) < TOP_LIMIT:
                 heappush(top, entry)
             else:
                 base -= heappushpop(top, entry)[0]
-        bonus = floor(250 * (1 - 0.9975 ** count) + 0.5)
+        bonus = solve_bonus(count)
         history[day] = base + bonus
     return {
         **standing(base + bonus), "base": base, "bonus": bonus,
         "top_ids": [-negative_id for _, negative_id in sorted(top, reverse=True)],
         "history": [{"date": day, "score": score} for day, score in history.items()],
     }
+
+
+def account_tiers(account_ids):
+    """One grouped lookup for the visible accounts, without fetching full profiles."""
+    owners = list({owner for owner in account_ids if owner})
+    if not owners:
+        return {}
+    try:
+        # catalog_tiers attaches a read-only snapshot. Keep it separate from
+        # callers' write transactions and any existing catalog attachments.
+        with connect() as db:
+            join, level = difficulty.catalog_tiers(db)
+            rows = db.execute(f"""
+                WITH solves AS (
+                    SELECT DISTINCT s.account_id, s.problem_id
+                    FROM submissions s
+                    WHERE s.account_id IN (SELECT value FROM json_each(?))
+                      AND (s.status='accepted' OR s.score>0) AND ({SOLVED})
+                ), ranked AS (
+                    SELECT s.account_id, {level} AS level,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY s.account_id ORDER BY {level} DESC, p.id
+                           ) AS position
+                    FROM solves s JOIN publications p ON p.id=s.problem_id {join}
+                    WHERE p.status='approved'
+                )
+                SELECT account_id, COUNT(*), COALESCE(SUM(level) FILTER (WHERE position <= {TOP_LIMIT}), 0)
+                FROM ranked GROUP BY account_id
+            """, (json.dumps(owners),))
+            tiers = dict.fromkeys(owners, standing(0)["tier"])
+            for owner, count, base in rows:
+                tiers[owner] = standing(base + solve_bonus(count))["tier"]
+            return tiers
+    except sqlite3.Error:
+        # A transient failure in the tier store should not block a submission.
+        logging.getLogger(__name__).exception("User tiers unavailable")
+        return {}
+
+
+def with_tier(item, owner, tiers=None):
+    if owner and item.get("author_handle", True):
+        if tiers is None:
+            tiers = account_tiers([owner])
+        if owner in tiers:
+            item["user_tier"] = tiers[owner]
+    return item
+
+
+def tiered(rows, project, identity="author_account_id"):
+    """Project a result page, joining on private account IDs before discarding them."""
+    rows = list(rows)
+    tiers = account_tiers(row[identity] for row in rows)
+    return [with_tier(project(row), row[identity], tiers) for row in rows]

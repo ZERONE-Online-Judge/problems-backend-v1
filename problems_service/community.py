@@ -7,6 +7,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
 
+from .user_rating import account_tiers, tiered, with_tier
 from .operator_badges import badge
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
 from .db import get_db, now
@@ -179,7 +180,7 @@ def list_posts(
         (*parameters, limit, offset),
     )
     return {
-        "items": [_post(row, viewer) for row in rows],
+        "items": tiered(rows, lambda row: _post(row, viewer)),
         "total": total,
         "next_offset": offset + limit if offset + limit < total else None,
     }
@@ -201,7 +202,7 @@ def create_post(payload: NewPost, db: Db, account: Member):
     )
     if not inserted.rowcount:
         raise HTTPException(404, detail="공개된 문제를 찾을 수 없습니다.")
-    return _post(_require_post(db, post_id), account)
+    return with_tier(_post(_require_post(db, post_id), account), account.account_id)
 
 
 @router.get("/posts/{post_id}")
@@ -222,9 +223,11 @@ def get_post(
     )
     next_offset = comment_offset + comment_limit
     comments_total = post["comment_count"]
+    comments = rows.fetchall()
+    tiers = account_tiers(row["author_account_id"] for row in [post, *comments])
     return {
-        "post": _post(post, viewer),
-        "comments": [_comment(row, viewer) for row in rows],
+        "post": with_tier(_post(post, viewer), post["author_account_id"], tiers),
+        "comments": [with_tier(_comment(row, viewer), row["author_account_id"], tiers) for row in comments],
         "comments_total": comments_total,
         "comments_next_offset": next_offset if next_offset < comments_total else None,
     }
@@ -243,7 +246,7 @@ def create_comment(post_id: str, payload: NewComment, db: Db, account: Member):
     if not inserted.rowcount:
         raise HTTPException(404, detail="게시글을 찾을 수 없습니다.")
     row = db.execute("SELECT * FROM community_comments WHERE comment_id = ?", (comment_id,)).fetchone()
-    return _comment(row, account)
+    return with_tier(_comment(row, account), account.account_id)
 
 
 @router.delete("/posts/{post_id}")

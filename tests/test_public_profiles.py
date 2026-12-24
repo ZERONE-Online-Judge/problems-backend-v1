@@ -207,3 +207,59 @@ def test_rating_top_100_and_thresholds():
     assert rating["top_ids"] == [102, *range(1, 100)]
     assert rating["base"] == 134 and rating["bonus"] == 57
     assert rating["history"] == [{"date": "2026-01-01", "score": 156}, {"date": "2026-01-02", "score": 191}]
+
+
+def test_list_tiers_match_profiles_and_ignore_duplicate_partial_and_private_solves(sharing, monkeypatch):
+    from problems_service import difficulty, user_rating
+
+    browser, _ = sharing
+    monkeypatch.setattr(sso, "call", lambda _, data: {"account_id": data["handle"], "handle": data["handle"]})
+    for pid in (2, 3, 4):
+        another_problem(pid)
+    with connect() as db:
+        insert(db, "accepted", 1, "author")
+        insert(db, "duplicate", 1, "author")
+        insert(db, "full", 2, "author", status="wrong_answer")
+        insert(db, "partial", 2, "reader", status="time_limit_exceeded")
+        insert(db, "hidden", 3, "reader")
+        insert(db, "other", 4, "other")
+        db.execute("UPDATE submissions SET score=100 WHERE id='full'")
+        db.execute("UPDATE submissions SET score=50 WHERE id='partial'")
+        db.execute("UPDATE publications SET document=json_set(document, '$.difficulty', '골드 V')")
+        db.execute("UPDATE publications SET status='pending' WHERE id=3")
+    difficulty.init_difficulty()
+    with difficulty.store(write=True) as db:
+        db.execute("INSERT INTO tier_assignments VALUES(1,1,18,1,'test','test',NULL,'2026-01-01')")
+    expected = {"author": "브론즈 V", "reader": "미배정", "other": "새싹"}
+    assert {key: browser.get('/api/public/profiles/'+key).json()['rating']['tier'] for key in expected} == expected
+    assert browser.get('/api/auth/general/problems-id', headers=headers('author')).json()['data']['user_tier'] == '브론즈 V'
+    batches = []
+    original = user_rating.difficulty.catalog_tiers
+    def track(db):
+        batches.append(db)
+        return original(db)
+    monkeypatch.setattr(user_rating.difficulty, 'catalog_tiers', track)
+    for url in ('/api/public/submissions', '/api/problems/2/submissions', '/api/submissions'):
+        batches.clear()
+        response = browser.get(url, headers=headers('author'))
+        assert response.status_code == 200 and len(batches) == 1
+        items = response.json()['items']
+        assert items and all(row['user_tier'] == expected[row['author_handle']] for row in items)
+        assert all('account_id' not in row and 'rating' not in row for row in items)
+
+
+def test_list_tiers_stop_at_the_same_100_problems_as_profile(sharing):
+    from problems_service.user_rating import account_tiers, user_rating
+
+    with connect() as db:
+        db.execute("UPDATE publications SET document=json_set(document, '$.difficulty', '실버 IV')")
+        for pid in range(2, 111):
+            db.execute("""INSERT INTO publications (id,source_kind,source_id,source_revision,digest,author_id,
+                author_name,title,document,judge_spec,status,requested_at)
+                SELECT ?,source_kind,?,source_revision,digest,author_id,author_name,title,document,judge_spec,status,requested_at
+                FROM publications WHERE id=1""", (pid, str(pid)))
+        db.execute("""INSERT INTO submissions (id,problem_id,account_id,language,status,source_code,created_at,updated_at)
+            SELECT id,id,'owner','cpp17','accepted','',requested_at,requested_at FROM publications""")
+    expected = user_rating([("2026-01-01", 7, pid) for pid in range(1, 111)])
+    assert expected["tier"] == "실버 I"
+    assert account_tiers(["owner", "owner", None, "other"]) == {"owner": "실버 I", "other": "미배정"}

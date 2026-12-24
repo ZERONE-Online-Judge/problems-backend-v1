@@ -4,6 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from .user_rating import account_tiers
 from . import sso
 from .auth import ProblemsUser, fetch_identity
 from .config import settings
@@ -58,6 +59,7 @@ def logout(request: Request, response: Response):
 @router.get("/problems-id")
 def current_profile(viewer: Viewer):
     return {"data": {"handle": viewer.handle, "is_service_master": viewer.is_service_master,
+                     "user_tier": account_tiers([viewer.account_id]).get(viewer.account_id) if viewer.handle else None,
                      "service_admin": viewer.can_access_admin or viewer.is_service_master}}
 
 
@@ -70,4 +72,5 @@ def register(body: HandleUpdate, request: Request, viewer: Viewer):
         raise HTTPException(401, detail="계정이 변경되었습니다. 다시 로그인해 주세요.")
     changed = sso.call("profile", {"session_token": session_token, "handle": body.handle})
     return {"data": {"handle": changed["handle"], "is_service_master": changed["is_service_master"],
+                     "user_tier": account_tiers([viewer.account_id]).get(viewer.account_id),
                      "service_admin": changed.get("can_access_admin", viewer.can_access_admin) or changed["is_service_master"]}}

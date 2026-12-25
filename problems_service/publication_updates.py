@@ -128,7 +128,12 @@ def author_requests(source_problem_id: publications.SourceId, auth=Depends(publi
     email, digest = auth
     if digest != hashlib.sha256(b"").hexdigest():
         raise HTTPException(401, "서명한 요청 본문과 일치하지 않습니다.")
-    author = publications.publishing_account(email)
+    try:
+        author = publications.publishing_account(email)
+    except HTTPException as exc:
+        if exc.status_code == 409 and isinstance(exc.detail, dict) and exc.detail.get("code") == "problems_handle_required":
+            return {"data": {"requests": [], "targets": []}}
+        raise
     access = author_access(author)
     with connect() as db:
         rows = db.execute(

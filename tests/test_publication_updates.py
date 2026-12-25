@@ -325,3 +325,13 @@ def test_author_algorithm_selection_follows_approval_not_upload(fixture, monkeyp
     assert count("dp") == count("math") == 0
     assert count("dsu,segment_tree") == 1
     assert [t["id"] for t in client.get(f"/api/problems/{target}").json()["algorithms"]] == ["dsu", "segment_tree"]
+
+
+def test_unregistered_author_has_empty_update_history_but_cannot_submit(fixture, monkeypatch):
+    monkeypatch.setattr(sso, "call", lambda action, body: None)
+    identity = ("new@example.com", hashlib.sha256(b"").hexdigest())
+    assert updates.author_requests(PROJECT, identity) == {"data": {"requests": [], "targets": []}}
+    with pytest.raises(HTTPException) as failure:
+        publications.publishing_account(identity[0])
+    assert failure.value.status_code == 409
+    assert failure.value.detail["code"] == "problems_handle_required"

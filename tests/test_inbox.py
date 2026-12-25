@@ -10,7 +10,7 @@ from test_revisions import problem
 def call(client, user="author", action="list", key="", audience="problems"):
     req = InboxRequest(action=action, account_id=user, issued_at=int(time()), notification_id=key)
     signature = req.signature(audience, settings.sso_client_secret)
-    return client.post("/api/internal/inbox", headers={"X-ZOJ-Inbox": signature}, json=req.model_dump())
+    return client.post("/api/services/inbox", headers={"X-ZOJ-Inbox": signature}, json=req.model_dump())
 
 
 def test_practice_notices_and_account_stats(sharing, monkeypatch):

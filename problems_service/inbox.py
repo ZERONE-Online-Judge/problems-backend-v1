@@ -117,7 +117,7 @@ VISIBLE = """ FROM inbox_events AS e
  AND (e.submission_id IS NULL OR q.status='approved')"""
 
 
-@router.post("/internal/inbox", include_in_schema=False)
+@router.post("/services/inbox", include_in_schema=False)
 def inbox(query: InboxRequest, request: Request, response: Response, db: Connection = Depends(get_db)):
     response.headers["Cache-Control"] = "private, no-store"
     if not query.authenticated("problems", settings.sso_client_secret, request.headers):

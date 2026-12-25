@@ -360,3 +360,35 @@ def test_public_invite_link_identifies_only_the_public_group(client):
     assert message["body_text"].endswith(f"groups?scope=invitations&group={gid}")
     assert f"groups?scope=invitations&amp;group={gid}" in message["body_html"]
     assert result.json()["id"] not in message["body_text"]
+
+
+def test_cancel_only_outstanding_invites_by_inviter_or_owner(client, monkeypatch):
+    owner, helper, guest, member = map(signed_in, ("owner", "helper", "guest", "member"))
+    path = GROUPS + "/" + client.post(GROUPS, headers=owner, json=group("public")).json()["id"]
+    for handle, headers in [("guest", guest), ("helper", helper)]:
+        assert client.post(path + "/join", headers=headers).is_success
+        assert client.put(path + f"/members/{handle}/role", headers=owner, json={"role": "admin"}).is_success
+    sent = path + "/invitations"
+    def invite(headers):
+        return client.post(sent, json={"identifier": "member@example.org"}, headers=headers).json()["id"]
+
+    original = invite(helper)
+    monkeypatch.setattr("problems_service.sso.public_profiles", lambda ids: {
+        "member-private-id": {"handle":"member", "avatar_emoji":"🐈"}})
+    item, = client.get(path, headers=helper).json()["sent_invitations"]
+    assert item["avatar_emoji"] == "🐈" and "private-id" not in str(item)
+    assert "sent_invitations" not in client.get(path, headers=guest).json()
+    assert client.delete(sent + "/" + original, headers=guest).status_code == 404
+    assert client.delete(sent + "/" + original, headers=member).status_code == 403
+    assert client.delete(sent + "/" + original, headers=helper).status_code == 204
+    assert client.get(GROUPS + "/counts", headers=member).json()["invitations"] == 0
+    assert client.get(GROUPS + "/invitations", headers=member).json()["items"] == []
+    assert client.post(GROUPS + "/invitations/" + original, headers=member, json={"decision":"accept"}).status_code == 404
+    replacement = invite(helper)
+    assert replacement != original
+    assert client.delete(sent + "/" + original, headers=owner).status_code == 404
+    assert client.delete(sent + "/" + replacement, headers=owner).status_code == 204
+    accepted = invite(owner)
+    assert client.post(GROUPS + "/invitations/" + accepted, headers=member, json={"decision":"accept"}).is_success
+    assert client.delete(sent + "/" + accepted, headers=owner).status_code == 409
+    assert client.get(path,headers=member).json()["role"] == "member"

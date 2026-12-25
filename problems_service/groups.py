@@ -216,17 +216,29 @@ def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
         (row["id"],),
     ).fetchall() if row["role"] else []
     sent = {}
-    if row["role"] == "owner":
-        sent["sent_invitations"] = [dict(item) for item in db.execute(
+    if row["role"] and viewer:
+        # Only the owner sees the complete history. Other members can manage
+        # their own outstanding invitations even after a role change.
+        outgoing = [dict(item) for item in db.execute(
             "SELECT id, account_id, target_handle, inviter_account_id, inviter_handle, created_at, status FROM study_group_invitations "
-            "WHERE group_id = ? ORDER BY status = 'pending' DESC, created_at DESC, id", (row["id"],)
+            "WHERE group_id = ? AND (? OR (status='pending' AND inviter_account_id=?)) "
+            "ORDER BY status = 'pending' DESC, created_at DESC, id",
+            (row["id"], row["role"] == "owner", viewer.account_id),
         )]
+        if row["role"] == "owner" or outgoing:
+            sent["sent_invitations"] = outgoing
     invitations = sent.get("sent_invitations", [])
     owners = {row["owner_id"], *(m["account_id"] for m in members)}
     for invite in invitations:
         owners.update((invite["account_id"], invite["inviter_account_id"]))
     tiers = account_tiers(owners)
+    profiles = sso.public_profiles(item["account_id"] for item in invitations[:100])
     for invite in invitations:
+        profile = profiles.get(invite["account_id"])
+        if isinstance(profile, dict) and profile.get("handle") == invite["target_handle"]:
+            for field in ("avatar_url", "avatar_emoji"):
+                if isinstance(profile.get(field), str):
+                    invite[field] = profile[field]
         invite["target_tier"] = tiers.get(invite.pop("account_id"))
         invite["inviter_tier"] = tiers.get(invite.pop("inviter_account_id"))
     return {
@@ -437,6 +449,24 @@ def invite(group_id: GroupId, payload: GroupInvite, db: Db, member: Member):
     else:
         invitation["mail_queued"] = None
     return invitation
+
+
+@router.delete("/{group_id}/invitations/{invitation_id}", status_code=204)
+def cancel_invitation(group_id: GroupId, invitation_id: GroupId, db: Db, member: Member):
+    # Serialize with accept, decline, direct join and re-invitation. Old IDs
+    # must never revoke a replacement invitation or remove an accepted member.
+    db.execute("BEGIN IMMEDIATE")
+    group = _group(db, group_id, member, ROLES)
+    row = db.execute(
+        "SELECT status, inviter_account_id FROM study_group_invitations WHERE group_id=? AND id=?",
+        (group_id, invitation_id),
+    ).fetchone()
+    if row is None or (group["role"] != "owner" and row["inviter_account_id"] != member.account_id):
+        raise HTTPException(404, detail="취소할 수 있는 초대를 찾을 수 없습니다.")
+    if row["status"] != "pending":
+        raise HTTPException(409, detail="이미 응답한 초대는 취소할 수 없습니다.")
+    db.execute("DELETE FROM study_group_invitations WHERE group_id=? AND id=? AND status='pending'",
+               (group_id, invitation_id))
 
 
 @router.delete("/{group_id}/members/me", status_code=204)

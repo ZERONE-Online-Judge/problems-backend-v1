@@ -1,5 +1,6 @@
 """Public discussions and their moderation on the Problems database."""
 
+import time
 from sqlite3 import Connection, Row
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -7,6 +8,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from . import inbox
 from . import community_files as files, sso
 from .user_rating import account_tiers, tiered, with_tier
 from .operator_badges import badge
@@ -106,7 +108,7 @@ class EditPost(PostText):
 
 def init_community(connection: Connection) -> None:
     with connection:
-        connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + files.SCHEMA)
+        connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + files.SCHEMA + inbox.SCHEMA)
         columns = {row[1] for row in connection.execute("PRAGMA table_info(community_posts)")}
         if "question_type" not in columns:
             connection.execute("ALTER TABLE community_posts ADD COLUMN " + QUESTION_TYPE_COLUMN)
@@ -124,6 +126,9 @@ def init_community(connection: Connection) -> None:
         connection.execute("CREATE INDEX IF NOT EXISTS community_roots ON community_comments(post_id,root_id,created_at,comment_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS community_replies ON community_comments(root_id,created_at,comment_id)")
         connection.execute("CREATE INDEX IF NOT EXISTS community_targets ON community_comments(reply_to_id)")
+    with connection:
+        connection.execute("DELETE FROM inbox_events WHERE milestone IS NULL AND created_at<?",
+                           (int(time.time()) - inbox.RETENTION,))
     files.cleanup(connection)
 
 
@@ -387,7 +392,8 @@ async def create_comment_files(post_id: str, request: Request, db: Db, account: 
 
 def _create_comment(post_id, payload, db, account, uploads=()):
     db.execute("BEGIN IMMEDIATE")
-    _require_post(db, post_id)
+    post = _require_post(db, post_id)
+    target = None
     comment_id = uuid4().hex
     root = None
     if payload.reply_to_id:
@@ -397,6 +403,7 @@ def _create_comment(post_id, payload, db, account, uploads=()):
                   body, created_at, root_id, reply_to_id) VALUES(?,?,?,?,?,?,?,?)""",
                (comment_id, post_id, account.account_id, account.handle, payload.body, now(), root, payload.reply_to_id))
     files.attach(db, uploads, account.account_id, post_id, comment_id)
+    inbox.comment_created(db, post, comment_id, account.account_id, target)
     row = db.execute(COMMENT_SELECTION + " WHERE c.comment_id=?", (account.account_id, comment_id)).fetchone()
     attachments = files.by_entry(db, post_id, [row], False)
     return with_tier(_comment(row, account, attachments.get(comment_id, [])), account.account_id)
@@ -406,11 +413,13 @@ def _create_comment(post_id, payload, db, account, uploads=()):
 @router.delete("/posts/{post_id}/marks/{kind}")
 def post_mark(post_id: str, kind: Literal["like", "bookmark"], request: Request, db: Db, account: Member):
     db.execute("BEGIN IMMEDIATE")
-    _require_post(db, post_id)
+    post = _require_post(db, post_id)
     sql = ("INSERT OR IGNORE INTO community_post_marks(post_id,account_id,kind) VALUES(?,?,?)"
            if request.method == "PUT" else
            "DELETE FROM community_post_marks WHERE post_id=? AND account_id=? AND kind=?")
-    db.execute(sql, (post_id, account.account_id, kind))
+    changed = db.execute(sql, (post_id, account.account_id, kind)).rowcount
+    if changed and kind == "like" and request.method == "PUT":
+        inbox.like_added(db, post, account.account_id)
     return {"active": request.method == "PUT"}
 
 
@@ -418,11 +427,13 @@ def post_mark(post_id: str, kind: Literal["like", "bookmark"], request: Request,
 @router.delete("/posts/{post_id}/comments/{comment_id}/like")
 def comment_like(post_id: str, comment_id: str, request: Request, db: Db, account: Member):
     db.execute("BEGIN IMMEDIATE")
-    _require_comment(db, post_id, comment_id)
+    comment = _require_comment(db, post_id, comment_id)
     sql = ("INSERT OR IGNORE INTO community_comment_likes(comment_id,account_id) VALUES(?,?)"
            if request.method == "PUT" else
            "DELETE FROM community_comment_likes WHERE comment_id=? AND account_id=?")
-    db.execute(sql, (comment_id, account.account_id))
+    changed = db.execute(sql, (comment_id, account.account_id)).rowcount
+    if changed and request.method == "PUT":
+        inbox.like_added(db, comment, account.account_id)
     return {"active": request.method == "PUT"}
 
 

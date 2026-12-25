@@ -197,7 +197,10 @@ def editor_snapshot(manifest, old, payloads, number):
 
     old_sets = doc["testsets"]
     prepared, names = {}, set()
-    for native in manifest["testcase_sets"]:
+    # Choose the live suite before matching older versions with overlapping
+    # checksums. Editor defaults to the first set on verification and export.
+    active_name = None
+    for native in sorted(manifest["testcase_sets"], key=lambda ts: not ts["is_active"]):
         cases = native["testcases"]
         wanted = {(payloads[c["input"]]["sha256"], payloads[c["output"]]["sha256"]) for c in cases}
         candidates = [(len(wanted & {(t.get("input_sha"), t.get("answer_sha")) for t in ts.get("tests", {}).values()}), name)
@@ -207,6 +210,8 @@ def editor_snapshot(manifest, old, payloads, number):
         while name in names:
             name += "_copy"
         names.add(name)
+        if native["is_active"]:
+            active_name = name
         previous = deepcopy(old_sets.get(name, {}))
         old_tests = previous.get("tests", {})
         tests = {}
@@ -247,6 +252,12 @@ def editor_snapshot(manifest, old, payloads, number):
             for item in tests.values():
                 item.update(group="", points=0)
         prepared[name] = previous
+    if active_name is None:
+        # A draft may have examples and old versions but no judge cases yet.
+        active_name = "tests"
+        while active_name in names:
+            active_name += "_new"
+        prepared = {active_name: {"tests": {}, "script": ""}, **prepared}
     doc["testsets"] = prepared
     # Native example text is independent of the active judge suite. Preserve it
     # as Editor sample tests, adding private sample blobs when it was never a
@@ -276,7 +287,7 @@ def editor_snapshot(manifest, old, payloads, number):
         if len(inp) > 65536 or len(out) > 65536 or len(note) > 200:
             raise ValueError("현재 예제는 Editor 문서 길이 한도를 벗어납니다.")
         ih, oh = sample_blob(inp), sample_blob(out)
-        candidates = [t for ts in prepared.values() for t in ts["tests"].values()
+        candidates = [t for t in prepared[active_name]["tests"].values()
                       if t["input_sha"] == ih and t["answer_sha"] == oh]
         test = candidates[0] if candidates else {"index": ordinal, "input_sha": ih, "answer_sha": oh,
                                                "command": "", "group": "", "points": 0}
@@ -301,6 +312,6 @@ def editor_snapshot(manifest, old, payloads, number):
     missing = references(doc) - set(by_sha)
     if missing:
         raise ValueError("Editor 문서가 누락된 파일을 참조합니다.")
-    return {"format": "zoj-editor-source-v1", "verified": False, "document": doc, "source_document": deepcopy(doc),
+    return {"active_testset": active_name, "format": "zoj-editor-source-v1", "verified": False, "document": doc, "source_document": deepcopy(doc),
             "revision": number, "document_hash": hashlib.sha256(encoded(doc)).hexdigest(),
             "blobs": {sha: item["path"] for sha, item in by_sha.items()}}

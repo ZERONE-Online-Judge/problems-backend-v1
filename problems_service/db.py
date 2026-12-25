@@ -69,10 +69,6 @@ CREATE TABLE IF NOT EXISTS submission_batch_runs (
     result TEXT,
     PRIMARY KEY(submission_id, batch_index)
 );
-CREATE TABLE IF NOT EXISTS editor_transfers (
-    token_hash TEXT PRIMARY KEY, actor_id TEXT NOT NULL, kind TEXT NOT NULL,
-    reference TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, expires_at INTEGER NOT NULL
-);
 CREATE TABLE IF NOT EXISTS editor_nonces (
     nonce TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL

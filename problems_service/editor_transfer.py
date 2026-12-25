@@ -1,6 +1,8 @@
 """One-use handoffs from the authenticated author or management page to Editor."""
 
 import hashlib
+import json
+import os
 import re
 import secrets
 import time
@@ -15,6 +17,7 @@ from . import core_admin, management, publication_updates as updates, publicatio
 from .admin_access import AdminActor, require
 from .auth import ProblemsUser, require_problems_user
 from .db import connect
+from .config import settings
 
 router = APIRouter()
 EXPORT = "/editor/problems/export"
@@ -46,14 +49,29 @@ def allowed(kind, permissions):
     return "problems.review.view" in permissions
 
 
-def issue(db, actor_id, mode, reference, row):
+def ticket_directory():
+    directory = settings.data_dir / "editor-transfers"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    return directory
+
+
+def issue(actor_id, mode, reference, row):
+    directory = ticket_directory()
+    expires = int(time.time()) + TTL
+    for entry in directory.iterdir():
+        try:
+            if entry.stat().st_mtime + TTL <= time.time():
+                entry.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
     token = secrets.token_hex(32)
     digest = hashlib.sha256(token.encode()).hexdigest()
-    expires = int(time.time()) + TTL
     revision = (row["revision_number"] or 1) if mode in ("published", "author") else row["source_revision"]
-    db.execute("DELETE FROM editor_transfers WHERE expires_at <= ?", (int(time.time()),))
-    db.execute("INSERT INTO editor_transfers VALUES (?,?,?,?,?,?,?)",
-               (digest, actor_id, mode, reference, revision, row["digest"], expires))
+    # Keep only a hash of the credential. The ticket holds no ZIP or session.
+    fd = os.open(directory / digest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump({"actor_id": actor_id, "kind": mode, "reference": reference, "revision": revision,
+                   "digest": row["digest"], "expires": expires}, stream)
     return {"token": token}
 
 
@@ -63,7 +81,7 @@ def operator_transfer(body: Source, db: publications.Db,
     if not allowed(body.kind, actor.permissions):
         raise HTTPException(403, "에디터로 가져올 권한이 없습니다.")
     row = source(db, body.kind, body.reference)
-    return {"data": issue(db, actor.account_id, body.kind, body.reference, row)}
+    return {"data": issue(actor.account_id, body.kind, body.reference, row)}
 
 
 @router.post("/problems/{problem_id}/editor-transfer")
@@ -73,18 +91,22 @@ def author_transfer(problem_id: publications.ProblemId, db: publications.Db, res
     row = publications.find_problem(db, problem_id)
     if not publications.owns_source(row, viewer.account_id):
         raise HTTPException(403, "직접 공개한 문제만 가져올 수 있습니다.")
-    return issue(db, viewer.account_id, "author", str(problem_id), row)
+    return issue(viewer.account_id, "author", str(problem_id), row)
 
 
 def redeem(email, digest):
     author = publications.publishing_account(email)
     access = updates.author_access(author)
+    path = ticket_directory() / digest
+    denied = HTTPException(403, "같은 계정으로 원래 화면에서 다시 열어 주세요. 전송 링크는 5분간 한 번만 유효합니다.")
+    try:
+        ticket = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        raise denied
+    if ticket["actor_id"] != author["account_id"] or ticket["expires"] <= time.time():
+        raise denied
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        ticket = db.execute("SELECT * FROM editor_transfers WHERE token_hash=? AND actor_id=? AND expires_at>?",
-                            (digest, author["account_id"], int(time.time()))).fetchone()
-        if not ticket:
-            raise HTTPException(403, "같은 계정으로 원래 화면에서 다시 열어 주세요. 전송 링크는 5분간 한 번만 유효합니다.")
         kind, ref = ticket["kind"], ticket["reference"]
         row = source(db, kind, ref)
         if kind == "author":
@@ -97,7 +119,11 @@ def redeem(email, digest):
             revision = management.current(db, int(ref))
         if ticket["digest"] != row["digest"] or (revision and ticket["revision"] != revision["number"]):
             raise HTTPException(409, "문제가 변경되었습니다. 최신 버전에서 다시 열어 주세요.")
-        db.execute("DELETE FROM editor_transfers WHERE token_hash=?", (digest,))
+        # Only the successful unlink may proceed, including across API replicas.
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            raise denied
     if revision:
         response = management.current_package(revision, ref)
         kind = "published"

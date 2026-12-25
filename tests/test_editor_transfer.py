@@ -63,8 +63,8 @@ def test_operator_transfer_is_single_use_owner_bound_and_rechecked(bridge):
         assert json.loads(archive.read("manifest.json"))["problem"]["title"] == "Editor"
     assert fetch(client, token).status_code == 403
     expired = issue().json()["data"]["token"]
-    with connect() as db:
-        db.execute("UPDATE editor_transfers SET expires_at=0")
+    path = settings.data_dir / "editor-transfers" / hashlib.sha256(expired.encode()).hexdigest()
+    path.write_text(json.dumps({**json.loads(path.read_text()), "expires":0}))
     assert fetch(client, expired).status_code == 403
 
 
@@ -117,3 +117,12 @@ def test_update_review_exports_pending_revision_not_published_version(bridge):
     response = fetch(client, token)
     assert response.content == body
     assert response.headers["X-ZOJ-Revision"] == "7"
+
+
+def test_parallel_redemption_only_streams_once(bridge):
+    from concurrent.futures import ThreadPoolExecutor
+    client, _ = bridge
+    token = client.post(BASE+"/editor-transfer",json={"kind":"published","reference":"1"}).json()["data"]["token"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(lambda _: fetch(client, token).status_code, range(2)))
+    assert sorted(statuses) == [200,403]

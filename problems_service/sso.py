@@ -21,7 +21,7 @@ def call(action, body):
             str(settings.sso_api_url).rstrip("/") + "/services/problems/" + action,
             json=body,
             headers={"Authorization": "Bearer " + secret.get_secret_value()},
-            timeout=0.6 if action == "operator-badges" else 5, trust_env=False, follow_redirects=False,
+            timeout=0.6 if action in {"operator-badges", "public-profiles"} else 5, trust_env=False, follow_redirects=False,
         )
         data = response.json()
     except (httpx.HTTPError, ValueError):
@@ -51,3 +51,15 @@ def call(action, body):
     if not isinstance(data.get("data"), dict):
         raise HTTPException(503, detail="ZOJ SSO 응답을 읽을 수 없습니다.")
     return data["data"]
+
+
+def public_profiles(account_ids):
+    """Fetch one page of optional identity decorations, without blocking a board on SSO failure."""
+    ids = sorted({uid for uid in account_ids if uid})
+    if not ids or not enabled():
+        return {}
+    try:
+        profiles = call("public-profiles", {"account_ids": ids}).get("profiles")
+    except HTTPException:
+        return {}
+    return profiles if isinstance(profiles, dict) else {}

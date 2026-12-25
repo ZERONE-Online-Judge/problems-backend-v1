@@ -308,3 +308,44 @@ def test_animated_images_rotation_and_attachment_replacement(community, tmp_path
     assert response.status_code == 422
     assert len(list(media.directory().iterdir())) == 2
     assert community.get(url).json()["post"]["attachments"] == [animated, rotated]
+
+
+def test_board_fetches_current_public_avatars_once_per_page(community, monkeypatch):
+    from fastapi import HTTPException
+    from problems_service import sso
+
+    post = community.post(POSTS, json={"category": "general", "title": "Hello", "body": "Hello"}, headers=ALICE).json()
+    url = POSTS + "/" + post["post_id"]
+    comments = url + "/comments"
+    root = community.post(comments, headers=BOB, json={"body": "Hi"}).json()["comment_id"]
+    community.post(comments, headers=BOB, json={"body": "Again"})
+    community.post(comments, headers=ALICE, json={"body": "Ok", "reply_to_id": root})
+    calls = []
+    alice, bob = "alice-secret-account-id", "bob-secret-account-id"
+    profiles = {alice: {"handle": "alice", "avatar_emoji": "🐧", "email": "private"},
+                bob: {"handle": "bob", "avatar_url": "photo.webp"}}
+
+    def lookup(action, payload):
+        if action == "operator-badges":
+            return {"badges": {}}
+        assert action == "public-profiles"
+        calls.append(payload["account_ids"])
+        if not profiles:
+            raise HTTPException(503)
+        return {"profiles": profiles}
+
+    monkeypatch.setattr(sso, "enabled", lambda: True)
+    monkeypatch.setattr(sso, "call", lookup)
+    response = community.get(url)
+    assert calls == [[alice, bob]]
+    assert "secret-account-id" not in response.text and "private" not in response.text
+    assert response.json()["post"]["avatar_emoji"] == "🐧"
+    assert [c["avatar_url"] for c in response.json()["comments"]] == ["photo.webp"] * 2
+    profiles[alice]["avatar_emoji"] = "🚀"
+    replies = comments + "/" + root + "/replies"
+    assert community.get(replies).json()["items"][0]["avatar_emoji"] == "🚀"
+    assert calls[-1] == [alice]
+    profiles[bob]["handle"] = "new_handle"
+    assert "avatar_url" not in community.get(url).json()["comments"][0]
+    profiles.clear()
+    assert "avatar_emoji" not in community.get(url).json()["post"]

@@ -14,6 +14,8 @@ class ProblemsUser(BaseModel):
     handle: str | None = None
     is_service_master: bool = False
     display_name: str | None = None
+    avatar_url: str | None = None
+    avatar_emoji: str | None = None
     permissions: list[str] = []
     can_access_admin: bool = False
 

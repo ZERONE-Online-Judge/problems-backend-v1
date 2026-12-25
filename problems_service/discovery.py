@@ -55,7 +55,7 @@ def public_profile(
     problems_only: bool = False,
 ):
     # Handles can change. Only the current owner determines whose solves to show.
-    account = sso.call("accounts/by-handle", {"handle": handle})
+    account = sso.call("public-profiles/by-handle", {"handle": handle})
     if account.get("handle") != handle or not account.get("account_id") or account.get("suspended"):
         raise HTTPException(404, detail="공개 프로필을 찾을 수 없습니다.")
     owner = account["account_id"]
@@ -65,6 +65,6 @@ def public_profile(
         "handle": handle,
         "avatar_url": account.get("avatar_url"),
         "avatar_emoji": account.get("avatar_emoji"),
-        "service_admin": bool(account.get("is_service_master") or account.get("can_access_admin")),
+        "service_admin": bool(account.get("service_admin")),
         **profile_stats(db, owner, limit, offset, unsolved_offset, problems_only),
     }

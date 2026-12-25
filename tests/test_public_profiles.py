@@ -25,11 +25,11 @@ def test_profile_counts_distinct_public_solves_and_ties(sharing, monkeypatch):
         db.execute("UPDATE submissions SET author_handle='previous' WHERE account_id='author'")
 
     def lookup(action, data):
-        assert action == "accounts/by-handle"
+        assert action == "public-profiles/by-handle"
         handle = data["handle"]
         return {"account_id":handle, "handle":handle, "email":"hidden",
                 "avatar_url":"https://sso.zoj.kr/api/public/avatars/test/v.webp",
-                "can_access_admin":True, "display_name":"hidden", "suspended":handle=="blocked"}
+                "service_admin":True, "display_name":"hidden", "suspended":handle=="blocked"}
 
     monkeypatch.setattr(sso, "call", lookup)
     def profile(who="author", **params):

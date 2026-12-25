@@ -7,7 +7,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from . import community_files as files
+from . import community_files as files, sso
 from .user_rating import account_tiers, tiered, with_tier
 from .operator_badges import badge
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
@@ -303,6 +303,18 @@ def download_file(file_id: EntryId, request: Request, db: Db):
     return files.download(db, file_id, request)
 
 
+def _add_avatars(rows, items):
+    profiles = sso.public_profiles(row["author_account_id"] for row in rows)
+    for row, item in zip(rows, items, strict=True):
+        profile = profiles.get(row["author_account_id"])
+        # Never pair a historical handle or deleted comment with a different identity.
+        if not isinstance(profile, dict) or not item["author_handle"] or profile.get("handle") != item["author_handle"]:
+            continue
+        for field in ("avatar_url", "avatar_emoji"):
+            if isinstance(profile.get(field), str):
+                item[field] = profile[field]
+
+
 @router.get("/posts/{post_id}")
 def get_post(
     post_id: str,
@@ -325,10 +337,13 @@ def get_post(
     attachments = files.by_entry(db, post_id, comments)
     tiers = account_tiers(row["author_account_id"] for row in [post, *comments])
     next_offset = comment_offset + comment_limit
+    article = with_tier(_post(post, viewer, attachments.get(None, [])), post["author_account_id"], tiers)
+    items = [with_tier(_comment(row, viewer, attachments.get(row["comment_id"], [])),
+                       row["author_account_id"], tiers) for row in comments]
+    _add_avatars([post, *comments], [article, *items])
     return {
-        "post": with_tier(_post(post, viewer, attachments.get(None, [])), post["author_account_id"], tiers),
-        "comments": [with_tier(_comment(row, viewer, attachments.get(row["comment_id"], [])),
-                               row["author_account_id"], tiers) for row in comments],
+        "post": article,
+        "comments": items,
         "comments_total": total,
         "comments_next_offset": next_offset if next_offset < total else None,
     }
@@ -355,8 +370,9 @@ def replies(post_id: str, comment_id: str, db: Db, viewer: Viewer,
                       (_viewer(viewer), post_id, comment_id, limit, offset)).fetchall()
     total = db.execute("SELECT count(*) FROM community_comments WHERE root_id=?", (comment_id,)).fetchone()[0]
     attachments = files.by_entry(db, post_id, rows, False)
-    return {"items": tiered(rows, lambda r: _comment(r, viewer, attachments.get(r["comment_id"], []))),
-            "total": total}
+    items = tiered(rows, lambda r: _comment(r, viewer, attachments.get(r["comment_id"], [])))
+    _add_avatars(rows, items)
+    return {"items": items, "total": total}
 
 
 @router.post("/posts/{post_id}/comments", status_code=201)

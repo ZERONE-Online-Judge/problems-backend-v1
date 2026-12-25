@@ -98,9 +98,12 @@ def test_active_problems_bearer_and_restore_report_sso_suspension(monkeypatch):
     bearer = {"Authorization": "Bearer shared-access-token"}
     response = client.get(ROUTE + "/problems-id", headers=bearer)
     assert response.json()["data"]["is_service_master"] is True
+    subject.update(avatar_emoji="🐧", avatar_url="https://sso.zoj.kr/api/public/avatars/test/photo.webp")
     subject["is_service_master"] = False
     response = client.get(ROUTE + "/problems-id", headers=bearer)
     assert response.json()["data"]["is_service_master"] is False
+    assert response.json()["data"]["avatar_emoji"] == "🐧"
+    assert response.json()["data"]["avatar_url"] == subject["avatar_url"]
 
     state["suspended"] = True
     client.cookies.set(sso.COOKIE, "old-browser-cookie")

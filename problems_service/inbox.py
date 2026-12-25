@@ -91,7 +91,7 @@ def project(row):
         score = row["score"]
         if score is not None and row["status"] not in {"compile_error", "system_error"}:
             label = f"{score}점"
-        title = ("재채점 결과" if kind == "rejudging" else "채점 결과") + " · " + label
+        title = ("재채점 결과" if kind == "rejudging" else "채점 결과") + f" ({label})"
         body = f'{row["problem_id"]:05d} {row["problem_title"]}'
         href = "/problems/status?submission_id=" + quote(str(row["submission_number"] or row["submission_id"]), safe="")
     else:

@@ -33,7 +33,7 @@ def test_practice_notices_and_account_stats(sharing, monkeypatch):
     assert stats["submission_count"] == 1 and "top_problems" not in stats["rating"]
     finish(entry["id"], "wrong_answer", 52)
     updated = call(client).json()
-    assert updated["unread_count"] == 1 and updated["items"][0]["title"] == "재채점 결과 · 52점"
+    assert updated["unread_count"] == 1 and updated["items"][0]["title"] == "재채점 결과 (52점)"
 
 
 def test_comments_and_milestones(sharing, monkeypatch):

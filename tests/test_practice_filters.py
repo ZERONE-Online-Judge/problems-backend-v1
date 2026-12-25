@@ -239,6 +239,7 @@ def test_additive_policy_migration_does_not_rewrite_existing_records(sharing):
     with connect()as db:
         db.execute('ALTER TABLE submission_sharing DROP COLUMN code_public_only_when_accepted')
         db.execute('ALTER TABLE community_posts DROP COLUMN question_type')
+        db.execute('ALTER TABLE community_posts DROP COLUMN edited_at')
         db.execute("""INSERT INTO community_posts(post_id,author_account_id,author_handle,title,body,category,created_at)
                     VALUES('legacy','author','author','질문','본문','question',?)""",(now(),))
         before={table:[tuple(row)for row in db.execute('SELECT * FROM '+table)]for table in
@@ -251,6 +252,7 @@ def test_additive_policy_migration_does_not_rewrite_existing_records(sharing):
         assert [tuple(row)for row in db.execute('SELECT '+columns+' FROM submission_sharing')]==before['submission_sharing']
         assert db.execute('SELECT code_public_only_when_accepted FROM submission_sharing').fetchone()[0]==0
         assert db.execute("SELECT question_type FROM community_posts WHERE post_id='legacy'").fetchone()[0]is None
+        assert db.execute("SELECT edited_at FROM community_posts WHERE post_id='legacy'").fetchone()[0] is None
         assert [tuple(row)for row in db.execute('SELECT post_id,author_account_id,author_handle,title,body,category,problem_id,created_at FROM community_posts')]==before['community_posts']
     assert browser.get('/api/submissions/'+original['id'],headers=headers('author')).json()['code_public']is True
     assert browser.get('/api/community/posts/legacy').json()['post']['question_type']=='question'

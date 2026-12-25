@@ -4,9 +4,10 @@ from sqlite3 import Connection, Row
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from . import community_files as files
 from .user_rating import account_tiers, tiered, with_tier
 from .operator_badges import badge
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
@@ -41,6 +42,18 @@ CREATE TABLE IF NOT EXISTS community_comments (
 );
 CREATE INDEX IF NOT EXISTS community_comments_thread
     ON community_comments(post_id, created_at, comment_id);
+CREATE TABLE IF NOT EXISTS community_post_marks (
+    post_id TEXT NOT NULL REFERENCES community_posts(post_id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('like','bookmark')),
+    PRIMARY KEY(post_id, kind, account_id)
+);
+CREATE INDEX IF NOT EXISTS community_marks_account ON community_post_marks(account_id, kind, post_id);
+CREATE TABLE IF NOT EXISTS community_comment_likes (
+    comment_id TEXT NOT NULL REFERENCES community_comments(comment_id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    PRIMARY KEY(comment_id, account_id)
+);
 """
 
 Db = Annotated[Connection, Depends(get_db)]
@@ -53,10 +66,13 @@ QUESTION_TYPE_COLUMN = ("question_type TEXT CHECK(question_type IS NULL OR quest
 ProblemId = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*$", max_length=18)]
 
 
-class NewPost(BaseModel):
+class PostText(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)]
     body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10000)]
+
+
+class NewPost(PostText):
     category: Category
     problem_id: ProblemId | None = None
     question_type: QuestionType | None = None
@@ -68,18 +84,47 @@ class NewPost(BaseModel):
         return self
 
 
-class NewComment(BaseModel):
+class CommentText(BaseModel):
     model_config = ConfigDict(extra="forbid")
     body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 
 
+EntryId = Annotated[str, StringConstraints(pattern="^[0-9a-f]{32}$")]
+
+
+class NewComment(CommentText):
+    reply_to_id: EntryId | None = None
+
+
+class EditComment(CommentText):
+    remove_files: list[EntryId] = Field(default_factory=list, max_length=files.MAX_FILES)
+
+
+class EditPost(PostText):
+    remove_files: list[EntryId] = Field(default_factory=list, max_length=files.MAX_FILES)
+
+
 def init_community(connection: Connection) -> None:
-    connection.executescript(SCHEMA)
     with connection:
-        connection.execute("BEGIN IMMEDIATE")
+        connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + files.SCHEMA)
         columns = {row[1] for row in connection.execute("PRAGMA table_info(community_posts)")}
         if "question_type" not in columns:
             connection.execute("ALTER TABLE community_posts ADD COLUMN " + QUESTION_TYPE_COLUMN)
+        if "edited_at" not in columns:
+            connection.execute("ALTER TABLE community_posts ADD COLUMN edited_at TEXT")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(community_comments)")}
+        for name, definition in (
+            ("edited_at", "TEXT"),
+            ("root_id", "TEXT REFERENCES community_comments(comment_id) ON DELETE CASCADE"),
+            ("reply_to_id", "TEXT REFERENCES community_comments(comment_id) ON DELETE SET NULL"),
+            ("deleted", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in columns:
+                connection.execute(f"ALTER TABLE community_comments ADD COLUMN {name} {definition}")
+        connection.execute("CREATE INDEX IF NOT EXISTS community_roots ON community_comments(post_id,root_id,created_at,comment_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS community_replies ON community_comments(root_id,created_at,comment_id)")
+        connection.execute("CREATE INDEX IF NOT EXISTS community_targets ON community_comments(reply_to_id)")
+    files.cleanup(connection)
 
 
 def _can_delete(row: Row, account: ProblemsUser | None) -> bool:
@@ -88,7 +133,7 @@ def _can_delete(row: Row, account: ProblemsUser | None) -> bool:
     ))
 
 
-def _post(row: Row, account: ProblemsUser | None) -> dict:
+def _post(row, account, attachments=()):
     return {
         "post_id": row["post_id"],
         "author_handle": row["author_handle"],
@@ -101,32 +146,67 @@ def _post(row: Row, account: ProblemsUser | None) -> dict:
         "problem_title": row["problem_title"],
         "created_at": row["created_at"],
         "comment_count": row["comment_count"],
+        "bookmarked": bool(row["bookmarked"]),
+        "attachment_count": row["attachment_count"],
         "can_delete": _can_delete(row, account),
+        "can_edit": bool(account and account.handle and row["author_account_id"] == account.account_id),
+        "edited_at": row["edited_at"],
+        "like_count": row["like_count"],
+        "liked": bool(row["liked"]),
+        "attachments": list(attachments),
     }
 
 
-def _comment(row: Row, account: ProblemsUser | None) -> dict:
+def _comment(row, account, attachments=()):
     return {
         "comment_id": row["comment_id"],
+        "deleted": bool(row["deleted"]),
+        "root_id": row["root_id"],
+        "reply_count": row["reply_count"],
+        "reply_to_handle": row["reply_to_handle"] or None,
+        "is_author": bool(row["is_author"]),
         "author_handle": row["author_handle"],
         **badge(row["author_account_id"], row["author_handle"]),
         "body": row["body"],
         "created_at": row["created_at"],
-        "can_delete": _can_delete(row, account),
+        "can_delete": not row["deleted"] and _can_delete(row, account),
+        "can_edit": bool(account and account.handle and row["author_account_id"] == account.account_id),
+        "edited_at": row["edited_at"],
+        "like_count": row["like_count"],
+        "liked": bool(row["liked"]),
+        "attachments": list(attachments),
     }
 
 
 POST_SELECTION = """
-SELECT posts.*, linked_problem.title AS problem_title, (
-    SELECT count(*) FROM community_comments AS comments WHERE comments.post_id = posts.post_id
+SELECT posts.*, linked_problem.title AS problem_title,
+    (SELECT count(*) FROM community_post_marks WHERE post_id=posts.post_id AND kind='like') AS like_count,
+    EXISTS(SELECT 1 FROM community_post_marks WHERE post_id=posts.post_id AND kind='like' AND account_id=?) AS liked,
+    EXISTS(SELECT 1 FROM community_post_marks WHERE post_id=posts.post_id AND kind='bookmark' AND account_id=?) AS bookmarked,
+    (SELECT count(*) FROM community_files WHERE post_id=posts.post_id AND comment_id IS NULL) AS attachment_count, (
+    SELECT count(*) FROM community_comments AS comments WHERE comments.post_id = posts.post_id AND NOT comments.deleted
 ) AS comment_count FROM community_posts AS posts
 LEFT JOIN publications AS linked_problem
     ON linked_problem.id = posts.problem_id AND linked_problem.status = 'approved'
 """
 
 
-def _require_post(db: Connection, post_id: str) -> Row:
-    row = db.execute(POST_SELECTION + " WHERE posts.post_id = ?", (post_id,)).fetchone()
+COMMENT_SELECTION = """
+SELECT c.*, p.author_account_id=c.author_account_id AS is_author, target.author_handle AS reply_to_handle,
+    (SELECT count(*) FROM community_comments WHERE root_id=c.comment_id) AS reply_count,
+    (SELECT count(*) FROM community_comment_likes WHERE comment_id=c.comment_id) AS like_count,
+    EXISTS(SELECT 1 FROM community_comment_likes WHERE comment_id=c.comment_id AND account_id=?) AS liked
+FROM community_comments c JOIN community_posts p ON p.post_id=c.post_id
+LEFT JOIN community_comments target ON target.comment_id=c.reply_to_id
+"""
+
+
+def _viewer(account):
+    return account.account_id if account else None
+
+
+def _require_post(db: Connection, post_id: str, account=None) -> Row:
+    row = db.execute(POST_SELECTION + " WHERE posts.post_id = ?", (_viewer(account), _viewer(account), post_id)).fetchone()
     if row is None:
         raise HTTPException(404, detail="게시글을 찾을 수 없습니다.")
     return row
@@ -139,7 +219,7 @@ def list_posts(
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
     category: Category | None = None,
-    scope: Literal["all", "mine", "commented"] = "all",
+    scope: Literal["all", "mine", "commented", "bookmarked"] = "all",
     question_type: QuestionType | None = None,
     problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     q: Annotated[str, Query(max_length=120)] = "",
@@ -152,6 +232,8 @@ def list_posts(
             raise HTTPException(401, detail="로그인이 필요합니다.")
         if scope == "mine":
             conditions.append("posts.author_account_id = ?")
+        elif scope == "bookmarked":
+            conditions.append("posts.post_id IN (SELECT post_id FROM community_post_marks WHERE account_id=? AND kind='bookmark')")
         else:
             conditions.append("posts.post_id IN (SELECT post_id FROM community_comments WHERE author_account_id = ?)")
         parameters.append(viewer.account_id)
@@ -177,7 +259,7 @@ def list_posts(
     total = db.execute("SELECT count(*) FROM community_posts AS posts" + where, parameters).fetchone()[0]
     rows = db.execute(
         POST_SELECTION + where + " ORDER BY posts.created_at DESC, posts.post_id DESC LIMIT ? OFFSET ?",
-        (*parameters, limit, offset),
+        (_viewer(viewer), _viewer(viewer), *parameters, limit, offset),
     )
     return {
         "items": tiered(rows, lambda row: _post(row, viewer)),
@@ -188,6 +270,15 @@ def list_posts(
 
 @router.post("/posts", status_code=201)
 def create_post(payload: NewPost, db: Db, account: Member):
+    return _create_post(payload, db, account)
+
+
+@router.post("/posts/with-files", status_code=201)
+async def create_post_files(request: Request, db: Db, account: Member):
+    return await files.multipart(request, NewPost, _create_post, db=db, account=account)
+
+
+def _create_post(payload, db, account, uploads=()):
     post_id = uuid4().hex
     problem_id = int(payload.problem_id) if payload.problem_id is not None else None
     inserted = db.execute(
@@ -202,7 +293,14 @@ def create_post(payload: NewPost, db: Db, account: Member):
     )
     if not inserted.rowcount:
         raise HTTPException(404, detail="공개된 문제를 찾을 수 없습니다.")
-    return with_tier(_post(_require_post(db, post_id), account), account.account_id)
+    files.attach(db, uploads, account.account_id, post_id)
+    return with_tier(_post(_require_post(db, post_id, account), account,
+                           files.by_entry(db, post_id).get(None, [])), account.account_id)
+
+
+@router.get("/files/{file_id}")
+def download_file(file_id: EntryId, request: Request, db: Db):
+    return files.download(db, file_id, request)
 
 
 @router.get("/posts/{post_id}")
@@ -212,64 +310,189 @@ def get_post(
     viewer: Viewer,
     comment_limit: Annotated[int, Query(ge=1, le=100)] = 100,
     comment_offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+    sort: Literal["oldest", "latest", "popular"] = "oldest",
 ):
-    post = _require_post(db, post_id)
-    rows = db.execute(
-        """
-        SELECT * FROM community_comments WHERE post_id = ?
-        ORDER BY created_at, comment_id LIMIT ? OFFSET ?
-        """,
-        (post_id, comment_limit, comment_offset),
-    )
-    next_offset = comment_offset + comment_limit
-    comments_total = post["comment_count"]
-    comments = rows.fetchall()
+    db.execute("BEGIN")
+    post = _require_post(db, post_id, viewer)
+    order = {"oldest": "c.created_at", "latest": "c.created_at DESC",
+             "popular": "c.deleted, like_count DESC, c.created_at DESC"}[sort]
+    comments = db.execute(
+        COMMENT_SELECTION + " WHERE c.post_id=? AND c.root_id IS NULL ORDER BY " + order +
+        ", c.comment_id LIMIT ? OFFSET ?", (_viewer(viewer), post_id, comment_limit, comment_offset),
+    ).fetchall()
+    total = db.execute("SELECT count(*) FROM community_comments WHERE post_id=? AND root_id IS NULL",
+                       (post_id,)).fetchone()[0]
+    attachments = files.by_entry(db, post_id, comments)
     tiers = account_tiers(row["author_account_id"] for row in [post, *comments])
+    next_offset = comment_offset + comment_limit
     return {
-        "post": with_tier(_post(post, viewer), post["author_account_id"], tiers),
-        "comments": [with_tier(_comment(row, viewer), row["author_account_id"], tiers) for row in comments],
-        "comments_total": comments_total,
-        "comments_next_offset": next_offset if next_offset < comments_total else None,
+        "post": with_tier(_post(post, viewer, attachments.get(None, [])), post["author_account_id"], tiers),
+        "comments": [with_tier(_comment(row, viewer, attachments.get(row["comment_id"], [])),
+                               row["author_account_id"], tiers) for row in comments],
+        "comments_total": total,
+        "comments_next_offset": next_offset if next_offset < total else None,
     }
+
+
+def _require_comment(db, post_id, comment_id, *, include_deleted=False):
+    row = db.execute("SELECT * FROM community_comments WHERE post_id=? AND comment_id=?",
+                     (post_id, comment_id)).fetchone()
+    if not row or (row["deleted"] and not include_deleted):
+        raise HTTPException(404, "댓글을 찾을 수 없습니다.")
+    return row
+
+
+@router.get("/posts/{post_id}/comments/{comment_id}/replies")
+def replies(post_id: str, comment_id: str, db: Db, viewer: Viewer,
+            offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+            limit: Annotated[int, Query(ge=1, le=50)] = 20):
+    db.execute("BEGIN")
+    root = _require_comment(db, post_id, comment_id, include_deleted=True)
+    if root["root_id"]:
+        raise HTTPException(404, "원 댓글을 찾을 수 없습니다.")
+    rows = db.execute(COMMENT_SELECTION + """ WHERE c.post_id=? AND c.root_id=?
+                      ORDER BY c.created_at, c.comment_id LIMIT ? OFFSET ?""",
+                      (_viewer(viewer), post_id, comment_id, limit, offset)).fetchall()
+    total = db.execute("SELECT count(*) FROM community_comments WHERE root_id=?", (comment_id,)).fetchone()[0]
+    attachments = files.by_entry(db, post_id, rows, False)
+    return {"items": tiered(rows, lambda r: _comment(r, viewer, attachments.get(r["comment_id"], []))),
+            "total": total}
 
 
 @router.post("/posts/{post_id}/comments", status_code=201)
 def create_comment(post_id: str, payload: NewComment, db: Db, account: Member):
+    return _create_comment(post_id, payload, db, account)
+
+
+@router.post("/posts/{post_id}/comments/with-files", status_code=201)
+async def create_comment_files(post_id: str, request: Request, db: Db, account: Member):
+    return await files.multipart(request, NewComment, _create_comment, post_id=post_id, db=db, account=account)
+
+
+def _create_comment(post_id, payload, db, account, uploads=()):
+    db.execute("BEGIN IMMEDIATE")
+    _require_post(db, post_id)
     comment_id = uuid4().hex
-    inserted = db.execute(
-        """
-        INSERT INTO community_comments(comment_id, post_id, author_account_id, author_handle, body, created_at)
-        SELECT ?, post_id, ?, ?, ?, ? FROM community_posts WHERE post_id = ?
-        """,
-        (comment_id, account.account_id, account.handle, payload.body, now(), post_id),
-    )
-    if not inserted.rowcount:
-        raise HTTPException(404, detail="게시글을 찾을 수 없습니다.")
-    row = db.execute("SELECT * FROM community_comments WHERE comment_id = ?", (comment_id,)).fetchone()
-    return with_tier(_comment(row, account), account.account_id)
+    root = None
+    if payload.reply_to_id:
+        target = _require_comment(db, post_id, payload.reply_to_id)
+        root = target["root_id"] or target["comment_id"]
+    db.execute("""INSERT INTO community_comments(comment_id, post_id, author_account_id, author_handle,
+                  body, created_at, root_id, reply_to_id) VALUES(?,?,?,?,?,?,?,?)""",
+               (comment_id, post_id, account.account_id, account.handle, payload.body, now(), root, payload.reply_to_id))
+    files.attach(db, uploads, account.account_id, post_id, comment_id)
+    row = db.execute(COMMENT_SELECTION + " WHERE c.comment_id=?", (account.account_id, comment_id)).fetchone()
+    attachments = files.by_entry(db, post_id, [row], False)
+    return with_tier(_comment(row, account, attachments.get(comment_id, [])), account.account_id)
+
+
+@router.put("/posts/{post_id}/marks/{kind}")
+@router.delete("/posts/{post_id}/marks/{kind}")
+def post_mark(post_id: str, kind: Literal["like", "bookmark"], request: Request, db: Db, account: Member):
+    db.execute("BEGIN IMMEDIATE")
+    _require_post(db, post_id)
+    sql = ("INSERT OR IGNORE INTO community_post_marks(post_id,account_id,kind) VALUES(?,?,?)"
+           if request.method == "PUT" else
+           "DELETE FROM community_post_marks WHERE post_id=? AND account_id=? AND kind=?")
+    db.execute(sql, (post_id, account.account_id, kind))
+    return {"active": request.method == "PUT"}
+
+
+@router.put("/posts/{post_id}/comments/{comment_id}/like")
+@router.delete("/posts/{post_id}/comments/{comment_id}/like")
+def comment_like(post_id: str, comment_id: str, request: Request, db: Db, account: Member):
+    db.execute("BEGIN IMMEDIATE")
+    _require_comment(db, post_id, comment_id)
+    sql = ("INSERT OR IGNORE INTO community_comment_likes(comment_id,account_id) VALUES(?,?)"
+           if request.method == "PUT" else
+           "DELETE FROM community_comment_likes WHERE comment_id=? AND account_id=?")
+    db.execute(sql, (comment_id, account.account_id))
+    return {"active": request.method == "PUT"}
+
+
+@router.put("/posts/{post_id}")
+def edit_post(post_id: str, payload: EditPost, db: Db, account: Member):
+    return _edit(post_id, payload, db, account)
+
+
+@router.put("/posts/{post_id}/with-files")
+async def edit_post_files(post_id: str, request: Request, db: Db, account: Member):
+    return await files.multipart(request, EditPost, _edit, post_id=post_id, db=db, account=account)
+
+
+@router.put("/posts/{post_id}/comments/{comment_id}")
+def edit_comment(post_id: str, comment_id: str, payload: EditComment, db: Db, account: Member):
+    return _edit(post_id, payload, db, account, comment_id)
+
+
+@router.put("/posts/{post_id}/comments/{comment_id}/with-files")
+async def edit_comment_files(post_id: str, comment_id: str, request: Request, db: Db, account: Member):
+    return await files.multipart(request, EditComment, _edit, post_id=post_id, db=db, account=account,
+                                 comment_id=comment_id)
+
+
+def _edit(post_id, payload, db, account, comment_id=None, uploads=()):
+    db.execute("BEGIN IMMEDIATE")
+    entry = _require_comment(db, post_id, comment_id) if comment_id else _require_post(db, post_id)
+    if entry["author_account_id"] != account.account_id:
+        raise HTTPException(403, "작성자만 수정할 수 있습니다.")
+    stored = dict(db.execute("SELECT file_id,size FROM community_files WHERE post_id=? AND comment_id IS ?",
+                             (post_id, comment_id)))
+    remove = set(payload.remove_files)
+    if not remove.issubset(stored):
+        raise HTTPException(409, "첨부파일 목록이 바뀌었습니다. 새로고침 후 다시 시도해 주세요.")
+    keep = stored.keys() - remove
+    if (len(keep) + len(uploads) > files.MAX_FILES or
+            sum(stored[key] for key in keep) + sum(f.size for f in uploads) > files.MAX_BYTES):
+        raise HTTPException(413, "첨부파일은 최대 5개, 합계 200MB까지 등록할 수 있습니다.")
+    if not (remove or uploads or entry["body"] != payload.body or
+            (not comment_id and entry["title"] != payload.title)):
+        return {"edited_at": entry["edited_at"]}
+    edited_at = now()
+    if comment_id:
+        db.execute("UPDATE community_comments SET body=?,edited_at=? WHERE comment_id=?",
+                   (payload.body, edited_at, comment_id))
+    else:
+        db.execute("UPDATE community_posts SET title=?,body=?,edited_at=? WHERE post_id=?",
+                   (payload.title, payload.body, edited_at, post_id))
+    db.executemany("DELETE FROM community_files WHERE file_id=?", [(i,) for i in remove])
+    files.attach(db, uploads, account.account_id, post_id, comment_id)
+    db.commit()
+    files.discard(remove)
+    return {"edited_at": edited_at}
 
 
 @router.delete("/posts/{post_id}")
 def delete_post(post_id: str, db: Db, account: Member):
-    deleted = db.execute(
-        "DELETE FROM community_posts WHERE post_id = ? AND (author_account_id = ? OR ?)",
-        (post_id, account.account_id, account.is_service_master),
-    )
-    if not deleted.rowcount:
-        _require_post(db, post_id)
-        raise HTTPException(403, detail="게시글을 삭제할 권한이 없습니다.")
+    db.execute("BEGIN IMMEDIATE")
+    if not _can_delete(_require_post(db, post_id), account):
+        raise HTTPException(403, "게시글을 삭제할 권한이 없습니다.")
+    ids = [r[0] for r in db.execute("SELECT file_id FROM community_files WHERE post_id=?", (post_id,))]
+    db.execute("DELETE FROM community_posts WHERE post_id=?", (post_id,))
+    db.commit()
+    files.discard(ids)
     return {"deleted": True}
 
 
 @router.delete("/posts/{post_id}/comments/{comment_id}")
 def delete_comment(post_id: str, comment_id: str, db: Db, account: Member):
-    deleted = db.execute(
-        "DELETE FROM community_comments WHERE post_id = ? AND comment_id = ? AND (author_account_id = ? OR ?)",
-        (post_id, comment_id, account.account_id, account.is_service_master),
-    )
-    if not deleted.rowcount:
-        row = db.execute("SELECT comment_id FROM community_comments WHERE post_id = ? AND comment_id = ?", (post_id, comment_id)).fetchone()
-        if row is None:
-            raise HTTPException(404, detail="댓글을 찾을 수 없습니다.")
-        raise HTTPException(403, detail="댓글을 삭제할 권한이 없습니다.")
+    db.execute("BEGIN IMMEDIATE")
+    row = _require_comment(db, post_id, comment_id)
+    if not _can_delete(row, account):
+        raise HTTPException(403, "댓글을 삭제할 권한이 없습니다.")
+    ids = [r[0] for r in db.execute("SELECT file_id FROM community_files WHERE comment_id=?", (comment_id,))]
+    if db.execute("SELECT 1 FROM community_comments WHERE root_id=?", (comment_id,)).fetchone():
+        # Retain the conversation anchor without retaining the deleted author's data.
+        db.execute("DELETE FROM community_files WHERE comment_id=?", (comment_id,))
+        db.execute("DELETE FROM community_comment_likes WHERE comment_id=?", (comment_id,))
+        db.execute("""UPDATE community_comments SET deleted=1,body='',author_handle='',author_account_id='',
+                      edited_at=NULL WHERE comment_id=?""", (comment_id,))
+    else:
+        db.execute("DELETE FROM community_comments WHERE comment_id=?", (comment_id,))
+        if row["root_id"]:
+            db.execute("""DELETE FROM community_comments WHERE comment_id=? AND deleted=1
+                          AND NOT EXISTS(SELECT 1 FROM community_comments WHERE root_id=?)""",
+                       (row["root_id"], row["root_id"]))
+    db.commit()
+    files.discard(ids)
     return {"deleted": True}

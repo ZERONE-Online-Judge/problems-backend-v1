@@ -147,3 +147,164 @@ def test_activity_scopes_use_account_ids_across_sessions_and_count_threads_once(
     assert "secret-account-id" not in replied.text
     assert other.get(POSTS + "?scope=commented", headers=BOB).json()["total"] == 0
     assert other.get(POSTS + "?scope=mine", headers=BOB).json()["total"] == 1
+
+
+def new_thread(client, title="hello"):
+    result = client.post(POSTS, headers=ALICE, json={"title": title, "body": "body", "category": "general"})
+    assert result.status_code == 201
+    return POSTS + "/" + result.json()["post_id"]
+
+
+def test_private_marks_idempotence_and_author_edits(community):
+    url = new_thread(community)
+    for kind in ("like", "bookmark"):
+        mark = url + "/marks/" + kind
+        assert community.put(mark).status_code == 401
+        for _ in range(2):
+            assert community.put(mark, headers=BOB).json()["active"]
+    saved = POSTS + "?scope=bookmarked"
+    assert community.get(saved).status_code == 401
+    assert community.get(saved, headers=ALICE).json()["total"] == 0
+    result = community.get(saved, headers=BOB).json()["items"][0]
+    assert result["bookmarked"] and result["liked"] and result["like_count"] == 1
+    other = community.get(url).json()["post"]
+    assert other["like_count"] == 1 and not other["liked"] and not other["bookmarked"]
+    for who in (BOB, MASTER):
+        assert community.put(url, json={"title": "change", "body": "edit"}, headers=who).status_code == 403
+    assert community.put(url, json={"title": "hello", "body": "body"}, headers=ALICE).json()["edited_at"] is None
+    edited = community.put(url, json={"title": "updated", "body": "new"}, headers=ALICE).json()
+    assert edited["edited_at"]
+    post = community.get(url, headers=ALICE).json()["post"]
+    assert post["can_edit"] and post["title"] == "updated" and post["edited_at"] == edited["edited_at"]
+    assert post["created_at"] == other["created_at"] and post["like_count"] == 1
+    assert community.delete(url + "/marks/bookmark", headers=BOB).status_code == 200
+    assert community.get(saved, headers=BOB).json()["total"] == 0
+    assert community.delete(url, headers=ALICE).status_code == 200
+    with connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM community_post_marks").fetchone()[0] == 0
+
+
+def test_nested_replies_auth_sort_paging_and_delete(community):
+    url = new_thread(community)
+    comments = url + "/comments"
+    root = community.post(comments, json={"body": "hello"}, headers=BOB).json()["comment_id"]
+    comment_url = comments + "/" + root
+    assert community.post(comments, json={"body": "newest"}, headers=ALICE).status_code == 201
+    other = new_thread(community)
+    payload = {"body": "answer", "reply_to_id": root}
+    assert community.post(other + "/comments", headers=ALICE, json=payload).status_code == 404
+    assert community.put(other + "/comments/" + root + "/like", headers=BOB).status_code == 404
+    reply = community.post(comments, headers=ALICE, json=payload).json()
+    assert reply["root_id"] == root and reply["reply_to_handle"] == "bob" and reply["is_author"]
+    target = comments + "/" + reply["comment_id"]
+    for _ in range(2):
+        assert community.put(comment_url + "/like", headers=ALICE).status_code == 200
+        assert community.put(target + "/like", headers=BOB).status_code == 200
+    child = community.post(comments, headers=BOB, json={"body": "thanks", "reply_to_id": reply["comment_id"]}).json()
+    assert child["root_id"] == root and child["reply_to_handle"] == "alice"
+    assert community.get(url + "?sort=latest").json()["comments"][0]["body"] == "newest"
+    thread = community.get(url + "?sort=popular&comment_limit=1", headers=ALICE).json()
+    assert thread["comments_total"] == 2 and thread["post"]["comment_count"] == 4
+    assert thread["comments"][0]["reply_count"] == 2 and thread["comments"][0]["like_count"] == 1
+    assert community.put(target, headers=BOB, json={"body": "update"}).status_code == 403
+    assert community.put(target, headers=ALICE, json={"body": "update"}).json()["edited_at"]
+    for i, body in enumerate(("update", "thanks")):
+        page = community.get(comment_url + f"/replies?limit=1&offset={i}", headers=BOB)
+        assert "secret-account-id" not in page.text
+        assert page.json()["items"][0]["body"] == body and page.json()["total"] == 2
+    assert community.delete(comment_url, headers=BOB).status_code == 200
+    assert community.post(comments, headers=ALICE, json=payload).status_code == 404
+    first = community.get(url).json()["comments"][0]
+    assert first["deleted"] and not first["author_handle"] and not first["body"] and first["reply_count"] == 2
+    assert community.delete(target, headers=ALICE).status_code == 200
+    assert community.get(comment_url + "/replies").json()["items"][0]["reply_to_handle"] is None
+    assert community.delete(comments + "/" + child["comment_id"], headers=BOB).status_code == 200
+    assert community.get(url).json()["comments_total"] == 1
+
+
+def test_media_validation_range_edit_and_cleanup(community, monkeypatch, tmp_path):
+    from PIL import Image
+    import subprocess
+    from imageio_ffmpeg import get_ffmpeg_exe
+    import json
+    from problems_service import community_files as media
+
+    payload = {"title": "files", "body": "body", "category": "general"}
+    data = {"payload": json.dumps(payload)}
+    attach = POSTS + "/with-files"
+    valid = ("files", ("풀이.py", b"print(1)", "text/html"))
+    assert community.post(attach, data=data, files=[valid]).status_code == 401
+    for bad in ("fake.png", "bad.exe", "path/evil.txt", "bad.svg"):
+        assert community.post(attach, data=data, files=[valid, ("files", (bad, b"fake"))], headers=ALICE).status_code == 422
+    assert community.get(POSTS).json()["total"] == 0
+    movie = tmp_path / "movie.mov"
+    subprocess.run([get_ffmpeg_exe(), "-loglevel", "error", "-f", "lavfi", "-i",
+                    "color=size=2048x1152:rate=10", "-f", "lavfi", "-i", "sine",
+                    "-t", "0.4", "-c:v", "libx264", "-c:a", "aac", str(movie)], check=True)
+    video = movie.read_bytes()
+    created = community.post(attach, data=data, files=[valid, ("files", ("test.mov", video))], headers=ALICE)
+    assert created.status_code == 201, created.text
+    post = created.json()
+    url = POSTS + "/" + post["post_id"]
+    links = ["/api/community/files/" + f["file_id"] for f in post["attachments"]]
+    code = community.get(links[0])
+    assert code.content == b"print(1)" and code.headers["content-disposition"].startswith("attachment")
+    assert code.headers["x-content-type-options"] == "nosniff"
+    part = community.get(links[1], headers={"Range": "bytes=0-11"})
+    assert part.status_code == 206 and part.content[4:8] == b"ftyp" and part.headers["content-type"] == "video/mp4"
+    converted = tmp_path / "output.mp4"
+    converted.write_bytes(community.get(links[1]).content)
+    info = subprocess.run([get_ffmpeg_exe(), "-i", str(converted), "-f", "null", "-"],
+                          capture_output=True, check=True).stderr
+    assert b"1920x1080" in info and b"Video: h264" in info and b"Audio: aac" in info
+    image = tmp_path / "test.png"
+    Image.new("RGBA", (4000, 2000), (100, 10, 20, 120)).save(image)
+    comment = community.post(url + "/comments/with-files", data={"payload": '{"body":"pic"}'},
+                             files=[("files", ("file.png", image.read_bytes()))], headers=BOB).json()
+    item = community.get(url).json()["comments"][0]
+    assert item["attachments"] == comment["attachments"]
+    asset = item["attachments"][0]
+    assert asset["mime"] == "image/webp" and asset["name"] == "file.webp"
+    with Image.open(media.directory() / asset["file_id"]) as photo:
+        assert photo.size == (2560, 1280) and photo.getpixel((0, 0))[3] == 120
+    removed = {"remove_files": [item["attachments"][0]["file_id"]]}
+    edit = {"title": "files", "body": "body"}
+    assert community.put(url, json={**edit, **removed}, headers=ALICE).status_code == 409
+    assert community.put(url, json={**edit, "remove_files": [post["attachments"][0]["file_id"]]}, headers=ALICE).status_code == 200
+    assert community.get(links[0]).status_code == 404
+    monkeypatch.setattr(media, "MAX_BYTES", 3)
+    assert community.post(attach, data=data, files=[valid], headers=ALICE).status_code == 413
+    assert community.delete(url, headers=MASTER).status_code == 200
+    assert community.get(links[1]).status_code == 404
+    assert list(media.directory().iterdir()) == []
+
+
+def test_animated_images_rotation_and_attachment_replacement(community, tmp_path):
+    from PIL import Image
+    from problems_service import community_files as media
+    import json
+
+    url = new_thread(community)
+    first = Image.new("RGB", (160, 90), "red")
+    second = Image.new("RGB", first.size, "blue")
+    animation = tmp_path / "animated.gif"
+    first.save(animation, save_all=True, append_images=[second], loop=0, duration=[120, 180])
+    photo = tmp_path / "camera.jpg"
+    exif = Image.Exif()
+    exif[274] = 6
+    exif[271] = "private"
+    first.save(photo, exif=exif)
+    data = {"payload": json.dumps({"title": "media", "body": "edited"})}
+    files = [("files", (f.name, f.read_bytes())) for f in (animation, photo)]
+    assert community.put(url + "/with-files", headers=BOB, data=data, files=files).status_code == 403
+    assert not list(media.directory().iterdir())
+    assert community.put(url + "/with-files", headers=ALICE, data=data, files=files).status_code == 200
+    animated, rotated = community.get(url).json()["post"]["attachments"]
+    with Image.open(media.directory() / animated["file_id"]) as result:
+        assert result.format == "WEBP" and result.n_frames == 2 and result.size == first.size
+    with Image.open(media.directory() / rotated["file_id"]) as result:
+        assert result.size == (90, 160) and not result.getexif()
+    response = community.put(url + "/with-files", headers=ALICE, data=data, files=[("files", ("broken.mov", b"bad"))])
+    assert response.status_code == 422
+    assert len(list(media.directory().iterdir())) == 2
+    assert community.get(url).json()["post"]["attachments"] == [animated, rotated]

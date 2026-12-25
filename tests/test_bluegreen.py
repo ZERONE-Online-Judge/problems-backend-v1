@@ -251,7 +251,14 @@ def test_renderer_rejects_injection_and_keeps_service_and_cookie_boundaries():
     assert 'location ^~ /problems-api/internal/ { return 404; }' in config
     assert config.count('proxy_set_header Cookie $http_cookie') == 1
     assert config.count('client_max_body_size 2g;') == 2
-    assert config.count('proxy_request_buffering off;') == 2
+    assert config.count('proxy_request_buffering off;') == 3
+    community = config.split('location ^~ /problems-api/community/ {', 1)[1].split('}', 1)[0]
+    assert 'client_max_body_size 201m;' in community
+    assert 'proxy_request_buffering off;' in community
+    assert 'proxy_pass http://api:8073/api/community/;' in community
+    assert 'proxy_set_header Cookie "";' in community
+    assert 'proxy_read_timeout 180s;' in community
+    assert config.count('client_max_body_size 201m;') == 1
     assert 'recursive_error_pages on;' in config
     assert 'error_page 404 = @previous_assets' in config
     assert 'location @anchor_assets { try_files $uri =404; }' in config

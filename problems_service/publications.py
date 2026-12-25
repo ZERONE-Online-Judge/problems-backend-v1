@@ -814,6 +814,10 @@ def random_problem(db: Db, algorithm: Annotated[str, Query(max_length=800)] = ""
     return {"id": str(row["id"])}
 
 
+def owns_source(row, account_id):
+    return row["source_kind"] == "editor" and row["author_id"] == account_id
+
+
 @router.get("/problems/{problem_id}")
 def detail(problem_id: ProblemId, db: Db,
            viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None):
@@ -822,6 +826,7 @@ def detail(problem_id: ProblemId, db: Db,
     counts = statistics.problem_statistics(db, [problem_id])
     problem = view(row, full=True, stats=counts.get(problem_id),
                    progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id))
+    problem["can_edit_source"] = bool(viewer and owns_source(row, viewer.account_id))
     difficulty.add_detail(db, row, problem, viewer)
     problem["user_tier"] = account_tiers([row["author_id"]]).get(row["author_id"])
     return problem | statistics.result_distribution(db, problem_id, scored=problem["score_mode"] == "ioi")

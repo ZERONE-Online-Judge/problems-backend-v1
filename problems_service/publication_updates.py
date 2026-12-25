@@ -99,12 +99,14 @@ def request_view(row):
     }
 
 
-def target_rows(db, author, access, source_id):
+def target_rows(db, author, access, source_id, target=None):
     linked = {row[0] for row in db.execute(
         "SELECT DISTINCT problem_id FROM problem_update_requests WHERE source_problem_id=? AND status='approved'", (source_id,),
     )}
     fields = "id,title,revision_number,source_kind,source_id"
-    if UPDATE_SCOPE.intersection(access.get("permissions", [])):
+    if target is not None:
+        rows = [_published_target(db, target, author, access, source_id)]
+    elif UPDATE_SCOPE.intersection(access.get("permissions", [])):
         rows = db.execute(f"SELECT {fields} FROM publications WHERE status='approved' ORDER BY id DESC LIMIT 200")
     else:
         rows = db.execute(f"""SELECT {fields} FROM publications WHERE status='approved' AND
@@ -121,7 +123,8 @@ def target_rows(db, author, access, source_id):
 
 
 @router.get(EDITOR_PATH)
-def author_requests(source_problem_id: publications.SourceId, auth=Depends(publications.signed_editor)):
+def author_requests(source_problem_id: publications.SourceId, auth=Depends(publications.signed_editor),
+                    target_problem_id: Annotated[int | None, Query(ge=1, le=2**63-1)] = None):
     email, digest = auth
     if digest != hashlib.sha256(b"").hexdigest():
         raise HTTPException(401, "서명한 요청 본문과 일치하지 않습니다.")
@@ -133,7 +136,7 @@ def author_requests(source_problem_id: publications.SourceId, auth=Depends(publi
             (source_problem_id, author["account_id"]),
         ).fetchall()
         return {"data": {"requests": [request_view(row) for row in rows],
-                         "targets": target_rows(db, author, access, source_problem_id)}}
+                         "targets": target_rows(db, author, access, source_problem_id, target_problem_id)}}
 
 
 def _published_target(db, target, author, access, source_id):

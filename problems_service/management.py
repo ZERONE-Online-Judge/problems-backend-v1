@@ -250,6 +250,10 @@ def download_package(problem_id: Pid, db: Db, actor: Judge, original: bool = Fal
     if original:
         return FileResponse(publications.archive_path(revision["digest"]), media_type="application/zip",
                             filename=f"problem-{problem_id}-r{revision['number']}-original.zoj.zip")
+    return current_package(revision, problem_id)
+
+
+def current_package(revision, problem_id):
     from .package_changes import build_candidate_package
     # Export is cached by the immutable document hash, not a mutable problem ID.
     directory = settings.data_dir / "exports"

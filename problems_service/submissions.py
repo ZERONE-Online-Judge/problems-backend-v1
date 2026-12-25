@@ -50,7 +50,7 @@ SELECT = """SELECT submissions.*,COALESCE(revision.title,publications.title) AS 
                    """ + submission_sharing.SHARING_COLUMNS + "," + CORE_OPERATION + " AS core_operation_id" + """
             FROM submissions JOIN publications ON publications.id=submissions.problem_id
             LEFT JOIN problem_revisions AS revision ON revision.id=submissions.problem_revision_id AND revision.problem_id=submissions.problem_id
-            LEFT JOIN submission_sharing AS sharing ON sharing.submission_id=submissions.id"""
+            """ + submission_sharing.SHARING_JOIN
 SUBMISSION_FIELDS = (
     "id", "problem_id", "language", "language_catalog", "language_catalog_digest", "status", "created_at", "updated_at", "execution_started_at",
     "runtime_ms", "memory_kb", "score", "submission_number",
@@ -313,7 +313,7 @@ def public_submissions(
                      AND problem_id=submissions.problem_id) AS pinned_judge_spec,
             (SELECT number FROM problem_revisions WHERE id=submissions.problem_revision_id) AS problem_revision,
             """ + CORE_OPERATION + " AS core_operation_id"
-        + PUBLIC_JOIN + where + " ORDER BY submissions.created_at DESC, submissions.id DESC LIMIT ? OFFSET ?",
+        + PUBLIC_JOIN + where + " ORDER BY sharing.submission_number DESC LIMIT ? OFFSET ?",
         (*values, limit, offset),
     ).fetchall()
     counts = db.execute(f"""
@@ -387,7 +387,7 @@ def history(
     db.execute("BEGIN")
     total = db.execute("SELECT count(*) FROM submissions" + where, values).fetchone()[0]
     rows = db.execute(
-        SELECT + where + " ORDER BY submissions.created_at DESC, submissions.id DESC LIMIT ? OFFSET ?",
+        SELECT + where + " ORDER BY sharing.submission_number DESC LIMIT ? OFFSET ?",
         (*values, limit, offset),
     ).fetchall()
     items = tiered(rows, lambda row: view(row, viewer=viewer), "account_id")
@@ -431,7 +431,7 @@ def problem_history(
         values.append(viewer.account_id)
     where = " WHERE " + " AND ".join(conditions)
     total = db.execute("SELECT count(*) FROM submissions"+submission_sharing.SHARING_JOIN+where,values).fetchone()[0]
-    order = "sharing.submission_number DESC, submissions.id DESC"
+    order = "sharing.submission_number DESC"
     if sort == "shortest":
         order = "source_length_bytes ASC, " + order
     rows = db.execute(

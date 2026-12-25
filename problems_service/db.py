@@ -137,6 +137,10 @@ CREATE TABLE IF NOT EXISTS rejudge_requests (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS submission_rejudges (
+    request_id TEXT PRIMARY KEY REFERENCES rejudge_requests(id),
+    operation_id TEXT NOT NULL UNIQUE
+);
 CREATE TABLE IF NOT EXISTS rejudge_legacy_skips (
     request_id TEXT PRIMARY KEY REFERENCES rejudge_requests(id),
     skipped_count INTEGER NOT NULL

@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import publications
+from . import judge_inspection, publications
 from .auth import ProblemsUser
 from .config import settings
 
@@ -30,6 +30,9 @@ router = APIRouter(
     prefix="/internal/core-admin", include_in_schema=False,
     dependencies=[Depends(require_core_admin)],
 )
+
+router.include_router(judge_inspection.router)
+
 
 class JudgeActorQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")

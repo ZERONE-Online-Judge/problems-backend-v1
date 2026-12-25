@@ -8,55 +8,54 @@ from . import statistics
 
 SHARING_COLUMNS = ("sharing.submission_number,COALESCE(sharing.code_public,0) AS code_public,"
                    "COALESCE(sharing.code_public_only_when_accepted,0) AS code_public_only_when_accepted")
-SHARING_JOIN = " LEFT JOIN submission_sharing AS sharing ON sharing.submission_id=submissions.id"
+SHARING_JOIN = (" JOIN submission_sharing AS sharing ON sharing.submission_id=submissions.id"
+                " AND sharing.problem_id=submissions.problem_id")
 ACTIVE = frozenset(("waiting", "preparing", "judging"))
 
 
 def init_sharing(db):
-    """Run under the caller's write transaction; old submission bytes stay intact."""
-    db.execute("""CREATE TABLE IF NOT EXISTS problem_submission_counters (
-        problem_id INTEGER PRIMARY KEY REFERENCES publications(id),
-        next_number INTEGER NOT NULL CHECK(typeof(next_number)='integer' AND next_number>=1)
-    )""")
-    db.execute("""CREATE TABLE IF NOT EXISTS submission_sharing (
-        submission_id TEXT PRIMARY KEY REFERENCES submissions(id) ON DELETE CASCADE,
-        problem_id INTEGER NOT NULL REFERENCES publications(id),
-        submission_number INTEGER NOT NULL CHECK(typeof(submission_number)='integer' AND submission_number>=1),
-        code_public INTEGER NOT NULL DEFAULT 0 CHECK(code_public IN (0,1)),
-        UNIQUE(problem_id,submission_number)
-    )""")
-    columns = {row[1] for row in db.execute("PRAGMA table_info(submission_sharing)")}
-    if "code_public_only_when_accepted" not in columns:
+    """Allocate one immutable sequence in the same write transaction as each submission."""
+    columns = {row["name"]: row for row in db.execute("PRAGMA table_info(submission_sharing)")}
+    if columns and "code_public_only_when_accepted" not in columns:
         db.execute("""ALTER TABLE submission_sharing ADD COLUMN code_public_only_when_accepted
                       INTEGER NOT NULL DEFAULT 0 CHECK(code_public_only_when_accepted IN (0,1))""")
-    # Retain the high-water mark when submissions are deleted. Startup must not
-    # renumber history or recycle a number that was already visible to a user.
-    db.execute("""INSERT INTO problem_submission_counters(problem_id,next_number)
-        SELECT DISTINCT problem_id,1 FROM submissions WHERE 1
-        ON CONFLICT(problem_id) DO NOTHING""")
-    db.execute("""UPDATE problem_submission_counters SET next_number=MAX(next_number,
-        COALESCE((SELECT MAX(submission_number)+1 FROM submission_sharing
-                  WHERE submission_sharing.problem_id=problem_submission_counters.problem_id),1))""")
-    db.execute("""WITH missing AS (
-        SELECT s.id,s.problem_id,ROW_NUMBER() OVER (
-            PARTITION BY s.problem_id ORDER BY s.created_at,s.id) AS position
-        FROM submissions AS s LEFT JOIN submission_sharing AS m ON m.submission_id=s.id
-        WHERE m.submission_id IS NULL
-    ) INSERT INTO submission_sharing(submission_id,problem_id,submission_number,code_public)
-      SELECT m.id,m.problem_id,c.next_number+m.position-1,0 FROM missing AS m
-      JOIN problem_submission_counters AS c ON c.problem_id=m.problem_id""")
-    db.execute("""UPDATE problem_submission_counters SET next_number=MAX(next_number,
-        COALESCE((SELECT MAX(submission_number)+1 FROM submission_sharing
-                  WHERE submission_sharing.problem_id=problem_submission_counters.problem_id),1))""")
-    db.execute("""CREATE TRIGGER IF NOT EXISTS submission_counter_monotonic
-        BEFORE UPDATE OF next_number ON problem_submission_counters WHEN NEW.next_number<OLD.next_number
-        BEGIN SELECT RAISE(ABORT,'Submission counter cannot decrease'); END""")
+
+    # The old schema had a text PK and a per-problem UNIQUE constraint. Rebuild
+    # only this metadata, once, under init_db's BEGIN IMMEDIATE. Leave every
+    # submission, judge receipt, and source access flag intact.
+    migrate = bool(columns) and not columns["submission_number"]["pk"]
+    if migrate:
+        db.execute("DROP TRIGGER IF EXISTS assign_problem_submission_number")
+        db.execute("DROP TRIGGER IF EXISTS submission_problem_number_immutable")
+        db.execute("ALTER TABLE submission_sharing RENAME TO local_submission_sharing")
+
+    db.execute("""CREATE TABLE IF NOT EXISTS submission_sharing (
+        submission_id TEXT NOT NULL UNIQUE REFERENCES submissions(id) ON DELETE CASCADE,
+        problem_id INTEGER NOT NULL REFERENCES publications(id),
+        submission_number INTEGER PRIMARY KEY AUTOINCREMENT CHECK(submission_number>=1),
+        code_public INTEGER NOT NULL DEFAULT 0 CHECK(code_public IN (0,1)),
+        code_public_only_when_accepted INTEGER NOT NULL DEFAULT 0 CHECK(code_public_only_when_accepted IN (0,1))
+    )""")
+    if migrate:
+        db.execute("""INSERT INTO submission_sharing(submission_id,problem_id,code_public,code_public_only_when_accepted)
+            SELECT s.id,s.problem_id,COALESCE(m.code_public,0),COALESCE(m.code_public_only_when_accepted,0)
+            FROM submissions s LEFT JOIN local_submission_sharing m
+                ON m.submission_id=s.id AND m.problem_id=s.problem_id
+            ORDER BY s.created_at,s.rowid""")
+        db.execute("DROP TABLE local_submission_sharing")
+        db.execute("DROP TABLE IF EXISTS problem_submission_counters")
+    elif not columns:
+        db.execute("""INSERT INTO submission_sharing(submission_id,problem_id)
+            SELECT id,problem_id FROM submissions ORDER BY created_at,rowid""")
+
+    db.execute("""CREATE INDEX IF NOT EXISTS submission_sharing_problem
+                  ON submission_sharing(problem_id, submission_number DESC)""")
     db.execute("""CREATE TRIGGER IF NOT EXISTS submission_sharing_identity_insert
         BEFORE INSERT ON submission_sharing WHEN NOT EXISTS (
             SELECT 1 FROM submissions WHERE id=NEW.submission_id AND problem_id=NEW.problem_id)
         BEGIN SELECT RAISE(ABORT,'Submission metadata belongs to another problem'); END""")
     db.execute("""CREATE TRIGGER IF NOT EXISTS submission_sharing_number_immutable
-        BEFORE UPDATE OF submission_id,problem_id,submission_number ON submission_sharing
+        BEFORE UPDATE ON submission_sharing
         WHEN NEW.submission_id<>OLD.submission_id OR NEW.problem_id<>OLD.problem_id
              OR NEW.submission_number<>OLD.submission_number
         BEGIN SELECT RAISE(ABORT,'Submission numbers are immutable'); END""")
@@ -64,14 +63,10 @@ def init_sharing(db):
         BEFORE UPDATE OF id,problem_id ON submissions WHEN (NEW.id<>OLD.id OR NEW.problem_id<>OLD.problem_id)
         AND EXISTS(SELECT 1 FROM submission_sharing WHERE submission_id=OLD.id)
         BEGIN SELECT RAISE(ABORT,'Numbered submissions cannot move between problems'); END""")
+    # Keep the trigger name so an older application cannot install a second allocator.
     db.execute("""CREATE TRIGGER IF NOT EXISTS assign_problem_submission_number
         AFTER INSERT ON submissions BEGIN
-            INSERT INTO problem_submission_counters(problem_id,next_number) VALUES(NEW.problem_id,1)
-                ON CONFLICT(problem_id) DO NOTHING;
-            INSERT INTO submission_sharing(submission_id,problem_id,submission_number,code_public)
-                SELECT NEW.id,NEW.problem_id,next_number,0 FROM problem_submission_counters
-                WHERE problem_id=NEW.problem_id;
-            UPDATE problem_submission_counters SET next_number=next_number+1 WHERE problem_id=NEW.problem_id;
+            INSERT INTO submission_sharing(submission_id,problem_id) VALUES(NEW.id,NEW.problem_id);
         END""")
 
 

@@ -77,6 +77,8 @@ def test_rejudge_uses_new_core_ids_and_preserves_original_result_batches_and_own
     assert current["status"]=="accepted" and current["score"]==100
     with connect() as db:
         assert db.execute("SELECT count(*) FROM submissions").fetchone()[0]==1
+        assert db.execute("SELECT submission_number FROM submission_sharing WHERE submission_id=?",
+                          (identifier,)).fetchone()[0] == 1
         assert rejudging.receipt(db,request)["status"]=="completed"
         assert rejudging.receipt(db,request)["completed"]==1
         history=rejudging.owner_history(db,identifier)
@@ -265,3 +267,34 @@ def test_rejudge_http_scope_and_own_receipt_have_no_implicit_judge_access(setup,
     assert client.get(base+"/"+job["id"],headers={"X-Core-Admin-Actor":"other"}).status_code==200
     access["permissions"]={"problems.judge.view"}
     assert client.get(base+"/"+job["id"],headers={"X-Core-Admin-Actor":"other"}).status_code==403
+
+
+def test_core_admin_inspection_retries_only_one_on_same_revision(problem, monkeypatch):
+    monkeypatch.setattr(settings, "core_admin_token", SecretStr("q"*40))
+    monkeypatch.setattr(core_judge, "submit_snapshot",lambda op,snapshot,**kwargs:final(op))
+    first, other = submit()["id"], submit()["id"]
+    assert submissions.process_one() and submissions.process_one()
+    path = "/api/internal/core-admin/judge-"
+    body = {"operation":first, "case_index":2}
+    client = TestClient(app)
+    assert client.post(path+"inspection", json=body).status_code == 401
+    client.headers["Authorization"] = "Bearer "+"q"*40
+    def inspect(**changes):
+        return client.post(path+"inspection",json={**body, **changes})
+    assert inspect(case_index=3).status_code == 404
+    assert inspect(source_sha="0"*64).status_code == 409
+    info = inspect().json()["data"]
+    assert "input" not in inspect(case_index=None).json()["data"]
+    assert info["source_code"]=="print(1)" and info["input"]["text"]=="Original2input"
+    assert info["expected"]["text"]=="Original2output" and not info["reason_disabled"]
+    payload = {**body,"actor_id":"operator","reason":"확인"}
+    response = client.post(path+"rejudge",json=payload)
+    assert response.status_code==202, response.text
+    assert client.post(path+"rejudge",json=payload).status_code==409
+    assert rejudging.process_one()
+    assert parent(first)["status"]=="waiting" and parent(other)["status"]=="accepted"
+    assert submissions.process_one() and rejudging.process_one()
+    assert parent(first)["execution_id"] != first and parent(first)["execution_actor_id"]=="operator"
+    assert inspect().json()["data"]["reason_disabled"]
+    assert client.post(path+"rejudge",json=payload).status_code==409
+    assert inspect().json()["data"]["version"] == 1

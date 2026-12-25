@@ -37,7 +37,7 @@ def enqueue(db, problem_id, *, expected_revision, actor, reason):
     revisions.pin_legacy_submissions(db,problem_id,target["id"])
     if target["number"] != expected_revision:
         raise HTTPException(409, "문제 버전이 변경되었습니다.")
-    existing = db.execute("SELECT id FROM rejudge_requests WHERE problem_id=? AND target_revision_id=? AND actor=? AND status IN ('queued','running') ORDER BY created_at DESC LIMIT 1",
+    existing = db.execute("SELECT id FROM rejudge_requests WHERE problem_id=? AND target_revision_id=? AND actor=? AND status IN ('queued','running') AND NOT EXISTS(SELECT 1 FROM submission_rejudges WHERE request_id=rejudge_requests.id) ORDER BY created_at DESC LIMIT 1",
                           (problem_id,target["id"],actor)).fetchone()
     if existing:
         return existing["id"]
@@ -123,7 +123,8 @@ def process_one():
             return False
         target = db.execute("SELECT * FROM problem_revisions WHERE id=?", (item["target_revision_id"],)).fetchone()
         previous = db.execute("SELECT number FROM problem_revisions WHERE id=?", (parent["problem_revision_id"],)).fetchone()
-        if previous["number"]>=target["number"]:
+        single = db.execute("SELECT 1 FROM submission_rejudges WHERE request_id=?", (item["request_id"],)).fetchone()
+        if previous["number"] > target["number"] or (previous["number"] == target["number"] and not single):
             db.execute("UPDATE rejudge_items SET status='skipped',finished_at=? WHERE request_id=? AND submission_id=?", (now(),item["request_id"],item["submission_id"]))
         else:
             _archive(db,parent,item["request_id"])

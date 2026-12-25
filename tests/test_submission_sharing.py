@@ -1,4 +1,4 @@
-"""Source access, local numbering and per-user catalog state boundaries."""
+"""Source access, global numbering and per-user catalog state boundaries."""
 import concurrent.futures
 import hashlib
 import json
@@ -259,7 +259,7 @@ def test_catalog_progress_is_per_account_and_pending_does_not_look_wrong(sharing
     assert browser.get('/api/problems/1').json()['my_status'] is None
 
 
-def test_concurrent_submissions_get_a_problem_local_contiguous_sequence(sharing):
+def test_concurrent_submissions_get_one_contiguous_sequence_across_problems(sharing):
     _,_users = sharing
     another_problem()
     def one(index):
@@ -268,9 +268,7 @@ def test_concurrent_submissions_get_a_problem_local_contiguous_sequence(sharing)
                 auth.ProblemsUser(account_id=str(uuid4()),handle='concurrent'))
     with concurrent.futures.ThreadPoolExecutor(max_workers=8)as pool:
         rows = list(pool.map(one,range(32)))
-    for problem_id in ('1','2'):
-        selected = [row['submission_number']for row in rows if row['problem_id']==problem_id]
-        assert sorted(selected)==list(range(1,17))
+    assert sorted(row['submission_number'] for row in rows) == list(range(1, 33))
     with connect() as db:
         assert db.execute('SELECT COUNT(*) FROM submissions').fetchone()[0]==32
         assert db.execute('SELECT COUNT(*) FROM submission_sharing').fetchone()[0]==32
@@ -289,8 +287,8 @@ def test_number_is_not_recycled_after_deletion_or_restart(sharing):
             db.execute('UPDATE submission_sharing SET submission_number=20 WHERE submission_id=?',(first['id'],))
         with pytest.raises(sqlite3.IntegrityError,match='cannot move'):
             db.execute('UPDATE submissions SET id=? WHERE id=?',(uuid4().hex,first['id']))
-        with pytest.raises(sqlite3.IntegrityError,match='cannot decrease'):
-            db.execute('UPDATE problem_submission_counters SET next_number=1 WHERE problem_id=1')
+        with pytest.raises(sqlite3.IntegrityError,match='immutable'):
+            db.execute('UPDATE submission_sharing SET rowid=15 WHERE submission_id=?',(first['id'],))
 
 
 def test_metadata_backfill_is_deterministic_private_and_preserves_legacy_receipts(sharing):
@@ -304,7 +302,6 @@ def test_metadata_backfill_is_deterministic_private_and_preserves_legacy_receipt
         db.execute('DROP TRIGGER submission_sharing_identity_insert')
         db.execute('DROP TRIGGER submission_sharing_number_immutable')
         db.execute('DROP TABLE submission_sharing')
-        db.execute('DROP TABLE problem_submission_counters')
         for identifier,pid in [('c'*32,1),('a'*32,1),('b'*32,2)]:
             revision = db.execute('SELECT current_revision_id FROM publications WHERE id=?',(pid,)).fetchone()[0]
             db.execute('''INSERT INTO submissions(id,problem_id,account_id,language,source_code,status,
@@ -317,7 +314,7 @@ def test_metadata_backfill_is_deterministic_private_and_preserves_legacy_receipt
     with connect() as db:
         assert [dict(row)for row in db.execute('SELECT * FROM submissions ORDER BY id')]==before
         values = [tuple(row)for row in db.execute('SELECT submission_id,problem_id,submission_number,code_public FROM submission_sharing ORDER BY problem_id,submission_number')]
-        assert values==[('a'*32,1,1,0),('c'*32,1,2,0),('b'*32,2,1,0)]
+        assert values==[('c'*32,1,1,0),('a'*32,1,2,0),('b'*32,2,3,0)]
         with pytest.raises(sqlite3.IntegrityError,match='legacy_submission_immutable'):
             db.execute("UPDATE submissions SET source_code='changed' WHERE id=?",('a'*32,))
 
@@ -329,7 +326,11 @@ def test_submission_number_filters_accept_human_numbers_without_replacing_intern
     second = create(browser,'reader')
     other = create(browser,'other',problem_id=2)
     human = browser.get('/api/public/submissions?submission_id=1').json()
-    assert {row['id']for row in human['items']}=={first['id'],other['id']}
+    assert [row['id'] for row in human['items']] == [first['id']]
+    assert browser.get('/api/public/submissions?submission_number=1&problem_id=2').json()['total'] == 0
+    assert browser.get('/api/problems/2/submissions?submission_number=1').json()['total'] == 0
+    assert browser.get('/api/public/submissions?submission_id=3').json()['items'][0]['id'] == other['id']
+    assert browser.get('/api/problems/2/submissions').json()['items'][0]['submission_number'] == 3
     scoped = browser.get('/api/public/submissions?submission_number=1&problem_id=1').json()
     assert [row['id']for row in scoped['items']]==[first['id']]
     internal = browser.get('/api/public/submissions?submission_id='+second['id']).json()
@@ -353,3 +354,46 @@ def test_an_unversioned_partial_verdict_cannot_borrow_the_current_full_score(sha
     # A stored AC itself is trusted even if a historical revision is unknown.
     finish(unknown['id'],'accepted',None)
     assert browser.get('/api/submissions/'+public['id'],headers=headers('reader')).status_code==200
+
+
+def test_upgrade_problem_local_numbers_preserves_sources_receipts_and_sharing(sharing):
+    browser, _ = sharing
+    another_problem()
+    first = create(browser, problem_id=2, public=True)
+    second = create(browser, problem_id=1)
+    third = create(browser, problem_id=2)
+    with connect() as db:
+        # Simulate existing per-problem numbers, including two different #1s.
+        db.execute("DROP TRIGGER assign_problem_submission_number")
+        db.execute("DROP TABLE submission_sharing")
+        db.execute("""CREATE TABLE submission_sharing (
+            submission_id TEXT PRIMARY KEY REFERENCES submissions(id) ON DELETE CASCADE,
+            problem_id INTEGER NOT NULL REFERENCES publications(id),
+            submission_number INTEGER NOT NULL, code_public INTEGER NOT NULL DEFAULT 0,
+            code_public_only_when_accepted INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(problem_id, submission_number))""")
+        db.execute("CREATE TABLE problem_submission_counters(problem_id INTEGER PRIMARY KEY,next_number INTEGER)")
+        db.executemany("INSERT INTO submission_sharing VALUES(?,?,?,?,?)", [
+            (first["id"], 2, 1, 1, 0), (second["id"], 1, 1, 0, 1), (third["id"], 2, 2, 0, 0)])
+        db.execute("UPDATE submissions SET created_at='2026-10-02T12:00:00+00:00'")
+        db.execute("UPDATE submissions SET created_at='2026-10-01T12:00:00+00:00' WHERE id=?", (second["id"],))
+        original = [tuple(r) for r in db.execute("SELECT * FROM submissions ORDER BY id")]
+    init_db()
+    init_db()
+    with connect() as db:
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+        assert [tuple(r) for r in db.execute("SELECT * FROM submissions ORDER BY id")] == original
+        assert [tuple(r) for r in db.execute("SELECT * FROM submission_sharing ORDER BY submission_number")] == [
+            (second["id"], 1, 1, 0, 1), (first["id"], 2, 2, 1, 0), (third["id"], 2, 3, 0, 0)]
+    fourth = create(browser)
+    assert fourth["submission_number"] == 4
+    finish(third["id"])
+    for path, expected in (
+        ("/api/public/submissions", [4, 3, 2, 1]),
+        ("/api/submissions", [4, 3, 2, 1]),
+        ("/api/problems/1/submissions", [4, 1]),
+        ("/api/problems/2/submissions", [3, 2]),
+    ):
+        rows = browser.get(path, headers=headers("author")).json()["items"]
+        assert [row["submission_number"] for row in rows] == expected
+    assert browser.get("/api/submissions/" + first["id"], headers=headers("author")).json()["submission_number"] == 2

@@ -41,52 +41,21 @@ def test_seed_idempotent_and_verified(sharing):
         assert "boj" not in data and "difficulty_vote" not in data
 
 
-def test_solver_only_pinned_full_score_and_one_current_vote(sharing):
-    browser, users = sharing
+def test_local_votes_retired_even_when_partner_is_disabled(sharing):
+    browser, _ = sharing
     difficulty.init_difficulty()
     seed([SEED], apply=True)
     assert browser.put(URL, json={}).status_code == 401
-    assert cast(browser).status_code == 403
-    attempt = create(browser,"reader")
-    finish(attempt["id"],"wrong_answer",80)
-    assert cast(browser).status_code == 403
-    finish(attempt["id"],"wrong_answer",100)
+    finish(create(browser, "reader")["id"])
+    for action in ("rate", "skip", "withdraw"):
+        assert cast(browser, action=action).status_code == 410
     question = browser.get(PROBLEM, headers=headers("reader")).json()
-    assert question["difficulty_vote"]["first_submission_id"] == attempt["id"]
-    assert not question.get("difficulty_provisional")
-    for bad in (0, 36, True, "1", None):
-        assert cast(browser,target=bad).status_code == 422
-    assert cast(browser,baseline=11).status_code == cast(browser,revision=2).status_code == 409
-    assert cast(browser).json()["version"] == 1
-    assert cast(browser,target=14).status_code == 409
-    assert cast(browser,version=1).json()["version"] == 1
-    assert cast(browser,version=1,target=9).json()["version"] == 2
+    assert "difficulty_vote" not in question and "solved_contribution" not in question
+    assert question["difficulty"] == "골드 IV"
     with connect() as db:
-        stats = difficulty_admin.detail(db,1,20,0)
-        assert stats["distribution"] == [dict(level=9,grade="실버 II",count=1)]
-        assert stats["problem"]["votes"] == stats["problem"]["easier"] == 1
-        assert stats["total"] == 2 and stats["events"][0]["previous"] == 13
-        assert "reader" not in str(stats)
-        totals = difficulty_admin.listing(db,"00001","confirmed","rated","votes",20,0)["totals"]
-        assert totals["confirmed"] == totals["votes"] == totals["voters"] == totals["edits"] == 1
-    assert browser.get(PROBLEM).json()["difficulty"] == "골드 IV"
-    assert "difficulty_vote" not in browser.get(PROBLEM, headers=headers("other")).json()
-    assert cast(browser,action="withdraw",version=2,target=None).json()["state"] == "withdrawn"
-    with connect() as db:
-        assert difficulty_admin.detail(db,1,1,0)["distribution"] == []
-        db.execute("UPDATE publications SET reviewer_id='reader'")
-    assert cast(browser,version=3).status_code == 403
-
-
-def test_unassigned_skip_and_rate_later(sharing):
-    browser,_ = sharing
-    difficulty.init_difficulty()
-    finish(create(browser,"reader")["id"])
-    assert cast(browser,action="skip",baseline=None,target=None).json()["state"] == "skipped"
-    assert cast(browser,version=1,baseline=None,target=35).json()["state"] == "rated"
-    with connect() as db:
-        assert difficulty_admin.detail(db,1,20,0)["problem"]["direct"] == 1
-    assert browser.get(PROBLEM).json()["difficulty"] is None
+        report = difficulty_admin.detail(db, 1, 20, 0)
+        assert not report["distribution"] and not report["events"]
+        assert difficulty_admin.listing(db, "00001", "confirmed", "rated", "votes", 20, 0)["totals"]["votes"] == 0
 
 
 def test_report_requires_content_permission(setup):

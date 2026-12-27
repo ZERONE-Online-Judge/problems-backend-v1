@@ -134,36 +134,9 @@ def contributions(account_id: UUID, db: publications.Db, actor: ReadVotes,
            FROM tier_votes v JOIN catalog.publications p ON p.id=v.problem_id
            WHERE v.account_id=? AND p.status='approved'
            ORDER BY v.submitted_at DESC,v.problem_id LIMIT 26 OFFSET ?""", (owner, offset)).fetchall()
-    records = {}
-    if solved_provider.enabled():
-        with links.store() as partner:
-            for row in partner.execute("""SELECT n.value,c.version,r.code,s.sent,s.score,p.full_score
-                 FROM json_each(?) n JOIN links l ON l.owner=? AND l.phase='active' AND l.consent=?
-                 LEFT JOIN contributions c ON c.owner=l.owner AND c.number=n.value
-                 LEFT JOIN refusals r ON r.resource='contributions' AND r.owner=l.owner AND r.number=n.value
-                 LEFT JOIN standings s ON s.owner=l.owner AND s.number=n.value
-                 LEFT JOIN catalog p ON p.number=n.value AND p.sent>0""",
-                 (json.dumps([r["problem_id"] for r in rows]), owner, links.CONSENT)):
-                records[row[0]] = row
-    items = []
-    for vote in rows[:25]:
-        number = vote["problem_id"]
-        record = records.get(number)
-        state = "local"
-        if vote["state"] == "rated" and record:
-            if record["version"] == vote["version"]:
-                state = "sent"
-            elif vote["target"] > 30 or not settings.allows_solved_problem(number):
-                state = "excluded"
-            elif record["code"]:
-                state = "refused"
-            elif not record["sent"] or record["score"] != record["full_score"]:
-                state = "awaiting_result"
-            else:
-                state = "pending"
-        items.append({"number": number, "title": vote["title"], "state": vote["state"],
-                      "grade": difficulty.grade(vote["target"]), "submitted_at": vote["submitted_at"],
-                      "transfer": state, "error": record["code"] if state == "refused" else None})
+    items = [{"number": vote["problem_id"], "title": vote["title"], "state": vote["state"],
+              "grade": difficulty.grade(vote["target"]), "submitted_at": vote["submitted_at"],
+              "transfer": "excluded", "error": None} for vote in rows[:25]]
     return {"data": {"items": items, "more": len(rows) > 25}}
 
 
@@ -183,5 +156,5 @@ def resync(account_id: UUID, actor: Resync):
                    (actor.account_id, owner, now(), int(time.time())))
         # Keep provider backoff, the export allowlist and prior acknowledgements intact.
         db.execute("UPDATE links SET refresh=1,due=CASE WHEN retry=0 THEN 0 ELSE due END WHERE owner=?", (owner,))
-        db.execute("UPDATE refusals SET retry_at=0 WHERE resource='contributions' AND owner=?", (owner,))
+        db.execute("UPDATE refusals SET retry_at=0 WHERE resource='standings' AND owner=?", (owner,))
     return {"data": {"queued": True}}

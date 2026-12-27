@@ -16,10 +16,14 @@ def revision(row):
     return links.digest(json.dumps([row[k] for k in ("current_revision_id", "digest", "title")]))
 
 
+def title_language(language):
+    return {"swedish": "sv", "icelandic": "is"}.get(language, language)
+
+
 def problem(row):
     doc = json.loads(row["document"])
-    original = doc.get("default_language") or "ko"
-    titles = {lang: item["title"].strip() for lang, item in (doc.get("translations") or {}).items()
+    original = title_language(doc.get("default_language") or "ko")
+    titles = {title_language(lang): item["title"].strip() for lang, item in (doc.get("translations") or {}).items()
               if isinstance(item, dict) and isinstance(item.get("title"), str) and item["title"].strip()}
     titles[original] = row["title"]
     spec = json.loads(row["judge_spec"])
@@ -40,10 +44,7 @@ def blocked(db, resource, owner=""):
 def acknowledged(db, resource, owner, number, result):
     error = result.get("error")
     code = error.get("code") if isinstance(error, dict) else None
-    if result["status"] == "refused" and not (
-        (resource == "problems/remove" and code == "PROBLEM_NOT_FOUND") or
-        (resource == "contributions" and code == "CONTRIBUTION_APPLIED")
-    ):
+    if result["status"] == "refused" and not (resource == "problems/remove" and code == "PROBLEM_NOT_FOUND"):
         if not isinstance(code, str) or not re.fullmatch("[A-Z_]{1,64}", code):
             code = "REFUSED"
         delay = 60 if code in ("PROBLEM_NOT_FOUND", "ACCOUNT_BEING_REMOVED") else DAY

@@ -827,32 +827,16 @@ def detail(problem_id: ProblemId, db: Db,
     problem = view(row, full=True, stats=counts.get(problem_id),
                    progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id))
     problem["can_edit_source"] = bool(viewer and owns_source(row, viewer.account_id))
-    difficulty.add_detail(db, row, problem, viewer)
+    difficulty.add_detail(row, problem, viewer)
+    catalog_algorithms.apply_partner_tags(problem, problem_id)
     problem.update(account_badges([row["author_id"]]).get(row["author_id"], {}))
     return problem | statistics.result_distribution(db, problem_id, scored=problem["score_mode"] == "ioi")
 
 
-class DifficultyVote(BaseModel):
-    model_config = {"extra": "forbid", "strict": True}
-    action: Literal["rate", "skip", "withdraw"]
-    version: int = Field(ge=0)
-    revision: int = Field(ge=1)
-    baseline: int | None = Field(ge=1, le=difficulty.MAX_LEVEL)
-    target: int | None = Field(default=None, ge=1, le=difficulty.MAX_LEVEL)
-
-
-@router.put("/problems/{problem_id}/difficulty-vote")
-def submit_difficulty(problem_id: ProblemId, body: DifficultyVote, db: Db,
-                      viewer: Annotated[ProblemsUser, Depends(require_problems_user)]):
-    if (body.action == "rate") != (body.target is not None):
-        raise HTTPException(422, "평가할 티어를 확인해 주세요.")
-    db.execute("BEGIN")
-    row = find_problem(db, problem_id)
-    if not difficulty.eligible(row, viewer):
-        raise HTTPException(403, "출제자와 심사자는 해당 문제를 평가할 수 없습니다.")
-    if not submission_sharing.personal_progress(db, [problem_id], viewer)[problem_id]["has_solved"]:
-        raise HTTPException(403, "해결한 문제만 평가할 수 있습니다.")
-    return difficulty.save(row, viewer, body)
+@router.put("/problems/{problem_id}/difficulty-vote", include_in_schema=False)
+def submit_difficulty(problem_id: ProblemId, viewer: Annotated[ProblemsUser, Depends(require_problems_user)]):
+    # Older tabs may still try to submit the retired ZOJ ballot.
+    raise HTTPException(410, "ZOJ 난이도 평가가 종료되었습니다. solved.ac에서 기여해 주세요.")
 
 
 @router.get("/problems/{problem_id}/records")

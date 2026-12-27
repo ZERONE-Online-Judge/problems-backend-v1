@@ -149,7 +149,7 @@ def write(resource, items):
     if len(items) > 100:
         raise ValueError("Partner batch exceeds 100 items")
     ids = {"problems": ("problemId",), "problems/remove": ("problemId",),
-           "standings": ("problemId", "accountId"), "contributions": ("contributionId",)}
+           "standings": ("problemId", "accountId")}
     # Check the complete batch at the network boundary, including retries and removals.
     if resource not in ids or any(not isinstance(p.get("problemId"), str)
                                   or not settings.allows_solved_problem(p["problemId"]) for p in items):

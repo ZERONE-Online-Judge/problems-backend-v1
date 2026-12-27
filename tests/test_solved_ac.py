@@ -438,7 +438,7 @@ def test_local_problem_numbers_and_solved_ac_destinations(enabled):
         assert links.contribution_destination("author", 4888)["problem_id"] == expected
 
 
-def test_votes_migrate_only_for_linked_solvers_and_round_trip(enabled):
+def test_contributions_only_on_partner_never_replay_legacy_votes(enabled):
     from problems_service import difficulty
     client, fake = enabled
     difficulty.init_difficulty()
@@ -453,19 +453,21 @@ def test_votes_migrate_only_for_linked_solvers_and_round_trip(enabled):
     sync.reconcile("author")
     sync.reconcile("author")
     sync.reconcile("author")
-    assert len(fake.votes) == 1 and fake.votes[0]["level"] == 9
-    assert fake.votes[0]["accountId"] in fake.keys
-    assert fake.votes[0]["problemId"] == "1"
+    assert not fake.votes
+    with pytest.raises(provider.Unavailable):
+        provider.write("contributions", [{"problemId": "1"}])
     assert fake.writes[0][0]["problemId"] == "1"
     def detail(owner):
         return client.get("/api/problems/1", headers=headers(owner)).json()
     assert detail("author")["solved_contribution"]["problem_id"] == 320001
     assert "difficulty_vote" not in detail("author")
-    assert detail("reader")["difficulty_vote"]["target"] == 9
+    assert "difficulty_vote" not in detail("reader")
+    assert detail("reader")["solved_contribution"] == {"linked": False, "problem_id": None}
+    assert "solved_contribution" not in client.get("/api/problems/1").json()
     assert client.put("/api/problems/1/difficulty-vote", headers=headers("author"),
-        json={"action": "withdraw", "revision": 1, "version": 1, "baseline": None}).status_code == 409
+        json={"action": "withdraw", "revision": 1, "version": 1, "baseline": None}).status_code == 410
     client.delete("/api/solved-ac", headers=headers("author"))
-    assert detail("author")["difficulty_vote"]["target"] == 9
+    assert not detail("author")["solved_contribution"]["linked"]
 
 
 def test_signed_webhook_only_schedules_work_and_feed_commit_is_atomic(enabled, monkeypatch):
@@ -498,7 +500,7 @@ def test_signed_webhook_only_schedules_work_and_feed_commit_is_atomic(enabled, m
                     {"accountId": next(iter(fake.keys)), "linkedUser": None}}
     fake.keys.clear()
     sync.catalog.read_feed()
-    assert links.contribution_destination("author", 1) == {"problem_id": 200001, "level": 12, "tags": ["dp"]}
+    assert links.contribution_destination("author", 1) == {"problem_id": 200001, "linked": True}
     sync.reconcile("author")
     assert links.status("author") == {"phase": "local"}
     with links.store() as db:
@@ -628,7 +630,7 @@ def test_account_only_and_pilot_scope(enabled, monkeypatch):
         320001, 320002, 320003]
     monkeypatch.setattr(settings, "solved_problem_ids", frozenset({"2"}))
     sync.reconcile("author")
-    assert [v["problemId"] for v in fake.votes] == ["2"]
+    assert not fake.votes
     with connect() as db:
         db.execute("UPDATE publications SET status='rejected' WHERE id IN (1,2)")
     sync.sync_catalog()
@@ -703,7 +705,7 @@ def test_admin_link_status_contributions_retry_and_actor_scope(enabled, monkeypa
                                                 "can_access_admin": True, "permissions": scopes})
     assert client.post(url + "/resync", headers=headers).status_code == 403
     votes = client.get(url + "/contributions", headers=headers).json()["data"]["items"]
-    assert votes[0]["grade"] == "골드 III" and votes[0]["transfer"] == "refused"
+    assert votes[0]["grade"] == "골드 III" and votes[0]["transfer"] == "excluded"
     scopes.extend(["users.update", "problems.content.update"])
     assert client.post(url + "/resync", headers=headers).status_code == 200
     assert client.post(url + "/resync", headers=headers).status_code == 429
@@ -720,3 +722,57 @@ def test_admin_link_status_contributions_retry_and_actor_scope(enabled, monkeypa
         assert db.execute("SELECT refresh FROM links WHERE owner=?", (owner,)).fetchone()[0] == 1
         db.execute("UPDATE links SET consent=0")
     assert client.post(url + "/resync", headers=headers).status_code == 409
+
+
+
+def test_public_partner_levels_tags_and_unchanged_local_fallback(enabled, monkeypatch):
+    from problems_service import difficulty, catalog_algorithms
+    from problems_service.profile_stats import profile_stats
+    client, fake = enabled
+    difficulty.init_difficulty()
+    with difficulty.store(write=True) as db:
+        db.execute("INSERT INTO tier_assignments VALUES(1,1,5,1,'seed','',NULL,'now')")
+    with connect() as db:
+        insert(db, "one")
+        db.execute("""UPDATE publications SET document=json_set(document,'$.algorithm_ids',json('["strings"]'))""")
+    def feed(level, tags):
+        seq = len(fake.feed) + 1
+        fake.feed.append({"type": "problem", "seq": seq, "problem": {
+            "problemId": "1", "removed": False, "solvedacProblems": [
+                {"problemId": 320001, "level": level, "tags": tags}]}})
+        with links.store() as db:
+            db.execute("UPDATE feed SET target=?", (seq,))
+        sync.catalog.read_feed()
+    feed(13, ["dp", "new_partner_key"])
+    page = client.get("/api/problems?min_level=13&max_level=13&algorithm=dp").json()
+    assert page["total"] == 1 and page["items"][0]["difficulty"] == "골드 III"
+    assert client.get("/api/problems?algorithm=strings").json()["total"] == 0
+    assert client.get("/api/problems/random?max_level=5").status_code == 404
+    detail = client.get("/api/problems/1").json()
+    assert detail["difficulty"] == "골드 III" and not detail.get("difficulty_provisional")
+    assert detail["algorithms"][0]["id"] == "dp" and detail["solved_tags"] == ["new_partner_key"]
+    with connect() as db:
+        assert list(dict(catalog_algorithms.approved_tags(db))[1]) == ["dp"]
+        assert profile_stats(db, "author", 20, 0, 0, by_tier=True)["problems"][0]["difficulty"] == "골드 III"
+    monkeypatch.setattr(settings, "solved_problem_ids", frozenset({"2"}))
+    assert client.get("/api/problems?max_level=5&algorithm=strings").json()["total"] == 1
+    monkeypatch.setattr(settings, "solved_problem_ids", "all")
+    feed(0, [])
+    detail = client.get("/api/problems/1").json()
+    assert detail["difficulty"] == "브론즈 I" and detail["difficulty_provisional"]
+    assert detail["algorithms"][0]["id"] == "strings"
+
+
+def test_new_approvals_and_translations_preserve_original_title(enabled):
+    _, fake = enabled
+    sync.sync_catalog()
+    another_problem(2)
+    with connect() as db:
+        db.execute("""UPDATE publications SET title='사우나',document=json_set(document,
+            '$.default_language','ko','$.translations.swedish.title','Saunas',
+            '$.translations.icelandic.title','Sith') WHERE id=2""")
+    sync.tick(0)
+    assert [p["number"] for p in fake.catalogs[-1][0]] == [2]
+    titles = fake.problems["2"]["titles"]
+    assert [t for t in titles if t["isOriginal"]] == [{"language": "ko", "title": "사우나", "isOriginal": True}]
+    assert {t["language"] for t in titles} == {"ko", "is", "sv"}

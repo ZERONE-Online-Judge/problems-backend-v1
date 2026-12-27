@@ -5,7 +5,7 @@ import json
 import logging
 import time
 
-from . import difficulty, solved_ac as links, solved_catalog as catalog, solved_provider as provider, statistics
+from . import solved_ac as links, solved_catalog as catalog, solved_provider as provider, statistics
 from .config import settings
 from .db import connect
 from .judge_catalog import MIGRATION_MAP, PROFILES
@@ -141,42 +141,6 @@ def send_scores(owner, changes):
                            (owner, n, item["score"], int(time.time()), json.dumps(data)))
 
 
-def votes(owner, key):
-    if not difficulty.path().is_file():
-        return []
-    with links.store() as db:
-        known = {r[0]: r[1] for r in db.execute("""SELECT s.number,c.version FROM standings s
-            JOIN catalog p ON p.number=s.number LEFT JOIN contributions c ON c.number=s.number AND c.owner=s.owner
-            WHERE s.owner=? AND s.score=p.full_score AND s.sent>0 AND p.sent>0""", (owner,))
-                 if settings.allows_solved_problem(r[0])}
-        skip = catalog.blocked(db, "contributions", owner)
-    if not known:
-        return []
-    with connect() as db:
-        eligible = {r[0] for r in db.execute("""SELECT id FROM publications WHERE status='approved'
-                    AND id IN (SELECT value FROM json_each(?))""", (json.dumps(list(known)),))}
-    with difficulty.store() as db:
-        rows = db.execute("""SELECT problem_id, target, submitted_at, version FROM tier_votes
-            WHERE account_id=? AND state='rated' AND target BETWEEN 1 AND 30 ORDER BY problem_id""", (owner,))
-        result = []
-        for n, level, date, version in rows:
-            if n in eligible and n not in skip and known[n] != version:
-                result.append((version, {"accountId": key, "problemId": str(n), "contributionId": f"{key}:{n}",
-                                        "level": level, "tags": [], "contributedAt": timestamp(date)}))
-                if len(result) == BATCH:
-                    break
-        return result
-
-
-def send_votes(owner, batch):
-    results = provider.write("contributions", [item for _, item in batch])
-    with links.store() as db:
-        for (version, item), result in zip(batch, results):
-            n = int(item["problemId"])
-            if catalog.acknowledged(db, "contributions", owner, n, result):
-                db.execute("INSERT OR REPLACE INTO contributions VALUES(?,?,?)", (owner, n, version))
-
-
 def reconcile(owner):
     stamp = int(time.time())
     with links.store() as db:
@@ -205,20 +169,16 @@ def reconcile(owner):
                        (stamp + 300, stamp, owner))
         return
     changes, pending = delta(owner, key, audit)
-    batch = [] if changes else votes(owner, key)
-    if changes or batch:
+    if changes:
         # Always check immediately before sending, even after a long paginated audit.
         profile = provider.verified(key, link["remote_id"])
         if not profile:
             links.forget(owner)
             return
         links.save_profile(owner, profile)
-        if changes:
-            send_scores(owner, changes)
-        else:
-            send_votes(owner, batch)
+        send_scores(owner, changes)
     with links.store() as db:
-        more = bool(changes or batch)
+        more = bool(changes)
         delay = 3 if more else 30 if pending else 300
         db.execute("""UPDATE links SET due=?, retry=0, synced=?, refresh=? WHERE owner=?""",
                    (stamp + delay, None if more or pending else stamp, int(more), owner))

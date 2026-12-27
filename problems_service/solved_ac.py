@@ -299,12 +299,12 @@ def contribution_destination(owner, number):
     if not provider.enabled() or not settings.allows_solved_problem(number):
         return None
     with store() as db:
-        row = db.execute("""SELECT m.remote_number, m.level, m.tags FROM links l
+        row = db.execute("""SELECT m.remote_number FROM links l
             LEFT JOIN mapped_problems m ON m.number=?
             WHERE l.owner=? AND l.phase='active' AND l.consent=?""", (number, owner, CONSENT)).fetchone()
     if row is None:
-        return None
-    return {"problem_id": row[0], "level": row[1], "tags": json.loads(row[2] or "[]")}
+        return {"linked": False, "problem_id": None}
+    return {"linked": True, "problem_id": row[0]}
 
 
 def withdraw(owner):

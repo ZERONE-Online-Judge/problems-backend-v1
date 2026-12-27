@@ -10,6 +10,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from . import solved_metadata
 from .config import settings
 from .package_reader import open_package
 
@@ -109,6 +110,17 @@ def for_problem(row, document):
     return display(key for key in LABELS if key in tags)
 
 
+def partner_tags(numbers=None):
+    return {pid: tags for pid, _, tags in solved_metadata.rows(numbers) if tags}
+
+
+def apply_partner_tags(value, pid):
+    tags = partner_tags([pid]).get(pid)
+    if tags:
+        value["algorithms"] = display(canonical_ids(tags))
+        value["solved_tags"] = [tag for tag in tags if normalize(tag) not in LOOKUP]
+
+
 def predicate(algorithm: str, match: str):
     if not algorithm:
         return "", ()
@@ -128,12 +140,21 @@ def predicate(algorithm: str, match: str):
         ELSE
           (p.source_kind || ':' || p.source_id) IN (SELECT value FROM json_each(?))
         END"""
-    return sql, (json.dumps(sorted(tags)), len(tags) if match == "all" else 1, json.dumps(sources))
+    params = (json.dumps(sorted(tags)), len(tags) if match == "all" else 1, json.dumps(sources))
+    remote = partner_tags()
+    if not remote:
+        return sql, params
+    found = [pid for pid, raw in remote.items() if (
+        tags.issubset(canonical_ids(raw)) if match == "all" else not tags.isdisjoint(canonical_ids(raw)))]
+    return (f""" AND (p.id IN (SELECT value FROM json_each(?)) OR
+                   (p.id NOT IN (SELECT value FROM json_each(?)) {sql}))""",
+            (json.dumps(found), json.dumps(list(remote)), *params))
 
 
 def approved_tags(db):
     """Use the same author override (including an empty array) as predicate()."""
     fallback = _index()
+    remote = partner_tags()
     rows = db.execute("""
         SELECT id, source_kind, source_id,
                CASE WHEN json_type(document, '$.algorithm_ids') = 'array'
@@ -142,4 +163,6 @@ def approved_tags(db):
     """)
     for pid, kind, source, tags in rows:
         labels = json.loads(tags) if tags is not None else fallback.get(f"{kind}:{source}", ())
+        if pid in remote:
+            labels = canonical_ids(remote[pid])
         yield pid, (key for key in labels if isinstance(key, str))

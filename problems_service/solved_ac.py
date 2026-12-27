@@ -111,6 +111,9 @@ def initialize():
             db.execute("UPDATE catalog SET sent=0")
         if "audited" not in {row[1] for row in db.execute("PRAGMA table_info(links)")}:
             db.execute("ALTER TABLE links ADD COLUMN audited INTEGER NOT NULL DEFAULT 0")
+        if "schools" not in {row[1] for row in db.execute("PRAGMA table_info(links)")}:
+            db.execute("ALTER TABLE links ADD COLUMN schools TEXT")
+            db.execute("UPDATE links SET refresh=1,due=0 WHERE phase='active' AND retry=0")
         db.execute("INSERT OR IGNORE INTO identities SELECT owner,account_key FROM links")
         if "display_name" not in {row[1] for row in db.execute("PRAGMA table_info(links)")}:
             db.execute("ALTER TABLE links ADD COLUMN display_name TEXT")
@@ -153,6 +156,17 @@ def _rating(row):
 
 def public_ratings(owners):
     return {owner: _rating(row) for owner, row in (_profiles(owners) or {}).items() if row["visible"]}
+
+
+def ranking_profiles():
+    if not provider.enabled():
+        return {}
+    with store() as db:
+        return {row["owner"]: {"tier": row["tier"], "score": row["score"],
+                               "schools": json.loads(row["schools"] or "{}")}
+                for row in db.execute("""SELECT owner,tier,score,schools FROM links
+                    WHERE phase='active' AND checked>=? AND consent=? AND tier IS NOT NULL AND score IS NOT NULL""",
+                                      (int(time.time()) - FRESH, CONSENT))}
 
 
 def account_profile(owner):
@@ -246,9 +260,10 @@ def start(body: Consent, viewer: Viewer):
 
 def save_profile(owner, profile):
     with store() as db:
-        db.execute("""UPDATE links SET phase='active', handle=?, tier=?, score=?, checked=?, retry=0
+        db.execute("""UPDATE links SET phase='active', handle=?, tier=?, score=?, schools=?, checked=?, retry=0
                       WHERE owner=? AND remote_id=? AND phase!='removing'""",
-                   (profile.handle, profile.label(), profile.rating, int(time.time()), owner, profile.id))
+                   (profile.handle, profile.label(), profile.rating, json.dumps(profile.schools()),
+                    int(time.time()), owner, profile.id))
 
 
 @router.post("/complete")
@@ -371,7 +386,7 @@ def withdraw(owner):
         db.execute("DELETE FROM grants WHERE owner=?", (owner,))
         for table in ("standings", "pending", "contributions", "contribution_checks", "refusals"):
             db.execute(f"DELETE FROM {table} WHERE owner=?", (owner,))
-        db.execute("""UPDATE links SET phase='removing', handle=NULL, tier=NULL, score=NULL,
+        db.execute("""UPDATE links SET phase='removing', handle=NULL, schools=NULL, tier=NULL, score=NULL,
                       checked=NULL, synced=NULL, remote_id=NULL, due=0, retry=0 WHERE owner=?""", (owner,))
 
 

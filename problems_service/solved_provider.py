@@ -46,6 +46,19 @@ class User(BaseModel, strict=True):
 class Profile(User):
     rating: int = Field(ge=0)
     tier: int | None = Field(ge=0, le=31)
+    affiliations: list | None = None
+
+    def schools(self):
+        result = {}
+        for item in self.affiliations or []:
+            if not isinstance(item, dict) or item.get("type") not in (
+                "university", "school", "high_school", "middle_school", "elementary_school",
+            ):
+                continue
+            key, name = item.get("affiliationId"), item.get("name")
+            if type(key) is int and key > 0 and isinstance(name, str) and 0 < len(name.strip()) <= 200:
+                result[str(key)] = name.strip()
+        return result
 
     def label(self):
         if self.tier == 31:

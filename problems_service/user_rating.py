@@ -79,6 +79,31 @@ def user_rating(solves):
     }
 
 
+def practice_scores(db, owners=None):
+    """Use the profile rules for both the leaderboard and per-page badges."""
+    scope = "s.account_id IN (SELECT value FROM json_each(?))" if owners is not None else "1"
+    join, level, _ = difficulty.catalog_tiers(db)
+    rows = db.execute(f"""
+        WITH solves AS (
+            SELECT DISTINCT s.account_id, s.problem_id
+            FROM submissions s
+            WHERE {scope}
+              AND (s.status='accepted' OR s.score>0) AND ({SOLVED})
+        ), ranked AS (
+            SELECT s.account_id, {level} AS level,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY s.account_id ORDER BY {level} DESC, p.id
+                   ) AS position
+            FROM solves s JOIN publications p ON p.id=s.problem_id {join}
+            WHERE p.status='approved'
+        )
+        SELECT account_id, COUNT(*), COALESCE(SUM(level) FILTER (WHERE position <= {TOP_LIMIT}), 0)
+        FROM ranked GROUP BY account_id
+    """, (json.dumps(owners),) if owners is not None else ())
+    for owner, count, base in rows:
+        yield owner, count, base + solve_bonus(count)
+
+
 def account_badges(account_ids):
     """One grouped lookup for the visible accounts, without fetching full profiles."""
     owners = list({owner for owner in account_ids if owner})
@@ -88,27 +113,9 @@ def account_badges(account_ids):
         # catalog_tiers attaches a read-only snapshot. Keep it separate from
         # callers' write transactions and any existing catalog attachments.
         with connect() as db:
-            join, level, _ = difficulty.catalog_tiers(db)
-            rows = db.execute(f"""
-                WITH solves AS (
-                    SELECT DISTINCT s.account_id, s.problem_id
-                    FROM submissions s
-                    WHERE s.account_id IN (SELECT value FROM json_each(?))
-                      AND (s.status='accepted' OR s.score>0) AND ({SOLVED})
-                ), ranked AS (
-                    SELECT s.account_id, {level} AS level,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY s.account_id ORDER BY {level} DESC, p.id
-                           ) AS position
-                    FROM solves s JOIN publications p ON p.id=s.problem_id {join}
-                    WHERE p.status='approved'
-                )
-                SELECT account_id, COUNT(*), COALESCE(SUM(level) FILTER (WHERE position <= {TOP_LIMIT}), 0)
-                FROM ranked GROUP BY account_id
-            """, (json.dumps(owners),))
             tiers = dict.fromkeys(owners, standing(0)["tier"])
-            for owner, count, base in rows:
-                tiers[owner] = standing(base + solve_bonus(count))["tier"]
+            for owner, _, score in practice_scores(db, owners):
+                tiers[owner] = standing(score)["tier"]
             badges = {owner: {"user_tier": tier} for owner, tier in tiers.items()}
             for owner, rating in solved_ac.public_ratings(owners).items():
                 badges[owner] = {"user_tier": rating["tier"], "user_tier_source": "solved.ac"}

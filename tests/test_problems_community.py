@@ -35,7 +35,10 @@ def community(monkeypatch, tmp_path):
     monkeypatch.setattr("problems_service.auth.httpx.get", identity_lookup)
     app = FastAPI()
     app.include_router(router, prefix="/api")
-    return TestClient(app)
+    client = TestClient(app)
+    for headers in (ALICE, BOB, MASTER):
+        assert client.put("/api/community/guide", headers=headers, json={"version": 1, "accepted": True}).status_code == 200
+    return client
 
 
 def test_public_board_and_authenticated_comments_with_moderation(community):
@@ -349,3 +352,46 @@ def test_board_fetches_current_public_avatars_once_per_page(community, monkeypat
     assert "avatar_url" not in community.get(url).json()["comments"][0]
     profiles.clear()
     assert "avatar_emoji" not in community.get(url).json()["post"]
+
+
+def test_guide_is_required_only_for_writing_and_is_per_account(community):
+    path = "/api/community/guide"
+    new = {"Authorization": "Bearer newcomer"}
+    data = {"title": "example", "body": "example", "category": "general"}
+    post = community.post(POSTS, json=data, headers=ALICE).json()
+    url = POSTS + "/" + post["post_id"]
+    assert community.get(path).status_code == 401
+    assert not community.get(path, headers=new).json()["accepted"]
+    for headers in ({}, new):
+        assert community.get(POSTS, headers=headers).status_code == 200
+        assert community.get(url, headers=headers).status_code == 200
+    assert community.post(POSTS, json=data, headers=new).status_code == 403
+    assert community.post(POSTS+"/with-files", headers=new).status_code == 403
+    assert community.post(url+"/comments", json={"body":"hi"}, headers=new).status_code == 403
+    assert community.put(url+"/marks/like", headers=new).status_code == 200
+    assert community.put(path, headers=new, json={"version": 1, "accepted": False}).status_code == 422
+    assert community.put(path, headers=new, json={"version": 0, "accepted": True}).status_code == 409
+    assert community.put(path, headers=new, json={"version": 1, "accepted": True}).json()["accepted"]
+    assert community.get(path, headers=new).json()["accepted"]
+    assert community.post(url+"/comments", json={"body":"hi"}, headers=new).status_code == 201
+
+
+def test_pin_permissions_order_filters_and_removal(community):
+    data = {"title": "A", "category": "general", "body": "test", "pinned": True}
+    assert community.post(POSTS, json=data, headers=BOB).status_code == 403
+    a = community.post(POSTS, json=data, headers=MASTER).json()
+    b = community.post(POSTS, json={**data, "title":"B"}, headers=MASTER).json()
+    c = community.post(POSTS, json={**data, "title":"C", "pinned":False}, headers=BOB).json()
+    def order(**params):
+        return "".join(p["title"] for p in community.get(POSTS, params=params).json()["items"])
+    def change(post, action, headers=MASTER):
+        return community.put(POSTS+"/"+post["post_id"]+"/pin", json={"action": action}, headers=headers).status_code
+    assert order() == "BAC" and not b["can_move_up"] and b["can_move_down"]
+    assert order(q="C") == "C" and order(limit=1, offset=1) == "A"
+    assert change(c, "pin", BOB) == change(b, "down", ALICE) == change(a, "unpin", ALICE) == 403
+    assert change(b, "down") == 200 and order() == "ABC"
+    assert change(b, "up") == 200 and order() == "BAC"
+    assert change(c, "pin") == 200 and order() == "CBA"
+    assert change(b, "unpin") == 200 and order() == "CAB"
+    assert community.delete(POSTS+"/"+c["post_id"], headers=BOB).status_code == 200
+    assert order() == "AB" and not community.get(POSTS).json()["items"][0]["can_move_up"]

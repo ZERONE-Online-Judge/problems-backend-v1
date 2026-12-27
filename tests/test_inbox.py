@@ -79,6 +79,8 @@ def test_records_tier_order_across_pages(sharing, monkeypatch):
 def test_comments_and_milestones(sharing, monkeypatch):
     client, _ = sharing
     monkeypatch.setattr(settings, "sso_client_secret", SecretStr("p"*40))
+    for owner in ("author", "reader", "other"):
+        client.put("/api/community/guide", headers=headers(owner), json={"version": 1, "accepted": True})
     path = "/api/community/posts"
     post = client.post(path, headers=headers("author"), json={"title":"test","category":"general","body":"text"}).json()
     path += "/" + post["post_id"]

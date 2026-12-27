@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import inbox, editor_transfer, community, core_admin, discovery, groups, identity_routes, language_service, management, publication_updates, publications, rejudging, submissions, workbooks, workspace
 from .config import settings
-from . import solved_ac
+from . import solved_ac, rankings
 from .background import background, verify_database
 
 
@@ -66,7 +66,7 @@ async def editor_errors(request: Request, exc: HTTPException):
 for router in (
     solved_ac.router, inbox.router, editor_transfer.router, publications.router, publication_updates.router, publication_updates.admin_router,
     submissions.router, community.router, workbooks.router, workspace.router,
-    discovery.router, groups.router, identity_routes.router, core_admin.router, management.router, language_service.router,
+    discovery.router, rankings.router, groups.router, identity_routes.router, core_admin.router, management.router, language_service.router,
 ):
     app.include_router(router, prefix="/api")
 

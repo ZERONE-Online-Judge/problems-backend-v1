@@ -14,6 +14,7 @@ from .user_rating import account_badges, tiered, with_tier
 from .operator_badges import badge
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
 from .db import get_db, now
+from .config import settings
 
 router = APIRouter(prefix="/community", tags=["community"])
 
@@ -58,9 +59,69 @@ CREATE TABLE IF NOT EXISTS community_comment_likes (
 );
 """
 
-Db = Annotated[Connection, Depends(get_db)]
+GUIDE_VERSION = 1
+
+
+def community_db(db: Annotated[Connection, Depends(get_db)]):
+    # Like the difficulty store, keep board settings across blue/green releases.
+    db.execute("ATTACH DATABASE ? AS board", (str(settings.data_dir / "community.sqlite3"),))
+    return db
+
+
+def init_board(db):
+    (settings.data_dir / "community.sqlite3").touch(mode=0o600, exist_ok=True)
+    community_db(db)
+    with db:
+        db.executescript("""
+            BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS board.pins (
+                post_id TEXT PRIMARY KEY, priority INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS board.pin_order ON pins(priority);
+            CREATE TABLE IF NOT EXISTS board.agreements (
+                account_id TEXT PRIMARY KEY, version INTEGER NOT NULL, accepted_at TEXT NOT NULL
+            );
+        """)
+        db.execute("DELETE FROM board.pins WHERE post_id NOT IN (SELECT post_id FROM community_posts)")
+    db.execute("DETACH DATABASE board")
+
+
+Db = Annotated[Connection, Depends(community_db)]
 Viewer = Annotated[ProblemsUser | None, Depends(optional_problems_user)]
+
+
+class GuideAgreement(BaseModel):
+    version: int
+    accepted: Literal[True]
+
+
 Member = Annotated[ProblemsUser, Depends(require_problems_user)]
+
+
+@router.get("/guide")
+def guide(db: Db, account: Member):
+    accepted = db.execute("SELECT 1 FROM board.agreements WHERE account_id=? AND version=?",
+                          (account.account_id, GUIDE_VERSION)).fetchone() is not None
+    return {"version": GUIDE_VERSION, "accepted": accepted}
+
+
+@router.put("/guide")
+def accept_guide(payload: GuideAgreement, db: Db, account: Member):
+    if payload.version != GUIDE_VERSION:
+        raise HTTPException(409, "가이드가 변경되었습니다. 새로고침 후 다시 확인해 주세요.")
+    db.execute("""INSERT INTO board.agreements VALUES (?, ?, ?)
+               ON CONFLICT(account_id) DO UPDATE SET version=excluded.version, accepted_at=excluded.accepted_at
+               WHERE version!=excluded.version""", (account.account_id, GUIDE_VERSION, now()))
+    return {"version": GUIDE_VERSION, "accepted": True}
+
+
+def require_writer(db: Db, account: Member):
+    if not guide(db, account)["accepted"]:
+        raise HTTPException(403, {"code": "problems_community_guide_required", "message": "커뮤니티 가이드에 동의해 주세요."})
+    return account
+
+
+Writer = Annotated[ProblemsUser, Depends(require_writer)]
 Category = Literal["general", "question"]
 QuestionType = Literal["question", "statement_error", "judge_error", "translation_error", "other"]
 QUESTION_TYPE_COLUMN = ("question_type TEXT CHECK(question_type IS NULL OR question_type IN "
@@ -75,6 +136,7 @@ class PostText(BaseModel):
 
 
 class NewPost(PostText):
+    pinned: bool = False
     category: Category
     problem_id: ProblemId | None = None
     question_type: QuestionType | None = None
@@ -129,6 +191,7 @@ def init_community(connection: Connection) -> None:
     with connection:
         connection.execute("DELETE FROM inbox_events WHERE milestone IS NULL AND created_at<?",
                            (int(time.time()) - inbox.RETENTION,))
+    init_board(connection)
     files.cleanup(connection)
 
 
@@ -141,6 +204,9 @@ def _can_delete(row: Row, account: ProblemsUser | None) -> bool:
 def _post(row, account, attachments=()):
     return {
         "post_id": row["post_id"],
+        "pinned": row["priority"] is not None,
+        "can_move_up": bool(row["can_move_up"]),
+        "can_move_down": bool(row["can_move_down"]),
         "author_handle": row["author_handle"],
         **badge(row["author_account_id"], row["author_handle"]),
         "title": row["title"],
@@ -184,13 +250,16 @@ def _comment(row, account, attachments=()):
 
 
 POST_SELECTION = """
-SELECT posts.*, linked_problem.title AS problem_title,
+SELECT posts.*, linked_problem.title AS problem_title, pin.priority,
+    pin.priority < (SELECT MAX(priority) FROM board.pins) AS can_move_up,
+    pin.priority > (SELECT MIN(priority) FROM board.pins) AS can_move_down,
     (SELECT count(*) FROM community_post_marks WHERE post_id=posts.post_id AND kind='like') AS like_count,
     EXISTS(SELECT 1 FROM community_post_marks WHERE post_id=posts.post_id AND kind='like' AND account_id=?) AS liked,
     EXISTS(SELECT 1 FROM community_post_marks WHERE post_id=posts.post_id AND kind='bookmark' AND account_id=?) AS bookmarked,
     (SELECT count(*) FROM community_files WHERE post_id=posts.post_id AND comment_id IS NULL) AS attachment_count, (
     SELECT count(*) FROM community_comments AS comments WHERE comments.post_id = posts.post_id AND NOT comments.deleted
 ) AS comment_count FROM community_posts AS posts
+LEFT JOIN board.pins AS pin ON pin.post_id=posts.post_id
 LEFT JOIN publications AS linked_problem
     ON linked_problem.id = posts.problem_id AND linked_problem.status = 'approved'
 """
@@ -263,7 +332,7 @@ def list_posts(
     where = " WHERE " + " AND ".join(conditions) if conditions else ""
     total = db.execute("SELECT count(*) FROM community_posts AS posts" + where, parameters).fetchone()[0]
     rows = db.execute(
-        POST_SELECTION + where + " ORDER BY posts.created_at DESC, posts.post_id DESC LIMIT ? OFFSET ?",
+        POST_SELECTION + where + " ORDER BY pin.priority DESC, posts.created_at DESC, posts.post_id DESC LIMIT ? OFFSET ?",
         (_viewer(viewer), _viewer(viewer), *parameters, limit, offset),
     )
     return {
@@ -274,16 +343,18 @@ def list_posts(
 
 
 @router.post("/posts", status_code=201)
-def create_post(payload: NewPost, db: Db, account: Member):
+def create_post(payload: NewPost, db: Db, account: Writer):
     return _create_post(payload, db, account)
 
 
 @router.post("/posts/with-files", status_code=201)
-async def create_post_files(request: Request, db: Db, account: Member):
+async def create_post_files(request: Request, db: Db, account: Writer):
     return await files.multipart(request, NewPost, _create_post, db=db, account=account)
 
 
 def _create_post(payload, db, account, uploads=()):
+    if payload.pinned:
+        _require_moderator(account)
     post_id = uuid4().hex
     problem_id = int(payload.problem_id) if payload.problem_id is not None else None
     inserted = db.execute(
@@ -298,9 +369,44 @@ def _create_post(payload, db, account, uploads=()):
     )
     if not inserted.rowcount:
         raise HTTPException(404, detail="공개된 문제를 찾을 수 없습니다.")
+    if payload.pinned:
+        _pin(db, post_id)
     files.attach(db, uploads, account.account_id, post_id)
     return with_tier(_post(_require_post(db, post_id, account), account,
                            files.by_entry(db, post_id).get(None, [])), account.account_id)
+
+
+class PinAction(BaseModel):
+    action: Literal["pin", "unpin", "up", "down"]
+
+
+def _require_moderator(account):
+    if not account.is_service_master:
+        raise HTTPException(403, "관리자만 게시글을 고정할 수 있습니다.")
+
+
+def _pin(db, post_id):
+    db.execute("INSERT OR IGNORE INTO board.pins SELECT ?, COALESCE(MAX(priority),0)+1 FROM board.pins",
+               (post_id,))
+
+
+@router.put("/posts/{post_id}/pin")
+def change_pin(post_id: str, payload: PinAction, db: Db, account: Member):
+    _require_moderator(account)
+    db.execute("BEGIN IMMEDIATE")
+    priority = _require_post(db, post_id)["priority"]
+    if payload.action == "pin":
+        _pin(db, post_id)
+    elif payload.action == "unpin":
+        db.execute("DELETE FROM board.pins WHERE post_id=?", (post_id,))
+    elif priority is not None:
+        direction = "> ? ORDER BY priority" if payload.action == "up" else "< ? ORDER BY priority DESC"
+        other = db.execute("SELECT post_id,priority FROM board.pins WHERE priority " + direction + " LIMIT 1",
+                           (priority,)).fetchone()
+        if other:
+            db.executemany("UPDATE board.pins SET priority=? WHERE post_id=?",
+                           [(priority, other["post_id"]), (other["priority"], post_id)])
+    return {"pinned": _require_post(db, post_id)["priority"] is not None}
 
 
 @router.get("/files/{file_id}")
@@ -381,12 +487,12 @@ def replies(post_id: str, comment_id: str, db: Db, viewer: Viewer,
 
 
 @router.post("/posts/{post_id}/comments", status_code=201)
-def create_comment(post_id: str, payload: NewComment, db: Db, account: Member):
+def create_comment(post_id: str, payload: NewComment, db: Db, account: Writer):
     return _create_comment(post_id, payload, db, account)
 
 
 @router.post("/posts/{post_id}/comments/with-files", status_code=201)
-async def create_comment_files(post_id: str, request: Request, db: Db, account: Member):
+async def create_comment_files(post_id: str, request: Request, db: Db, account: Writer):
     return await files.multipart(request, NewComment, _create_comment, post_id=post_id, db=db, account=account)
 
 
@@ -438,22 +544,22 @@ def comment_like(post_id: str, comment_id: str, request: Request, db: Db, accoun
 
 
 @router.put("/posts/{post_id}")
-def edit_post(post_id: str, payload: EditPost, db: Db, account: Member):
+def edit_post(post_id: str, payload: EditPost, db: Db, account: Writer):
     return _edit(post_id, payload, db, account)
 
 
 @router.put("/posts/{post_id}/with-files")
-async def edit_post_files(post_id: str, request: Request, db: Db, account: Member):
+async def edit_post_files(post_id: str, request: Request, db: Db, account: Writer):
     return await files.multipart(request, EditPost, _edit, post_id=post_id, db=db, account=account)
 
 
 @router.put("/posts/{post_id}/comments/{comment_id}")
-def edit_comment(post_id: str, comment_id: str, payload: EditComment, db: Db, account: Member):
+def edit_comment(post_id: str, comment_id: str, payload: EditComment, db: Db, account: Writer):
     return _edit(post_id, payload, db, account, comment_id)
 
 
 @router.put("/posts/{post_id}/comments/{comment_id}/with-files")
-async def edit_comment_files(post_id: str, comment_id: str, request: Request, db: Db, account: Member):
+async def edit_comment_files(post_id: str, comment_id: str, request: Request, db: Db, account: Writer):
     return await files.multipart(request, EditComment, _edit, post_id=post_id, db=db, account=account,
                                  comment_id=comment_id)
 
@@ -495,6 +601,7 @@ def delete_post(post_id: str, db: Db, account: Member):
     if not _can_delete(_require_post(db, post_id), account):
         raise HTTPException(403, "게시글을 삭제할 권한이 없습니다.")
     ids = [r[0] for r in db.execute("SELECT file_id FROM community_files WHERE post_id=?", (post_id,))]
+    db.execute("DELETE FROM board.pins WHERE post_id=?", (post_id,))
     db.execute("DELETE FROM community_posts WHERE post_id=?", (post_id,))
     db.commit()
     files.discard(ids)

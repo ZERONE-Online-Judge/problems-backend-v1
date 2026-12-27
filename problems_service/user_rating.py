@@ -88,7 +88,7 @@ def account_badges(account_ids):
         # catalog_tiers attaches a read-only snapshot. Keep it separate from
         # callers' write transactions and any existing catalog attachments.
         with connect() as db:
-            join, level = difficulty.catalog_tiers(db)
+            join, level, _ = difficulty.catalog_tiers(db)
             rows = db.execute(f"""
                 WITH solves AS (
                     SELECT DISTINCT s.account_id, s.problem_id

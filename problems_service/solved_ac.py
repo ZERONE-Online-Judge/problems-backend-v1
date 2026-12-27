@@ -83,6 +83,12 @@ def initialize():
             owner TEXT REFERENCES links(owner) ON DELETE CASCADE, number INTEGER,
             version INTEGER NOT NULL, PRIMARY KEY(owner,number)
         );
+        CREATE TABLE IF NOT EXISTS contribution_checks (
+            owner TEXT PRIMARY KEY REFERENCES links(owner) ON DELETE CASCADE,
+            page INTEGER NOT NULL, due INTEGER NOT NULL, audited INTEGER NOT NULL DEFAULT 0,
+            total INTEGER, confirmed TEXT NOT NULL DEFAULT '[]', found TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS contribution_due ON contribution_checks(due) WHERE page>0;
         CREATE TABLE IF NOT EXISTS admin_sync_requests (
             id INTEGER PRIMARY KEY, actor TEXT NOT NULL, owner TEXT NOT NULL, created_at TEXT NOT NULL, stamp INTEGER NOT NULL
         );
@@ -295,22 +301,26 @@ def forget(owner):
         db.execute("DELETE FROM refusals WHERE owner=?", (owner,))
 
 
-def contribution_destination(owner, number):
+def contribution_destination(owner, number, *, check=False):
     if not provider.enabled() or not settings.allows_solved_problem(number):
         return None
     with store() as db:
-        row = db.execute("""SELECT m.remote_number FROM links l
+        row = db.execute("""SELECT m.remote_number,l.checked FROM links l
             LEFT JOIN mapped_problems m ON m.number=?
             WHERE l.owner=? AND l.phase='active' AND l.consent=?""", (number, owner, CONSENT)).fetchone()
-    if row is None:
-        return {"linked": False, "problem_id": None}
-    return {"linked": True, "problem_id": row[0]}
+        if row is None:
+            return {"linked": False, "problem_id": None}
+        destination = {"linked": True, "problem_id": row["remote_number"]}
+        if check and row["remote_number"] and (row["checked"] or 0) >= time.time() - FRESH:
+            from . import solved_contributions
+            destination.update(solved_contributions.status(db, owner, row["remote_number"]))
+        return destination
 
 
 def withdraw(owner):
     with store() as db:
         db.execute("DELETE FROM grants WHERE owner=?", (owner,))
-        for table in ("standings", "pending", "contributions", "refusals"):
+        for table in ("standings", "pending", "contributions", "contribution_checks", "refusals"):
             db.execute(f"DELETE FROM {table} WHERE owner=?", (owner,))
         db.execute("""UPDATE links SET phase='removing', handle=NULL, tier=NULL, score=NULL,
                       checked=NULL, synced=NULL, remote_id=NULL, due=0, retry=0 WHERE owner=?""", (owner,))

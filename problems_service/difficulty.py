@@ -83,36 +83,34 @@ def store(write=False):
         raise HTTPException(503, "난이도 저장소에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.") from exc
 
 
-def catalog_tiers(db):
-    """Prefer the partner level, retaining the seed while the problem is unrated."""
+def catalog_tiers(db, *, report=False):
+    """Use one effective level and badge for sorting, profiles and admin reports."""
     from . import solved_metadata
     db.create_function("tier_level", 1, level_of, deterministic=True)
-    fallback = "tier_level(json_extract(p.document,'$.difficulty'))"
-    source = None
-    if path().is_file():
+    level = "tier_level(json_extract(p.document,'$.difficulty'))"
+    provisional = "json_type(p.document,'$.difficulty_provisional') IS 'true'"
+    join = ""
+    if report or path().is_file():
         db.execute("PRAGMA query_only=ON")
-        db.execute("ATTACH DATABASE ? AS ratings", (str(path()),))
-        source = "ratings.tier_assignments"
+        if not report:
+            db.execute("ATTACH DATABASE ? AS ratings", (str(path()),))
+        source = "tier_assignments" if report else "ratings.tier_assignments"
+        join = f" LEFT JOIN {source} AS rating ON rating.problem_id=p.id"
+        level = f"COALESCE(rating.level,{level})"
+        provisional = f"COALESCE(rating.provisional,{provisional})"
     if solved_metadata.available():
         db.execute("PRAGMA query_only=ON")
         db.execute("ATTACH DATABASE ? AS partner", (str(solved_metadata.path()),))
-        scope = ""
+        scope = "1"
         if settings.solved_problem_ids != "all":
             db.create_function("in_solved_scope", 1, settings.allows_solved_problem, deterministic=True)
-            scope = " AND in_solved_scope(number)"
-        levels = f"""SELECT number AS problem_id,level,0 AS provisional
-                     FROM partner.mapped_problems WHERE level BETWEEN 1 AND 30{scope}"""
-        if source:
-            source = f"""(WITH external AS ({levels})
-                SELECT * FROM external UNION ALL
-                SELECT problem_id,level,provisional FROM {source}
-                WHERE problem_id NOT IN (SELECT problem_id FROM external))"""
-        else:
-            source = f"({levels})"
-    if not source:
-        return "", fallback
-    return (f" LEFT JOIN {source} AS rating ON rating.problem_id=p.id",
-            f"COALESCE(rating.level,{fallback})")
+            scope = "in_solved_scope(p.id)"
+        join += f""" LEFT JOIN partner.mapped_problems AS official
+                     ON official.number=p.id AND official.level BETWEEN 1 AND 30 AND {scope}"""
+        provisional = f"""CASE WHEN official.level IS NOT NULL THEN 0
+                            WHEN {scope} AND {level} IS NOT NULL THEN 1 ELSE {provisional} END"""
+        level = f"COALESCE(official.level,{level})"
+    return join, level, provisional
 
 
 def apply_assignments(items, key="id"):
@@ -130,28 +128,44 @@ def apply_assignments(items, key="id"):
                 assignments = {pid: (level, provisional) for pid, level, provisional in rows}
         except HTTPException:
             logging.getLogger(__name__).exception("Tier assignments unavailable")
-    for pid, level, _ in solved_metadata.rows(ids):
-        if level:
-            assignments[pid] = (level, False)
+    confirmed = {pid: level for pid, level, _ in solved_metadata.rows(ids) if level and 1 <= level <= 30}
+    assignments.update((pid, (level, False)) for pid, level in confirmed.items())
+    partnered = solved_metadata.available()
     for item in items:
-        row = assignments.get(int(item[key]))
+        number = int(item[key])
+        row = assignments.get(number)
         if row:
             item["difficulty"] = grade(row[0])
-            if row[1]:
-                item["difficulty_provisional"] = True
-            else:
-                item.pop("difficulty_provisional", None)
+        if partnered and settings.allows_solved_problem(number) and item.get("difficulty"):
+            provisional = number not in confirmed
+        elif row:
+            provisional = row[1]
+        else:
+            continue
+        if provisional:
+            item["difficulty_provisional"] = True
+        else:
+            item.pop("difficulty_provisional", None)
     return items
 
 
-def add_detail(row, problem, viewer):
+def add_detail(db, row, problem, viewer):
     apply_assignments([problem])
-    if not (problem["has_solved"] and viewer and viewer.handle
-            and viewer.account_id not in (row["author_id"], row["reviewer_id"])):
+    if not (problem["has_solved"] and viewer and viewer.handle):
+        return
+    # Identify the viewer's first full solve using the scoring rules at submission time.
+    from .submission_sharing import accepted_submission
+    attempts = db.execute("""SELECT s.id,s.status,s.score,r.judge_spec AS pinned_judge_spec
+        FROM submissions s LEFT JOIN problem_revisions r
+        ON r.id=s.problem_revision_id AND r.problem_id=s.problem_id
+        WHERE s.problem_id=? AND s.account_id=? AND (s.status='accepted' OR s.score IS NOT NULL)
+        ORDER BY s.created_at,s.id""", (row["id"], viewer.account_id))
+    problem["first_solved_submission_id"] = next((s["id"] for s in attempts if accepted_submission(s)), None)
+    if viewer.account_id in (row["author_id"], row["reviewer_id"]):
         return
     from .solved_ac import contribution_destination
     try:
-        destination = contribution_destination(viewer.account_id, row["id"])
+        destination = contribution_destination(viewer.account_id, row["id"], check=True)
     except sqlite3.Error:
         logging.getLogger(__name__).warning("Partner state unavailable")
         return

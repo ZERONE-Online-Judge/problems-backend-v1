@@ -5,7 +5,7 @@ import json
 import logging
 import time
 
-from . import solved_ac as links, solved_catalog as catalog, solved_provider as provider, statistics
+from . import solved_ac as links, solved_catalog as catalog, solved_provider as provider, solved_contributions, statistics
 from .config import settings
 from .db import connect
 from .judge_catalog import MIGRATION_MAP, PROFILES
@@ -219,7 +219,7 @@ def tick(catalog_due):
                 logging.getLogger(__name__).error("solved.ac account reconciliation failed")
                 with links.store() as db:
                     db.execute("UPDATE links SET retry=1, due=? WHERE owner=?", (stamp + 120, owner))
-    for operation in (catalog.read_feed, catalog.audit_catalog):
+    for operation in (catalog.read_feed, catalog.audit_catalog, solved_contributions.refresh):
         try:
             operation()
         except provider.Unavailable as exc:

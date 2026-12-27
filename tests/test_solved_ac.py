@@ -726,12 +726,12 @@ def test_admin_link_status_contributions_retry_and_actor_scope(enabled, monkeypa
 
 
 def test_public_partner_levels_tags_and_unchanged_local_fallback(enabled, monkeypatch):
-    from problems_service import difficulty, catalog_algorithms
+    from problems_service import difficulty, catalog_algorithms, difficulty_admin
     from problems_service.profile_stats import profile_stats
     client, fake = enabled
     difficulty.init_difficulty()
     with difficulty.store(write=True) as db:
-        db.execute("INSERT INTO tier_assignments VALUES(1,1,5,1,'seed','',NULL,'now')")
+        db.execute("INSERT INTO tier_assignments VALUES(1,1,5,0,'seed','',NULL,'now')")
     with connect() as db:
         insert(db, "one")
         db.execute("""UPDATE publications SET document=json_set(document,'$.algorithm_ids',json('["strings"]'))""")
@@ -743,7 +743,19 @@ def test_public_partner_levels_tags_and_unchanged_local_fallback(enabled, monkey
         with links.store() as db:
             db.execute("UPDATE feed SET target=?", (seq,))
         sync.catalog.read_feed()
+    def check_tier(level, provisional):
+        with connect() as db:
+            report = difficulty_admin.detail(db, 1, 20, 0)["problem"]
+            assert report["level"] == level and report["provisional"] is provisional
+            history = profile_stats(db, "author", 20, 0, 0, by_tier=True)["problems"][0]
+        for item in [history, client.get("/api/problems").json()["items"][0], client.get("/api/problems/1").json(),
+                     client.get("/api/public/submissions", headers=headers("author")).json()["items"][0]]:
+            assert item["difficulty"] == difficulty.grade(level)
+            assert bool(item.get("difficulty_provisional")) is provisional
+
+    check_tier(5, True)
     feed(13, ["dp", "new_partner_key"])
+    check_tier(13, False)
     page = client.get("/api/problems?min_level=13&max_level=13&algorithm=dp").json()
     assert page["total"] == 1 and page["items"][0]["difficulty"] == "골드 III"
     assert client.get("/api/problems?algorithm=strings").json()["total"] == 0
@@ -758,6 +770,7 @@ def test_public_partner_levels_tags_and_unchanged_local_fallback(enabled, monkey
     assert client.get("/api/problems?max_level=5&algorithm=strings").json()["total"] == 1
     monkeypatch.setattr(settings, "solved_problem_ids", "all")
     feed(0, [])
+    check_tier(5, True)
     detail = client.get("/api/problems/1").json()
     assert detail["difficulty"] == "브론즈 I" and detail["difficulty_provisional"]
     assert detail["algorithms"][0]["id"] == "strings"
@@ -776,3 +789,66 @@ def test_new_approvals_and_translations_preserve_original_title(enabled):
     titles = fake.problems["2"]["titles"]
     assert [t for t in titles if t["isOriginal"]] == [{"language": "ko", "title": "사우나", "isOriginal": True}]
     assert {t["language"] for t in titles} == {"ko", "is", "sv"}
+
+
+def test_first_full_solve_uses_the_submitted_revision_and_viewer(enabled):
+    client, _ = enabled
+    with connect() as db:
+        db.execute("""UPDATE publications SET judge_spec=json_set(judge_spec,
+                   '$.subtasks',json('[{"points":100}]')) WHERE id=1""")
+        insert(db, "a", status="wrong_answer")
+        insert(db, "b", status="wrong_answer")
+        insert(db, "c", status="accepted")
+        insert(db, "d", account="reader", status="accepted")
+        db.execute("UPDATE submissions SET created_at='2026-01-02T12:00:00Z'")
+        db.execute("UPDATE submissions SET score=99 WHERE id='a'")
+        db.execute("UPDATE submissions SET score=100 WHERE id='b'")
+        db.execute("""UPDATE publications SET judge_spec=json_set(judge_spec,
+                   '$.subtasks',json('[{"points":200}]')) WHERE id=1""")
+    for user, first in [("author", "b"), ("reader", "d")]:
+        data = client.get("/api/problems/1", headers=headers(user)).json()
+        assert data["first_solved_submission_id"] == first
+    assert "first_solved_submission_id" not in client.get("/api/problems/1").json()
+    assert "first_solved_submission_id" not in client.get("/api/problems", headers=headers("reader")).json()["items"][0]
+
+
+def test_contribution_scan_is_private_paginated_and_detached_from_problem_reads(enabled, monkeypatch):
+    from problems_service import solved_contributions as checks
+    client, fake = enabled
+    with connect() as db:
+        insert(db, "one")
+        insert(db, "two", account="reader")
+    sync.sync_catalog()
+    assert finish(client).status_code == 200
+    def destination(user="author"):
+        return client.get("/api/problems/1", headers=headers(user)).json()["solved_contribution"]
+    pages = []
+    def read(path, *, params):
+        assert path == f"users/{fake.handle}/contributions"
+        pages.append(params["page"])
+        numbers = range(1, 21) if params["page"] == 1 else [320001]
+        return {"page": params["page"], "pageSize": 20, "total": 21,
+                "items": [{"problem": {"problemId": n}} for n in numbers]}
+    with monkeypatch.context() as m:
+        m.setattr(provider, "request", read)
+        assert destination()["checking"] and not pages
+        checks.refresh()
+        assert pages == [1] and destination()["checking"]
+        checks.refresh()
+        assert pages == [1, 2] and destination()["contributed"]
+        assert "contributed" not in destination("reader")
+        with links.store() as db:
+            assert db.execute("SELECT confirmed FROM contribution_checks").fetchone()[0] == "[320001]"
+            db.execute("UPDATE contribution_checks SET due=0")
+        m.setattr(provider, "request", lambda *a, **k: {"items": None})
+        assert destination()["contributed"]
+        checks.refresh()
+        assert destination()["contributed"]
+        with links.store() as db:
+            db.execute("UPDATE contribution_checks SET due=0")
+        m.setattr(provider, "request", lambda *a, **k: {"page": 1, "pageSize": 20, "total": 0, "items": []})
+        checks.refresh()
+        assert not destination().get("contributed")
+    assert client.delete("/api/solved-ac", headers=headers("author")).is_success
+    with links.store() as db:
+        assert not db.execute("SELECT * FROM contribution_checks").fetchall()

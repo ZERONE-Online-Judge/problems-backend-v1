@@ -637,7 +637,7 @@ def _catalog_scope(db, viewer, state, q, algorithm, algorithm_match, min_level, 
         high = max_level if max_level is not None else difficulty.MAX_LEVEL
         if low > high or (low == 0 and high != 0):
             raise HTTPException(422, "난이도 범위를 확인해 주세요.")
-        tier_join, level = difficulty.catalog_tiers(db)
+        tier_join, level, _ = difficulty.catalog_tiers(db)
         if high == 0:
             where += f" AND {level} IS NULL"
         elif bounded:
@@ -827,7 +827,7 @@ def detail(problem_id: ProblemId, db: Db,
     problem = view(row, full=True, stats=counts.get(problem_id),
                    progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id))
     problem["can_edit_source"] = bool(viewer and owns_source(row, viewer.account_id))
-    difficulty.add_detail(row, problem, viewer)
+    difficulty.add_detail(db, row, problem, viewer)
     catalog_algorithms.apply_partner_tags(problem, problem_id)
     problem.update(account_badges([row["author_id"]]).get(row["author_id"], {}))
     return problem | statistics.result_distribution(db, problem_id, scored=problem["score_mode"] == "ioi")

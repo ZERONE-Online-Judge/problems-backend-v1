@@ -47,14 +47,10 @@ def _problem_history(db, params, join, level):
     """, params)
 
 
-def _public_problems(db, ids, join):
+def _public_problems(db, ids, join, rank, provisional):
     if not ids:
         return {}
     # Reuse the same attached assignment snapshot as the rating calculation.
-    rank = "rating.level" if join else "NULL"
-    provisional = "json_type(p.document, '$.difficulty_provisional')='true'"
-    if join:
-        provisional = f"COALESCE(rating.provisional,{provisional})"
     rows = db.execute(f"""
         SELECT p.id, p.title, {rank}, {provisional},
                CASE WHEN {rank} IS NULL THEN json_extract(p.document, '$.difficulty') END
@@ -88,7 +84,7 @@ def streaks(solve_days, today):
 
 def profile_stats(db, owner, limit, offset, unsolved_offset, problems_only=False, *, by_tier=False):
     params = {"owner": owner, "limit": limit, "families": FAMILIES}
-    join, level = difficulty.catalog_tiers(db)
+    join, level, provisional = difficulty.catalog_tiers(db)
     solves, remaining = [], []
     for day, rank, pid in _problem_history(db, params, join, level if by_tier or not problems_only else "NULL"):
         if day:
@@ -102,7 +98,7 @@ def profile_stats(db, owner, limit, offset, unsolved_offset, problems_only=False
     unsolved_page = list(islice(reversed(remaining), unsolved_offset, unsolved_offset + limit))
     rating = {} if problems_only else user_rating(solves)
     top = rating.pop("top_ids", [])
-    items = _public_problems(db, set(solved_page + unsolved_page + top), join)
+    items = _public_problems(db, set(solved_page + unsolved_page + top), join, level, provisional)
     pages = {
         "solved_count": len(solves), "problems": [items[pid] for pid in solved_page],
         "unsolved_count": len(remaining), "unsolved_problems": [items[pid] for pid in unsolved_page],

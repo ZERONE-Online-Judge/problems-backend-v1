@@ -83,6 +83,10 @@ def initialize():
             owner TEXT REFERENCES links(owner) ON DELETE CASCADE, number INTEGER,
             version INTEGER NOT NULL, PRIMARY KEY(owner,number)
         );
+        CREATE TABLE IF NOT EXISTS admin_sync_requests (
+            id INTEGER PRIMARY KEY, actor TEXT NOT NULL, owner TEXT NOT NULL, created_at TEXT NOT NULL, stamp INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS sync_requests_owner ON admin_sync_requests(owner,stamp);
         CREATE INDEX IF NOT EXISTS links_due ON links(due);
         CREATE TABLE IF NOT EXISTS catalog (
             number INTEGER PRIMARY KEY, revision TEXT NOT NULL, full_score REAL NOT NULL, sent INTEGER NOT NULL, payload TEXT

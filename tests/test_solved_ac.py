@@ -669,3 +669,54 @@ def test_reject_entire_mixed_batch_before_network(enabled, monkeypatch, resource
         provider.write(resource, [{"problemId": "1"}, {"problemId": "4"}])
     assert exc.value.code == "PROBLEM_OUT_OF_SCOPE"
     assert not fake.calls
+
+
+def test_admin_link_status_contributions_retry_and_actor_scope(enabled, monkeypatch):
+    from problems_service import difficulty
+    from problems_service.db import now
+    from test_core_admin import ADMIN, PREFIX, TOKEN
+
+    client, _ = enabled
+    owner = "66872f1c-a5de-42e6-87c0-c7af8cae5a37"
+    with links.store() as db:
+        db.execute("INSERT INTO links(owner,account_key,phase,consent,linked) VALUES(?,?,'active',?,?)",
+                   (owner, "private-key", links.CONSENT, int(time.time())))
+    monkeypatch.setattr(settings, "core_admin_token", SecretStr(TOKEN))
+    difficulty.init_difficulty()
+    with connect() as db:
+        insert(db, "a" * 32, account=owner, source="private-solution")
+    with difficulty.store(write=True) as db:
+        db.execute("INSERT INTO tier_votes VALUES(1,?,1,1,'rated',13,NULL,?)", (owner, now()))
+    with links.store() as db:
+        db.execute("INSERT INTO refusals VALUES('contributions',?,1,'REFUSED',?)", (owner, int(time.time())+3600))
+    payload = {"account_id": owner}
+    report = client.post(PREFIX + "/account-history", headers=ADMIN, json={"accounts": [payload]})
+    row = report.json()["data"][owner]
+    assert row["solved"]["phase"] == "active" and row["rated"] == row["submissions"] == 1
+    assert not {"account_key", "remote_id", "proof"}.intersection(row["solved"])
+    log = client.post(PREFIX + "/activity", headers=ADMIN, json={"account": payload, "kind": "execution"})
+    assert log.json()["data"]["items"][0]["action"] == "submitted" and "private-solution" not in log.text
+    url = PREFIX + "/accounts/" + owner
+    headers = {**ADMIN, "X-Core-Admin-Session": "fixture"}
+    scopes = ["users.view", "problems.content.view"]
+    monkeypatch.setattr(sso, "call", lambda *a: {"account_id": ADMIN["X-Core-Admin-Actor"],
+                                                "can_access_admin": True, "permissions": scopes})
+    assert client.post(url + "/resync", headers=headers).status_code == 403
+    votes = client.get(url + "/contributions", headers=headers).json()["data"]["items"]
+    assert votes[0]["grade"] == "골드 III" and votes[0]["transfer"] == "refused"
+    scopes.extend(["users.update", "problems.content.update"])
+    assert client.post(url + "/resync", headers=headers).status_code == 200
+    assert client.post(url + "/resync", headers=headers).status_code == 429
+    log = client.post(PREFIX + "/activity", headers=ADMIN, json={"kind": "operation"}).json()["data"]["items"]
+    assert any(item["action"] == "sync_requested" and item["actor"] == ADMIN["X-Core-Admin-Actor"] for item in log)
+    timeline = client.post(PREFIX + "/activity", headers=ADMIN, json={}).json()["data"]["items"]
+    assert {"submitted", "sync_requested"} <= {item["action"] for item in timeline}
+    for index, expected in enumerate(timeline[:2]):
+        page = client.post(PREFIX + "/activity", headers=ADMIN, json={"limit": 1, "offset": index})
+        assert page.json()["data"]["items"] == [expected]
+    scoped = client.post(PREFIX + "/activity", headers=ADMIN, json={"account": payload})
+    assert all(item["actor"] == owner for item in scoped.json()["data"]["items"])
+    with links.store() as db:
+        assert db.execute("SELECT refresh FROM links WHERE owner=?", (owner,)).fetchone()[0] == 1
+        db.execute("UPDATE links SET consent=0")
+    assert client.post(url + "/resync", headers=headers).status_code == 409

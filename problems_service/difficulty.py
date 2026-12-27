@@ -59,6 +59,7 @@ def init_difficulty():
             submitted_at TEXT NOT NULL, CHECK((state='rated') = (target IS NOT NULL)),
             PRIMARY KEY(problem_id,account_id)
         );
+        CREATE INDEX IF NOT EXISTS tier_vote_owner ON tier_votes(account_id,submitted_at);
         CREATE TABLE IF NOT EXISTS tier_events (
             id INTEGER PRIMARY KEY, problem_id INTEGER NOT NULL,
             revision INTEGER NOT NULL, action TEXT NOT NULL, baseline INTEGER,

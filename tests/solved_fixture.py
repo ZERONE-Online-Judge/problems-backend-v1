@@ -15,6 +15,7 @@ class FakePartner:
         self.conflict = None
         self.refuse = {}
         self.feed = []
+        self.names = []
         self.writes = []
 
     def respond(self, method, url, **kwargs):
@@ -67,6 +68,9 @@ class FakePartner:
                 else:
                     assert resource.endswith("/standings")
                     data = {"standings": list(self.records.get(resource.split("/")[1], {}).values()), "next": None}
+            elif resource == "accounts":
+                self.names.extend(body["accounts"])
+                data = {"results": [{"accountId": p["accountId"], "status": "updated"} for p in body["accounts"]]}
             elif resource == "problems":
                 self.catalogs.append((body["problems"], []))
                 data = {"results": []}

@@ -163,6 +163,21 @@ def reconcile(owner):
             links.forget(owner)
             return
         links.save_profile(owner, profile)
+        # Keep active legacy links intact. Only sync changes, after confirming
+        # the remote owner, and never let a failed label block score updates.
+        handle = links.current_handle(owner)
+        if handle:
+            name = handle if key != handle else None
+            if link["display_name"] != name:
+                try:
+                    provider.set_display_name(key, name)
+                except provider.Unavailable as exc:
+                    if exc.rate_limited:
+                        raise
+                    logging.getLogger(__name__).warning("solved.ac display name update deferred")
+                else:
+                    with links.store() as db:
+                        db.execute("UPDATE links SET display_name=? WHERE owner=?", (name, owner))
     if not settings.solved_problem_ids:
         with links.store() as db:
             db.execute("UPDATE links SET due=?, audited=?, synced=NULL, refresh=0, retry=0 WHERE owner=?",

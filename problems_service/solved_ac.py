@@ -14,7 +14,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, StrictBool
 
-from . import solved_provider as provider
+from . import solved_provider as provider, sso
 from .auth import ProblemsUser, require_problems_user
 from .config import settings
 
@@ -112,6 +112,9 @@ def initialize():
         if "audited" not in {row[1] for row in db.execute("PRAGMA table_info(links)")}:
             db.execute("ALTER TABLE links ADD COLUMN audited INTEGER NOT NULL DEFAULT 0")
         db.execute("INSERT OR IGNORE INTO identities SELECT owner,account_key FROM links")
+        if "display_name" not in {row[1] for row in db.execute("PRAGMA table_info(links)")}:
+            db.execute("ALTER TABLE links ADD COLUMN display_name TEXT")
+            db.execute("UPDATE links SET refresh=1,due=0 WHERE phase='active' AND retry=0")
 
 
 def digest(value):
@@ -195,7 +198,22 @@ def status(owner):
 def summary(viewer: Viewer):
     if not provider.enabled():
         return {"phase": "disabled"}
-    return status(viewer.account_id)
+    # Only the authenticated settings view revalidates. Public views stay local.
+    owner = viewer.account_id
+    with locked(owner):
+        with store() as db:
+            row = db.execute("""SELECT account_key, remote_id FROM links
+                                WHERE owner=? AND phase='active' AND consent=?""", (owner, CONSENT)).fetchone()
+        if row:
+            try:
+                profile = provider.verified(row["account_key"], row["remote_id"])
+            except provider.Unavailable:
+                raise HTTPException(503, "solved.ac 연동 상태를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.") from None
+            if profile is None:
+                forget(owner)
+            else:
+                save_profile(owner, profile)
+        return status(owner)
 
 
 class Consent(BaseModel):
@@ -235,10 +253,10 @@ def save_profile(owner, profile):
 
 @router.post("/complete")
 def complete(body: Callback, viewer: Viewer):
-    return complete_for(body, viewer.account_id)
+    return complete_for(body, viewer.account_id, zoj_handle=viewer.handle)
 
 
-def complete_for(body: Callback, owner: str, expected_id=None):
+def complete_for(body: Callback, owner: str, expected_id=None, *, zoj_handle=None):
     require_ready()
     with locked(owner):
         with store() as db:
@@ -251,7 +269,7 @@ def complete_for(body: Callback, owner: str, expected_id=None):
             with provider.exchange(body.code, body.verifier) as (user, token):
                 if expected_id is not None and user.id != expected_id:
                     raise HTTPException(409, "가입을 시작한 solved.ac 계정과 다릅니다. 같은 계정으로 승인해 주세요.")
-                return bind(owner, user, token)
+                return bind(owner, user, token, zoj_handle)
         except provider.Unavailable:
             raise HTTPException(502, "solved.ac 승인을 확인할 수 없습니다. 다시 시작해 주세요.") from None
 
@@ -263,11 +281,42 @@ CONFLICTS = {
 }
 
 
-def bind(owner, user, token):
+def public_handle(value):
+    # Only trust the handle from the authenticated session or the signed SSO bridge.
+    if isinstance(value, str) and re.fullmatch(r"[a-z0-9_.]{4,16}|[a-z0-9][a-z0-9_]{2,23}", value):
+        if value.strip("."):
+            return value
+    return None
+
+
+def current_handle(owner):
+    profile = sso.public_profiles([owner]).get(owner)
+    return public_handle(profile.get("handle")) if isinstance(profile, dict) else None
+
+
+def bind(owner, user, token, zoj_handle):
     with store() as db:
-        # Reuse the same opaque id on relink so the judge history stays together.
-        db.execute("INSERT OR IGNORE INTO identities VALUES(?,?)", (owner, secrets.token_hex(16)))
-        key = db.execute("SELECT account_key FROM identities WHERE owner=?", (owner,)).fetchone()[0]
+        if db.execute("SELECT 1 FROM links WHERE owner=? OR remote_id=?", (owner, user.id)).fetchone():
+            raise HTTPException(409, CONFLICTS["USER_HAS_ACCOUNT"])
+        identity = db.execute("SELECT account_key FROM identities WHERE owner=?", (owner,)).fetchone()
+    key = identity[0] if identity else None
+    # A disconnected legacy key can retire only on a new OAuth approval. Never
+    # detach an existing account or move its standings to a different owner.
+    if key and re.fullmatch("[0-9a-f]{32}", key) and provider.linked_user(key) is None:
+        key = None
+    if not key:
+        key = public_handle(zoj_handle) or current_handle(owner)
+        if not key:
+            raise HTTPException(503, "ZOJ 아이디를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.")
+    with store() as db:
+        db.execute("BEGIN IMMEDIATE")
+        # A renamed ZOJ handle can be reused. Never give its old partner history
+        # to a different owner. The suffix is outside the ZOJ handle alphabet.
+        if db.execute("SELECT 1 FROM identities WHERE account_key=? COLLATE NOCASE AND owner!=?",
+                      (key, owner)).fetchone():
+            key += "-" + secrets.token_hex(4)
+        db.execute("""INSERT INTO identities(owner,account_key) VALUES(?,?)
+                      ON CONFLICT(owner) DO UPDATE SET account_key=excluded.account_key""", (owner, key))
         inserted = db.execute("""INSERT OR IGNORE INTO links
             (owner, account_key, remote_id, phase, consent, linked)
             VALUES(?,?,?,'checking',?,?)""", (owner, key, user.id, CONSENT, int(time.time())))
@@ -411,7 +460,8 @@ def sso_operation(action, owner, data):
         if action == "start":
             return start(Consent.model_validate(data), viewer)
         if action == "complete":
-            return complete_for(Callback.model_validate(data), owner, data.get("expected_id"))
+            return complete_for(Callback.model_validate(data), owner, data.get("expected_id"),
+                                zoj_handle=data.get("zoj_handle"))
     except provider.Unavailable:
         raise HTTPException(502, "solved.ac 인증을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.") from None
     except (KeyError, ValueError, TypeError):

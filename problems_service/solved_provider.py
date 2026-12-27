@@ -114,8 +114,12 @@ def segment(value):
     return quote(value, safe="")
 
 
+def linked_user(key):
+    return request(f"users/by-judge/{segment(settings.solved_judge_id)}/{segment(key)}", missing=True)
+
+
 def verified(key, expected_id):
-    result = request(f"users/by-judge/{segment(settings.solved_judge_id)}/{segment(key)}", missing=True)
+    result = linked_user(key)
     if result is None:
         return None
     try:
@@ -129,6 +133,14 @@ def verified(key, expected_id):
 
 def judge(path, **kwargs):
     return request("judges/" + segment(settings.solved_judge_id) + "/" + path, **kwargs)
+
+
+def set_display_name(key, name):
+    results = judge("accounts", body={"accounts": [{"accountId": key, "displayName": name}]}).get("results")
+    if (not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict)
+            or results[0].get("accountId") != key
+            or results[0].get("status") not in ("updated", "unchanged", "created")):
+        raise Unavailable()
 
 
 def attach(key, token):

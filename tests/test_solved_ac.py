@@ -321,7 +321,8 @@ def test_conflict_is_actionable_and_token_revoked(enabled, code):
     assert fake.calls[-1] == ("oauth/revoke", {"token": "test-access"})
 
 
-def test_score_times_rejudge_retry_deletion_and_relink(enabled):
+def test_score_times_rejudge_retry_deletion_and_relink(enabled, sharing):
+    sharing[1]["author"].handle = "zoj_author"
     client, fake = enabled
     with connect() as db:
         insert(db, "new", language="java21")
@@ -350,7 +351,7 @@ def test_score_times_rejudge_retry_deletion_and_relink(enabled):
     client.delete("/api/solved-ac", headers=headers("author"))
     sync.reconcile("author")
     assert finish(client).json()["phase"] == "active"
-    assert fake.keys == {item["accountId"]} and "author" not in fake.keys
+    assert fake.keys == {item["accountId"]} == {"zoj_author"} and "author" not in fake.keys
     with connect() as db:
         db.execute("DELETE FROM submissions")
     sync.reconcile("author")
@@ -580,8 +581,9 @@ def test_sso_login_requires_signed_request_active_link_and_remote_identity(enabl
     wrong = dict(begin(client), expected_id=53)
     assert client.post(route, **request("complete", wrong, "author")).status_code == 409
     assert not fake.keys
-    correct = dict(begin(client), expected_id=52)
+    correct = dict(begin(client), expected_id=52, zoj_handle="zoj_author")
     assert client.post(route, **request("complete", correct, "author")).json()["phase"] == "active"
+    assert fake.keys == {"zoj_author"}
     fake.handle = "new_handle"
     assert client.post(route, **request("login", proof)).json()["owner"] == "author"
     fake.remote_id = 99
@@ -852,3 +854,59 @@ def test_contribution_scan_is_private_paginated_and_detached_from_problem_reads(
     assert client.delete("/api/solved-ac", headers=headers("author")).is_success
     with links.store() as db:
         assert not db.execute("SELECT * FROM contribution_checks").fetchall()
+
+
+def test_settings_checks_remote_unlink_without_waiting_or_losing_solutions(enabled, sharing, monkeypatch):
+    client, fake = enabled
+    sharing[1]["author"].handle = "valid.name"
+    with connect() as db:
+        insert(db, "original")
+    proof = dict(begin(client), zoj_handle="forged")
+    assert finish(client, data=proof).json()["phase"] == "active"
+    assert fake.keys == {"valid.name"}
+    sync.sync_catalog()
+    sync.reconcile("author")
+    assert links.status("author")["sent"] == 1
+    with monkeypatch.context() as temp:
+        def unavailable(*args):
+            raise provider.Unavailable()
+        temp.setattr(provider, "verified", unavailable)
+        assert client.get("/api/solved-ac", headers=headers("author")).status_code == 503
+        assert links.status("author")["phase"] == "active"
+    fake.keys.clear()
+    assert links.sso_operation("status", "author", {}) == {"phase": "local"}
+    assert not links.public_ratings(["author"])
+    with connect() as db:
+        assert db.execute("SELECT count(*) FROM submissions WHERE id='original'").fetchone()[0] == 1
+
+
+def test_legacy_name_is_synced_once_and_key_changes_only_on_fresh_consent(enabled, sharing, monkeypatch):
+    client, fake = enabled
+    old = "a" * 32
+    with links.store() as db:
+        db.execute("INSERT INTO identities VALUES('author',?)", (old,))
+    fake.keys.add(old)
+    sharing[1]["author"].handle = "local_name"
+    monkeypatch.setattr(sso, "public_profiles", lambda ids: {"author": {"handle": "local_name"}})
+    assert finish(client).json()["phase"] == "active"
+    sync.reconcile("author")
+    with links.store() as db:
+        db.execute("UPDATE links SET refresh=1")
+    sync.reconcile("author")
+    assert fake.names == [{"accountId": old, "displayName": "local_name"}]
+    assert fake.keys == {old}
+    fake.keys.clear()
+    assert client.get("/api/solved-ac", headers=headers("author")).json() == {"phase": "local"}
+    assert finish(client).json()["phase"] == "active"
+    assert fake.keys == {"local_name"}
+
+
+def test_reused_handle_cannot_claim_a_previous_owners_history(enabled, sharing):
+    client, fake = enabled
+    sharing[1]["author"].handle = "reused"
+    with links.store() as db:
+        db.execute("INSERT INTO identities VALUES('other','reused')")
+    assert finish(client).json()["phase"] == "active"
+    assert len(fake.keys) == 1 and next(iter(fake.keys)).startswith("reused-")
+    with links.store() as db:
+        assert db.execute("SELECT account_key FROM identities WHERE owner='other'").fetchone()[0] == "reused"

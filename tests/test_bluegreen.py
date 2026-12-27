@@ -250,6 +250,11 @@ def test_renderer_rejects_injection_and_keeps_service_and_cookie_boundaries():
     assert 'geo $realip_remote_addr' in config
     assert 'location ^~ /problems-api/internal/ { return 404; }' in config
     assert config.count('proxy_set_header Cookie $http_cookie') == 1
+    identity = config.split('location ~ ^/api/auth/general/problems-(?:sso|id|logout|template-lsp)$ {', 1)[1].split('}', 1)[0]
+    assert 'proxy_pass http://api:8073;' in identity
+    assert 'proxy_set_header Cookie $http_cookie;' in identity
+    assert 'proxy_set_header Origin $http_origin;' in identity
+    assert 'location /api/ { return 404; }' in config
     assert config.count('client_max_body_size 2g;') == 2
     assert config.count('proxy_request_buffering off;') == 3
     community = config.split('location ^~ /problems-api/community/ {', 1)[1].split('}', 1)[0]

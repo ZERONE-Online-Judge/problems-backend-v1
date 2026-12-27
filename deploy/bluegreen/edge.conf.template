@@ -34,8 +34,8 @@ server {
         try_files /release.txt =503;
     }
 
-    # Only the identity exchange routes receive the shared SSO cookie.
-    location ~ ^/api/auth/general/problems-(?:sso|id|logout)$ {
+    # Only identity exchange and template LSP routes receive the shared SSO cookie.
+    location ~ ^/api/auth/general/problems-(?:sso|id|logout|template-lsp)$ {
         proxy_pass http://${PROBLEMS_API_UPSTREAM};
         proxy_http_version 1.1;
         proxy_set_header Host $host;

@@ -18,10 +18,15 @@ allow only the approved gateway origin before `VITE_LSP_ENABLED` is enabled.
 The browser connects directly to that gateway; the Problems API never proxies
 typing events or starts a language server.
 
-Analysis first supports C99/C11/C17/C++14/17/20/23, CPython 3.11/3.13/3.14 and
-PyPy 3. Both APIs use the same 11-profile list in `zoj_lsp_auth` 1.0.1. Other
-submission languages return `language_service_profile_unsupported`; this does
-not change ordinary editing, drafts or supported submission languages.
+Analysis requires an active judge profile supported by `zoj_lsp_auth` 1.1.0.
+Unsupported profiles do not affect ordinary editing, drafts or submission.
+
+`POST /api/auth/general/problems-template-lsp` handles account templates.
+Both the web proxy and the blue-green edge must allow this exact route through
+the identity proxy. The general `/problems-api/` proxy strips cookies. Each
+request checks the Problems Origin, shared SSO session and matching
+`X-ZOJ-Account` before issuing a template-only lease. It takes the same JSON
+selector as the problem endpoint and grants no access to problem submissions.
 
 `POST /api/problems/{problem_id}/language-service/session` (browser route
 `/problems-api/problems/{problem_id}/language-service/session`) accepts at most

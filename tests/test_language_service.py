@@ -97,3 +97,41 @@ def test_only_shared_first_stage_analysis_profiles_mint_tickets_without_reducing
     with connect() as db:
         stored = json.loads(db.execute("SELECT document FROM publications WHERE id=1").fetchone()[0])
         assert set(stored["languages"]) == set(ACTIVE_LANGUAGES) and len(ACTIVE_LANGUAGES) == 22
+
+
+def test_template_lsp_auth_account_renewal_and_no_problem_context(browser, monkeypatch):
+    path = "/api/auth/general/problems-template-lsp"
+    headers = {"Origin": ORIGIN, "X-ZOJ-Account": "owner"}
+    calls = []
+
+    def lookup(action, body):
+        calls.append((action, body))
+        if len(calls) > 2:
+            raise HTTPException(401)
+        return {"account_id": "owner"}
+
+    monkeypatch.setattr(language_service.sso, "call", lookup)
+    selector = {"profileId": "c99"}
+    assert browser.post(path, headers=HEADERS, json=selector).status_code == 401
+    browser.cookies.set(language_service.sso.COOKIE, "current")
+    assert browser.post(path, headers={"Origin": "https://other.invalid"}, json=selector).status_code == 403
+    for extra in ({"profileId": "bad"}, {"source": "private"}, {"sessionId": "not-an-id"}):
+        assert browser.post(path, headers=headers, json=selector | extra).status_code == 422
+    assert not calls
+    result = browser.post(path, headers=headers, json=selector)
+    assert result.status_code == 200
+    assert "no-store" in result.headers["cache-control"]
+    claims = verify_ticket(result.json()["ticket"], {"problems": KEY}, origin=ORIGIN,
+                           expected_catalog_digest=CATALOG_DIGEST)
+    assert claims.profile_id == "c99" and claims.sub == "owner"
+    assert claims.context == "problems:account:template"
+    assert result.json()["documentUri"].endswith("/Main.c")
+    selector["sessionId"] = claims.session_id
+    renewed = browser.post(path, headers=headers, json=selector)
+    assert renewed.json()["sessionId"] == claims.session_id
+    assert browser.post(path, headers=headers, json=selector).status_code == 401
+    assert calls == [("template-access", {"session_token": "current"})] * 3
+    monkeypatch.setattr(language_service.sso, "call", lambda *_: {"account_id": "changed"})
+    assert browser.post(path, headers=headers, json=selector).status_code == 403
+    monkeypatch.setattr(settings, "lsp_enabled", False)
+    assert browser.post(path, headers=headers, json=selector).status_code == 503

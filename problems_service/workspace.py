@@ -100,7 +100,7 @@ class Preferences(BaseModel):
     editor_font: int = Field(default=14, ge=10, le=28)
     layout: Layout | None = None
     editor_height: float | None = Field(default=None, ge=220, le=100000)
-    templates: dict[str, Literal["basic", "fast"]] = Field(default_factory=dict)
+    templates: dict[str, Literal["basic", "fast", "custom1", "custom2", "custom3", "custom4", "custom5"]] = Field(default_factory=dict)
 
     @field_validator("templates")
     @classmethod

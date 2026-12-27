@@ -4,8 +4,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from .user_rating import account_tiers
-from . import sso
+from .user_rating import account_badges
+from . import solved_provider, sso
 from .auth import ProblemsUser, fetch_identity
 from .config import settings
 
@@ -58,9 +58,10 @@ def logout(request: Request, response: Response):
 
 @router.get("/problems-id")
 def current_profile(viewer: Viewer):
-    return {"data": {"handle": viewer.handle, "is_service_master": viewer.is_service_master,
+    return {"data": {**({"solved_available": True} if solved_provider.enabled() else {}),
+                     "handle": viewer.handle, "is_service_master": viewer.is_service_master,
                      "avatar_url": viewer.avatar_url, "avatar_emoji": viewer.avatar_emoji,
-                     "user_tier": account_tiers([viewer.account_id]).get(viewer.account_id) if viewer.handle else None,
+                     **(account_badges([viewer.account_id]).get(viewer.account_id, {}) if viewer.handle else {"user_tier": None}),
                      "service_admin": viewer.can_access_admin or viewer.is_service_master}}
 
 
@@ -74,5 +75,5 @@ def register(body: HandleUpdate, request: Request, viewer: Viewer):
     changed = sso.call("profile", {"session_token": session_token, "handle": body.handle})
     return {"data": {"handle": changed["handle"], "is_service_master": changed["is_service_master"],
                      "avatar_url": changed.get("avatar_url"), "avatar_emoji": changed.get("avatar_emoji"),
-                     "user_tier": account_tiers([viewer.account_id]).get(viewer.account_id),
+                     **account_badges([viewer.account_id]).get(viewer.account_id, {}),
                      "service_admin": changed.get("can_access_admin", viewer.can_access_admin) or changed["is_service_master"]}}

@@ -5,7 +5,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 
-from . import difficulty, publications, sso, statistics, submission_sharing, workbooks
+from . import difficulty, publications, solved_ac, sso, statistics, submission_sharing, workbooks
 from .auth import ProblemsUser, optional_problems_user
 from .db import get_db
 from .profile_stats import profile_stats
@@ -63,8 +63,10 @@ def public_profile(
     response.headers["Cache-Control"] = "no-store"
     return {
         "handle": handle,
+        "banner_url": account.get("banner_url"),
         "avatar_url": account.get("avatar_url"),
         "avatar_emoji": account.get("avatar_emoji"),
         "service_admin": bool(account.get("service_admin")),
+        **({} if problems_only else solved_ac.public_profile(owner)),
         **profile_stats(db, owner, limit, offset, unsolved_offset, problems_only),
     }

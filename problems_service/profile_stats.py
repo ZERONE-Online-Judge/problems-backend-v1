@@ -86,17 +86,19 @@ def streaks(solve_days, today):
     return {"current": current, "longest": longest}
 
 
-def profile_stats(db, owner, limit, offset, unsolved_offset, problems_only=False):
+def profile_stats(db, owner, limit, offset, unsolved_offset, problems_only=False, *, by_tier=False):
     params = {"owner": owner, "limit": limit, "families": FAMILIES}
     join, level = difficulty.catalog_tiers(db)
     solves, remaining = [], []
-    for day, rank, pid in _problem_history(db, params, join, "NULL" if problems_only else level):
+    for day, rank, pid in _problem_history(db, params, join, level if by_tier or not problems_only else "NULL"):
         if day:
             solves.append((day, rank, pid))
         else:
             remaining.append(pid)
 
-    solved_page = [pid for _, _, pid in islice(reversed(solves), offset, offset + limit)]
+    # Match user_rating's tie-breaker, keeping the history chronological for rating and streaks.
+    ordered = sorted(solves, key=lambda row: (-(row[1] or 0), row[2])) if by_tier else reversed(solves)
+    solved_page = [pid for _, _, pid in islice(ordered, offset, offset + limit)]
     unsolved_page = list(islice(reversed(remaining), unsolved_offset, unsolved_offset + limit))
     rating = {} if problems_only else user_rating(solves)
     top = rating.pop("top_ids", [])

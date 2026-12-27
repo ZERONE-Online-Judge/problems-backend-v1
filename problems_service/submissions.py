@@ -1,5 +1,5 @@
-from .user_rating import account_tiers, tiered, with_tier
-from . import sample_runs
+from .user_rating import account_badges, tiered, with_tier
+from . import sample_runs, solved_ac
 from .runtime_errors import public_runtime_reason
 from .judge_catalog import effective_limits
 from .operator_badges import badge
@@ -333,7 +333,7 @@ def public_submissions(
     ahead = queue.waiting_count + counts["pending_dispatch"] if queue else 0
     time_to_start, reason = judge_status.estimate(queue, ahead)
     progress = submission_sharing.personal_progress(db, [row["problem_id"] for row in rows], viewer)
-    tiers = account_tiers(row["account_id"] for row in rows if public_handle(row["author_handle"]))
+    tiers = account_badges(row["account_id"] for row in rows if public_handle(row["author_handle"]))
     items = []
     for row in rows:
         item = {
@@ -517,10 +517,12 @@ def update_job(job, updates):
     require_current_catalog(job)
     columns = ", ".join(f"{key}=?" for key in updates)
     with connect() as db:
-        db.execute(
+        updated = db.execute(
             f"UPDATE submissions SET {columns}, updated_at=?, lease_until=0 WHERE id=? AND lease_until=?",
             (*updates.values(), now(), job["id"], job["lease_until"]),
         )
+    if updated.rowcount and updates.get("status") in FINAL:
+        solved_ac.judged(job["account_id"])
 
 
 def problem_label(job):
@@ -607,6 +609,8 @@ def save_batch(job, spec, batch, run, *, attempted=True):
             f"UPDATE submissions SET {columns},updated_at=?,lease_until=0 WHERE id=? AND lease_until=?",
             (*aggregate.values(), now(), job["id"], job["lease_until"]),
         )
+    if aggregate["status"] in FINAL:
+        solved_ac.judged(job["account_id"])
 
 
 def fail_batches(job, spec, *, definitive=False):
@@ -632,6 +636,7 @@ def fail_batches(job, spec, *, definitive=False):
             "UPDATE submissions SET status='system_error',score=NULL,message=?,updated_at=?,lease_until=0 WHERE id=?",
             ("채점 자료를 처리하지 못했습니다. 운영진에게 문의해 주세요.", now(), job["id"]),
         )
+    solved_ac.judged(job["account_id"])
 
 
 def process_batches(job, spec):

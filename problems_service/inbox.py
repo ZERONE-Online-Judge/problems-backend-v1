@@ -6,6 +6,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from .config import settings
+from .solved_ac import account_profile, public_profile
 from .db import get_db
 from .inbox_protocol import InboxRequest
 from .profile_stats import profile_stats
@@ -117,17 +118,32 @@ VISIBLE = """ FROM inbox_events AS e
  AND (e.submission_id IS NULL OR q.status='approved')"""
 
 
+def practice_records(db, owner, limit, offset, *, by_tier=False):
+    # Only the initial request needs the aggregate statistics.
+    pages_only = offset > 0 or by_tier
+    stats = profile_stats(db, owner, limit, offset, offset, problems_only=pages_only, by_tier=by_tier)
+    if pages_only:
+        return stats
+    records = {key: stats[key] for key in ("problems", "unsolved_problems", "solved_count", "unsolved_count",
+                                          "submission_count", "verdict_counts", "languages", "rank")}
+    records["rating"] = {key: stats["rating"][key] for key in ("tier", "score", "base", "bonus", "top_problems")}
+    return records | public_profile(owner)
+
+
 @router.post("/services/inbox", include_in_schema=False)
 def inbox(query: InboxRequest, request: Request, response: Response, db: Connection = Depends(get_db)):
     response.headers["Cache-Control"] = "private, no-store"
     if not query.authenticated("problems", settings.sso_client_secret, request.headers):
         raise HTTPException(401)
-    db.execute("BEGIN" if query.action in {"list", "stats"} else "BEGIN IMMEDIATE")
+    records = query.action in {"records", "records-tier"}
+    db.execute("BEGIN" if records or query.action in {"list", "stats"} else "BEGIN IMMEDIATE")
+    if records:
+        return practice_records(db, query.account_id, query.limit, query.offset, by_tier=query.action == "records-tier")
     if query.action == "stats":
         stats = profile_stats(db, query.account_id, 1, 0, 0)
         return {key: stats[key] for key in ("solved_count", "unsolved_count", "submission_count", "rank",
-                "verdict_counts", "streak")} | {"rating": {k: stats["rating"][k] for k in
-                ("score", "tier", "floor", "next_score", "next_tier")}}
+                "verdict_counts", "streak", "today", "activity")} | account_profile(query.account_id) | {"rating": {k: stats["rating"][k] for k in
+                ("score", "tier", "floor", "next_score", "next_tier", "history")}}
     params = {"recipient": query.account_id, "since": int(time.time())-RETENTION,
               "limit": query.limit, "offset": query.offset, "id": query.notification_id, "at": query.issued_at}
     if query.action != "list":

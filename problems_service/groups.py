@@ -12,7 +12,7 @@ from pydantic import (
     field_validator, model_validator,
 )
 
-from .user_rating import account_tiers, tiered, with_tier
+from .user_rating import account_badges, tiered, with_tier
 from .operator_badges import badge, marked_row
 from . import sso, statistics
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
@@ -231,7 +231,7 @@ def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
     owners = {row["owner_id"], *(m["account_id"] for m in members)}
     for invite in invitations:
         owners.update((invite["account_id"], invite["inviter_account_id"]))
-    tiers = account_tiers(owners)
+    tiers = account_badges(owners)
     profiles = sso.public_profiles(item["account_id"] for item in invitations[:100])
     for invite in invitations:
         profile = profiles.get(invite["account_id"])
@@ -239,11 +239,14 @@ def _detail(db: Connection, row: Row, viewer: ProblemsUser | None) -> dict:
             for field in ("avatar_url", "avatar_emoji"):
                 if isinstance(profile.get(field), str):
                     invite[field] = profile[field]
-        invite["target_tier"] = tiers.get(invite.pop("account_id"))
-        invite["inviter_tier"] = tiers.get(invite.pop("inviter_account_id"))
+        for role, key in (("target", "account_id"), ("inviter", "inviter_account_id")):
+            badge = tiers.get(invite.pop(key), {})
+            invite[role + "_tier"] = badge.get("user_tier")
+            if "user_tier_source" in badge:
+                invite[role + "_tier_source"] = badge["user_tier_source"]
     return {
-        **_summary(row), **sent, "user_tier": tiers.get(row["owner_id"]),
-        "members": [marked_row(m) | {"user_tier": tiers.get(m["account_id"])} for m in members],
+        **_summary(row), **sent, **tiers.get(row["owner_id"], {}),
+        "members": [marked_row(m) | tiers.get(m["account_id"], {}) for m in members],
         "workbooks": group_workbooks(db, row["id"], row["role"], viewer),
     }
 

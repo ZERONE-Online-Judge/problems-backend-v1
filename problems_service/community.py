@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 
 from . import inbox
 from . import community_files as files, sso
-from .user_rating import account_tiers, tiered, with_tier
+from .user_rating import account_badges, tiered, with_tier
 from .operator_badges import badge
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
 from .db import get_db, now
@@ -340,7 +340,7 @@ def get_post(
     total = db.execute("SELECT count(*) FROM community_comments WHERE post_id=? AND root_id IS NULL",
                        (post_id,)).fetchone()[0]
     attachments = files.by_entry(db, post_id, comments)
-    tiers = account_tiers(row["author_account_id"] for row in [post, *comments])
+    tiers = account_badges(row["author_account_id"] for row in [post, *comments])
     next_offset = comment_offset + comment_limit
     article = with_tier(_post(post, viewer, attachments.get(None, [])), post["author_account_id"], tiers)
     items = [with_tier(_comment(row, viewer, attachments.get(row["comment_id"], [])),

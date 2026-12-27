@@ -1,4 +1,4 @@
-from .user_rating import account_tiers, tiered
+from .user_rating import account_badges, tiered
 from .operator_badges import marked_row
 from .temporary_workspaces import directory as temporary_directory
 from collections import OrderedDict
@@ -828,7 +828,7 @@ def detail(problem_id: ProblemId, db: Db,
                    progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id))
     problem["can_edit_source"] = bool(viewer and owns_source(row, viewer.account_id))
     difficulty.add_detail(db, row, problem, viewer)
-    problem["user_tier"] = account_tiers([row["author_id"]]).get(row["author_id"])
+    problem.update(account_badges([row["author_id"]]).get(row["author_id"], {}))
     return problem | statistics.result_distribution(db, problem_id, scored=problem["score_mode"] == "ioi")
 
 

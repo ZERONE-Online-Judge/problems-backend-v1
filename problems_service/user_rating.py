@@ -7,7 +7,7 @@ from bisect import bisect_right
 from heapq import heappush, heappushpop
 from math import floor
 
-from . import difficulty, statistics
+from . import difficulty, solved_ac, statistics
 from .db import connect
 from .difficulty import grade
 
@@ -79,7 +79,7 @@ def user_rating(solves):
     }
 
 
-def account_tiers(account_ids):
+def account_badges(account_ids):
     """One grouped lookup for the visible accounts, without fetching full profiles."""
     owners = list({owner for owner in account_ids if owner})
     if not owners:
@@ -109,24 +109,31 @@ def account_tiers(account_ids):
             tiers = dict.fromkeys(owners, standing(0)["tier"])
             for owner, count, base in rows:
                 tiers[owner] = standing(base + solve_bonus(count))["tier"]
-            return tiers
+            badges = {owner: {"user_tier": tier} for owner, tier in tiers.items()}
+            for owner, rating in solved_ac.public_ratings(owners).items():
+                badges[owner] = {"user_tier": rating["tier"], "user_tier_source": "solved.ac"}
+            return badges
     except sqlite3.Error:
         # A transient failure in the tier store should not block a submission.
         logging.getLogger(__name__).exception("User tiers unavailable")
         return {}
 
 
+def account_tiers(account_ids):
+    return {owner: badge["user_tier"] for owner, badge in account_badges(account_ids).items()}
+
+
 def with_tier(item, owner, tiers=None):
     if owner and item.get("author_handle", True):
         if tiers is None:
-            tiers = account_tiers([owner])
+            tiers = account_badges([owner])
         if owner in tiers:
-            item["user_tier"] = tiers[owner]
+            item.update(tiers[owner])
     return item
 
 
 def tiered(rows, project, identity="author_account_id"):
     """Project a result page, joining on private account IDs before discarding them."""
     rows = list(rows)
-    tiers = account_tiers(row[identity] for row in rows)
+    tiers = account_badges(row[identity] for row in rows)
     return [with_tier(project(row), row[identity], tiers) for row in rows]

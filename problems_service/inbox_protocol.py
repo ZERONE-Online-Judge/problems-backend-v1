@@ -12,7 +12,7 @@ class InboxRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     account_id: str = Field(min_length=1, max_length=64)
     email: str = Field(default="", max_length=254)
-    action: Literal["list", "read", "unread", "dismiss", "delete", "read-all", "stats"] = "list"
+    action: Literal["list", "read", "unread", "dismiss", "delete", "read-all", "stats", "records", "records-tier"] = "list"
     notification_id: str = Field(default="", max_length=100)
     offset: int = Field(default=0, ge=0, le=2**31-1)
     limit: int = Field(default=20, ge=1, le=50)

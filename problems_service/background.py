@@ -31,7 +31,7 @@ def verify_database(expected=None):
 
 @asynccontextmanager
 async def background():
-    from . import management, rejudging, submissions
+    from . import management, rejudging, solved_ac, solved_provider, solved_sync, submissions
     from .db import init_db
     from .workspace import init_workspace
     from .difficulty import init_difficulty
@@ -48,9 +48,12 @@ async def background():
         await asyncio.to_thread(init_workspace)
         await asyncio.to_thread(init_difficulty)
         await asyncio.to_thread(recover)
+        dispatchers = [submissions.dispatch, management.dispatch, rejudging.dispatch]
+        if solved_provider.enabled():
+            await asyncio.to_thread(solved_ac.initialize)
+            dispatchers.append(solved_sync.dispatch)
         stop = asyncio.Event()
-        tasks = [asyncio.create_task(dispatch(stop)) for dispatch in
-                 (submissions.dispatch, management.dispatch, rejudging.dispatch)]
+        tasks = [asyncio.create_task(dispatch(stop)) for dispatch in dispatchers]
         try:
             yield
         finally:

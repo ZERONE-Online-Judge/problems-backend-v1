@@ -136,6 +136,16 @@ def add_detail(db, row, problem, viewer):
     apply_assignments([problem])
     if not (problem["has_solved"] and eligible(row, viewer) and path().is_file()):
         return
+    from .solved_ac import contribution_destination
+    try:
+        destination = contribution_destination(viewer.account_id, row["id"])
+    except sqlite3.Error:
+        # A missing partner store must not take a problem offline or redirect a vote.
+        logging.getLogger(__name__).warning("Partner state unavailable")
+        return
+    if destination is not None:
+        problem["solved_contribution"] = destination
+        return
     try:
         with store() as votes:
             vote = my_vote(votes, row["id"], viewer.account_id)
@@ -157,6 +167,13 @@ def add_detail(db, row, problem, viewer):
 
 def save(row, viewer, body):
     pid, account = row["id"], viewer.account_id
+    from .solved_ac import contribution_destination
+    try:
+        destination = contribution_destination(account, pid)
+    except sqlite3.Error:
+        raise HTTPException(503, "계정 연동 상태를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.") from None
+    if destination is not None:
+        raise HTTPException(409, "연동된 계정은 solved.ac에서 난이도를 평가해 주세요.")
     with store(write=True) as db:
         old = my_vote(db, pid, account)
         seed = db.execute("SELECT level FROM tier_assignments WHERE problem_id=?", (pid,)).fetchone()

@@ -40,7 +40,7 @@ def test_profile_counts_distinct_public_solves_and_ties(sharing, monkeypatch):
     assert result.headers["cache-control"] == "no-store"
     data = result.json()
     assert set(data) == {
-        "handle", "avatar_url", "avatar_emoji", "solved_count", "rank", "service_admin", "problems",
+        "handle", "avatar_url", "banner_url", "avatar_emoji", "solved_count", "rank", "service_admin", "problems",
         "unsolved_count", "unsolved_problems", "submission_count", "verdict_counts", "languages", "activity", "today", "streak", "rating",
     }
     assert data["submission_count"] == 4

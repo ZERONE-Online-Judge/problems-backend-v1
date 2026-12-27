@@ -1,15 +1,38 @@
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import AnyHttpUrl, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Config(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PROBLEMS_", extra="ignore", hide_input_in_errors=True)
 
     env: Literal["development", "production"] = "development"
+    solved_enabled: bool = False
+    solved_client_id: str = ""
+    solved_client_secret: SecretStr | None = None
+    solved_judge_id: str = "zoj"
+    solved_webhook_secret: SecretStr | None = None
+    solved_problem_ids: Annotated[frozenset[str] | Literal["all"], NoDecode] = frozenset()
+
+    @field_validator("solved_problem_ids", mode="before")
+    @classmethod
+    def parse_problem_ids(cls, value):
+        if value == "all" or value == frozenset():
+            return value
+        if isinstance(value, str):
+            items = [s.strip() for s in value.split(",")] if value.strip() else []
+            if (len(items) <= 10 and len(set(items)) == len(items)
+                    and all(1 <= len(s) <= 16 and s.isascii() and s.isdecimal()
+                            and not s.startswith("0") for s in items)):
+                return frozenset(items)
+        raise ValueError("Expected up to ten distinct ZOJ problem numbers, an empty value or 'all'")
+
+    def allows_solved_problem(self, number: int | str) -> bool:
+        return self.solved_problem_ids == "all" or str(number) in self.solved_problem_ids
+
     lsp_enabled: bool = Field(default=False, validation_alias="LSP_ENABLED")
     lsp_signing_key: SecretStr | None = Field(default=None, validation_alias="LSP_SIGNING_KEY")
     lsp_ws_url: str = Field(default="", validation_alias="LSP_WS_URL")
@@ -88,6 +111,14 @@ class Config(BaseSettings):
         values = [key.get_secret_value() if key else "" for key in keys]
         if any(len(value) < 32 for value in values) or len(set(values)) != len(values):
             raise ValueError("Production needs different SSO, Core Judge, Editor bridge and Core Admin secrets of at least 32 characters")
+        if self.solved_enabled:
+            if self.solved_judge_id != "zoj" or not self.solved_client_id.strip() or not self.solved_client_secret:
+                raise ValueError("Configure the zoj judge and solved.ac client credentials before activation")
+            for key in (self.solved_client_secret, self.solved_webhook_secret):
+                if key:
+                    if key.get_secret_value() in values:
+                        raise ValueError("Use dedicated solved.ac credentials")
+                    values.append(key.get_secret_value())
         site = urlsplit(self.site_origin)
         api = urlsplit(str(self.public_api))
         if (site.scheme != "https" or not site.hostname or site.username is not None or site.password is not None

@@ -3,12 +3,13 @@ from pydantic import SecretStr
 from problems_service.inbox_protocol import InboxRequest
 from problems_service.config import settings
 from problems_service.db import connect
-from test_submission_sharing import create, finish, sharing, headers
+from test_practice_filters import insert
+from test_submission_sharing import another_problem, create, finish, sharing, headers
 from test_revisions import problem
 
 
-def call(client, user="author", action="list", key="", audience="problems"):
-    req = InboxRequest(action=action, account_id=user, issued_at=int(time()), notification_id=key)
+def call(client, user="author", action="list", key="", audience="problems", offset=0):
+    req = InboxRequest(action=action, account_id=user, issued_at=int(time()), notification_id=key, offset=offset)
     signature = req.signature(audience, settings.sso_client_secret)
     return client.post("/api/services/inbox", headers={"X-ZOJ-Inbox": signature}, json=req.model_dump())
 
@@ -31,9 +32,48 @@ def test_practice_notices_and_account_stats(sharing, monkeypatch):
     stats = call(client, action="stats").json()
     assert stats["solved_count"] == 1 and stats["rating"]["score"] > 0
     assert stats["submission_count"] == 1 and "top_problems" not in stats["rating"]
+    assert call(client, action="records", audience="contest").status_code == 401
+    records = call(client, action="records")
+    assert "private-source-marker" not in records.text
+    detail = records.json()
+    assert detail["languages"][0]["accepted_count"] == 1
+    assert detail["solved_count"] == len(detail["problems"]) == 1
+    assert detail["rating"]["base"] + detail["rating"]["bonus"] == stats["rating"]["score"]
+    assert set(detail["problems"][0]) <= {"id", "title", "difficulty", "difficulty_provisional"}
+    page = call(client, action="records", offset=1).json()
+    assert page["problems"] == [] and "languages" not in page
+    assert call(client, user="reader", action="records").json()["solved_count"] == 0
     finish(entry["id"], "wrong_answer", 52)
+    detail = call(client, action="records").json()
+    assert not detail["problems"] and len(detail["unsolved_problems"]) == 1
     updated = call(client).json()
     assert updated["unread_count"] == 1 and updated["items"][0]["title"] == "재채점 결과 (52점)"
+
+
+def test_records_tier_order_across_pages(sharing, monkeypatch):
+    client, _ = sharing
+    monkeypatch.setattr(settings, "sso_client_secret", SecretStr("p"*40))
+    for pid in range(2, 25):
+        another_problem(pid)
+    with connect() as db:
+        for pid in range(1, 25):
+            insert(db, f"solve-{pid}", pid, status="wrong_answer" if pid == 24 else "accepted")
+        insert(db, "repeat", 3)
+        db.execute("""UPDATE publications SET document=json_set(document, '$.difficulty',
+                   CASE WHEN id IN (3, 21) THEN '골드 I' WHEN id <> 2 THEN '실버 V' END)""")
+        db.execute("UPDATE publications SET status='pending' WHERE id=23")
+    recent = call(client, action="records").json()
+    first = call(client, action="records-tier").json()
+    second = call(client, action="records-tier", offset=20).json()
+    ordered = first["problems"] + second["problems"]
+    assert len(first["problems"]) == 20 and len(ordered) == first["solved_count"] == 22
+    assert ordered[:-1] == recent["rating"]["top_problems"]
+    assert [row["id"] for row in ordered[:3]] == ["3", "21", "1"]
+    assert [row["id"] for row in ordered[-3:]] == ["20", "22", "2"]
+    assert first["unsolved_problems"] == recent["unsolved_problems"]
+    assert recent["problems"] != first["problems"]
+    assert call(client, user="reader", action="records-tier").json()["problems"] == []
+    assert call(client, action="records-tier", audience="contest").status_code == 401
 
 
 def test_comments_and_milestones(sharing, monkeypatch):

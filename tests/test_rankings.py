@@ -26,6 +26,19 @@ def test_rankings_do_not_duplicate_or_leak_and_keep_search_rank(sharing):
     assert client.get("/api/rankings?order=invalid").status_code == 422
 
 
+def test_exact_search_preserves_rank_among_similar_handles(sharing):
+    client, _ = sharing
+    with connect() as db:
+        insert(db, "winner", account="anna123")
+        insert(db, "other", account="anna", status="wrong_answer")
+    path = "/api/rankings?order=solved&q=@ANNA&limit=1"
+    assert client.get(path).json()["items"][0]["handle"] == "anna123"
+    result = client.get(path + "&exact=true").json()
+    assert result["total"] == 1 and result["ranked_count"] == 2
+    assert result["items"][0]["handle"] == "anna" and result["items"][0]["rank"] == 2
+    assert client.get("/api/rankings?q=ann&exact=true").json()["items"] == []
+
+
 def test_my_rank_uses_the_same_standings_before_search_and_pagination(sharing):
     client, _ = sharing
     another_problem(2)

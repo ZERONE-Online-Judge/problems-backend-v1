@@ -89,6 +89,7 @@ def rankings(db: Annotated[Connection, Depends(get_db)], response: Response,
              month: Annotated[str | None, Query(pattern=r"^[1-9][0-9]{3}-(0[1-9]|1[0-2])$")] = None,
              school: Annotated[str, Query(pattern=r"^[0-9]{0,20}$")] = "",
              q: Annotated[str, Query(max_length=120)] = "",
+             exact: bool = False,
              offset: Annotated[int, Query(ge=0, le=2**31-1)] = 0,
              limit: Annotated[int, Query(ge=1, le=100)] = 30):
     response.headers["Cache-Control"] = "private, no-store"
@@ -120,7 +121,12 @@ def rankings(db: Annotated[Connection, Depends(get_db)], response: Response,
         if mine:
             metadata["mine"] = dict(mine, rank=places[score(mine)])
     term = q.strip().casefold().lstrip("@")
-    matches = [dict(row, rank=places[score(row)]) for row in rows if term in row[name].casefold()]
+    # Filter only after assigning places across the selected leaderboard.
+    matches = []
+    for row in rows:
+        label = row[name].casefold()
+        if (label == term if exact else term in label):
+            matches.append(dict(row, rank=places[score(row)]))
     matches.sort(key=lambda row: (row["rank"], row[name].casefold()))
-    return {**metadata, "items": matches[offset:offset+limit], "total": len(matches),
+    return {**metadata, "items": matches[offset:offset+limit], "total": len(matches), "ranked_count": len(rows),
             "schools": [{k: item[k] for k in ("id", "name", "kind")} for item in schools] if order != "schools" else []}

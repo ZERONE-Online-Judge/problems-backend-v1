@@ -6,6 +6,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from .config import settings
+from .community_visibility import PUBLIC_COMMENTS
 from .solved_ac import account_profile, public_profile
 from .db import get_db
 from .inbox_protocol import InboxRequest
@@ -107,9 +108,9 @@ def project(row):
             "dismissed": bool(row["dismissed"])}
 
 
-VISIBLE = """ FROM inbox_events AS e
+VISIBLE = f""" FROM inbox_events AS e
  LEFT JOIN community_posts AS p ON p.post_id=e.post_id
- LEFT JOIN community_comments AS c ON c.comment_id=e.comment_id
+ LEFT JOIN {PUBLIC_COMMENTS} AS c ON c.comment_id=e.comment_id
  LEFT JOIN submissions AS s ON s.id=e.submission_id AND s.account_id=e.recipient
  LEFT JOIN publications AS q ON q.id=s.problem_id
  LEFT JOIN submission_sharing AS sh ON sh.submission_id=s.id

@@ -90,6 +90,14 @@ def test_comments_and_milestones(sharing, monkeypatch):
     client.post(path+"/comments", headers=headers("other"), json={"body":"reply","reply_to_id":comment["comment_id"]})
     assert call(client).json()["total_count"] == 2
     assert call(client, "reader").json()["items"][0]["type"] == "reply"
+    with connect() as db:
+        db.execute("ATTACH DATABASE ? AS board", (str(settings.data_dir / "community.sqlite3"),))
+        db.execute("INSERT INTO board.hidden_comments VALUES (?, ?, ?)", (comment["comment_id"], "staff", "now"))
+    assert call(client).json()["total_count"] == call(client, "reader").json()["total_count"] == 0
+    with connect() as db:
+        db.execute("ATTACH DATABASE ? AS board", (str(settings.data_dir / "community.sqlite3"),))
+        db.execute("DELETE FROM board.hidden_comments WHERE comment_id=?", (comment["comment_id"],))
+    assert call(client).json()["total_count"] == 2
     likes = path+"/marks/like"
     client.put(likes, headers=headers("author"))
     def events():

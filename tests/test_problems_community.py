@@ -1,3 +1,4 @@
+import json
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -496,3 +497,77 @@ def test_posting_restrictions_survive_post_deletion_and_allow_comments(community
     assert community.delete(remove, headers=BOB).status_code == 403
     assert community.delete(remove, headers=STAFF).is_success
     assert community.post(POSTS, headers=ALICE, json=payload).is_success
+
+
+def test_comment_moderation_filters_threads_replies_actions_and_files(community):
+    url = new_thread(community)
+    comments = url + "/comments"
+    root = community.post(comments, headers=ALICE, json={"body": "first"}).json()["comment_id"]
+    root_url = comments + "/" + root
+    reply = community.post(comments + "/with-files", headers=BOB,
+                           data={"payload": json.dumps({"body": "private", "reply_to_id": root})},
+                           files={"files": ("answer.py", b"print(1)")}).json()
+    file = "/api/community/files/" + reply["attachments"][0]["file_id"]
+    target = comments + "/" + reply["comment_id"]
+    community.post(comments, headers=ALICE, json={"body": "ok", "reply_to_id": reply["comment_id"]})
+    assert community.put(target + "/visibility", headers=ALICE, json={"hidden": True}).status_code == 403
+    assert community.delete(target, headers=ALICE).status_code == 403
+    assert community.put(target + "/visibility", headers=STAFF, json={"hidden": True}).is_success
+    for viewer in ({}, ALICE, BOB):
+        thread = community.get(url, headers=viewer).json()
+        assert thread["post"]["comment_count"] == 2 and thread["comments"][0]["reply_count"] == 1
+        assert "can_moderate" not in thread["comments"][0]
+        page = community.get(root_url + "/replies?limit=1", headers=viewer).json()
+        assert page["total"] == 1 and page["items"][0]["reply_to_handle"] is None
+        assert community.get(file, headers=viewer).status_code == 404
+    assert community.get(POSTS + "?scope=commented", headers=BOB).json()["items"] == []
+    assert community.put(target + "/like", headers=BOB).status_code == 404
+    assert community.delete(target, headers=BOB).status_code == 404
+    assert community.put(target, headers=BOB, json={"body": "new"}).status_code == 404
+    assert community.post(comments, headers=BOB, json={"body": "reply", "reply_to_id": reply["comment_id"]}).status_code == 404
+    for viewer in (STAFF, MASTER):
+        item = community.get(root_url + "/replies", headers=viewer).json()["items"][0]
+        assert item["hidden"] and item["can_delete"] and item["can_moderate"] and not item["can_edit"]
+        assert community.get(file, headers=viewer).content == b"print(1)"
+    assert community.put(root_url + "/visibility", headers=STAFF, json={"hidden": True}).is_success
+    assert community.get(root_url + "/replies").status_code == 404
+    assert community.get(url).json()["comments_total"] == 0
+    assert community.get(POSTS).json()["items"][0]["comment_count"] == 0
+    assert community.put(root_url + "/visibility", headers=STAFF, json={"hidden": False}).is_success
+    assert community.get(root_url + "/replies").json()["total"] == 1
+    assert community.put(target + "/visibility", headers=STAFF, json={"hidden": False}).is_success
+    assert community.get(file).content == b"print(1)"
+    assert community.put(root_url + "/visibility", headers=STAFF, json={"hidden": True}).is_success
+    assert community.get(file).status_code == 404
+    assert community.delete(root_url, headers=STAFF).is_success
+    assert community.get(url).json()["comments_total"] == 0
+    assert community.get(file).status_code == 404
+    assert community.delete(target, headers=STAFF).is_success
+    assert community.get(file, headers=STAFF).status_code == 404
+
+
+def test_staff_can_restrict_reply_author_and_release_after_deletion(community):
+    url = new_thread(community)
+    comments = url + "/comments"
+    root = community.post(comments, headers=ALICE, json={"body": "first"}).json()["comment_id"]
+    payload = {"body": "hi", "reply_to_id": root}
+    reply = community.post(comments, headers=BOB, json=payload).json()["comment_id"]
+    data = {"handle": "bob", "post_id": url.split("/")[-1], "comment_id": reply}
+    assert community.post(RESTRICTIONS, headers=ALICE, json=data).status_code == 403
+    assert community.post(RESTRICTIONS, headers=STAFF, json={**data, "handle": "alice"}).status_code == 409
+    other = new_thread(community, "other")
+    wrong = {**data, "post_id": other.split("/")[-1]}
+    assert community.post(RESTRICTIONS, headers=STAFF, json=wrong).status_code == 404
+    for _ in range(2):
+        assert community.post(RESTRICTIONS, headers=STAFF, json=data).is_success
+    [restriction] = community.get(RESTRICTIONS, headers=MASTER).json()["items"]
+    assert restriction["comments"] and restriction["handle"] == "bob"
+    assert community.get("/api/community/guide", headers=BOB).json()["comments_restricted"]
+    assert community.post(POSTS, headers=BOB, json={"title": "hi", "category": "general", "body": "ok"}).status_code == 403
+    assert community.post(other + "/comments", headers=BOB, json={"body": "ok"}).status_code == 403
+    assert community.put(comments + "/" + reply, headers=BOB, json={"body": "ok"}).status_code == 403
+    assert community.delete(comments + "/" + reply, headers=STAFF).is_success
+    assert community.post(comments, headers=BOB, json=payload).status_code == 403
+    assert community.post(comments, headers=ALICE, json=payload).is_success
+    assert community.delete(RESTRICTIONS + "/" + restriction["restriction_id"], headers=STAFF).is_success
+    assert community.post(comments, headers=BOB, json=payload).is_success

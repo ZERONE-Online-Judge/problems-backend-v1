@@ -1,15 +1,17 @@
 """Rank public practice results without exposing private account identifiers."""
+from datetime import datetime, timedelta, timezone
 from sqlite3 import Connection
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
-from . import difficulty, solved_ac, sso, user_rating
+from . import solved_ac, sso, user_rating
 from .db import get_db
 from .operator_badges import badge
+from .profile_stats import KST
 
 router = APIRouter()
-Order = Literal["overall", "solved", "solved_ac", "zoj", "schools"]
+Order = Literal["overall", "solved", "monthly", "solved_ac", "zoj", "schools"]
 
 
 def _places(rows, key):
@@ -19,11 +21,12 @@ def _places(rows, key):
     return places
 
 
-def _tier(row):
-    tier = row["solved_ac_tier"] or row["zoj_tier"]
-    if tier == "마스터":
-        return difficulty.MAX_LEVEL
-    return difficulty.level_of(tier) or (0 if tier == "새싹" else -1)
+def _month_window(month, current):
+    if month > current:
+        raise HTTPException(422, "미래의 월은 조회할 수 없습니다.")
+    start = datetime.strptime(month, "%Y-%m").replace(tzinfo=KST)
+    end = (start + timedelta(days=31)).replace(day=1)
+    return start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat()
 
 
 def _profiles(owners):
@@ -35,10 +38,12 @@ def _profiles(owners):
     return profiles
 
 
-def _standings(db, order, school):
-    scores = {owner: (count, score) for owner, count, score in user_rating.practice_scores(db)}
+def _standings(db, order, school, period):
+    scores = dict(user_rating.practice_scores(db, period=period))
     linked = solved_ac.ranking_profiles()
-    owners = list(linked if order in ("solved_ac", "schools") else scores)
+    # A school drill-down includes linked members with zero solves as well.
+    members = order in ("solved_ac", "schools") or (order == "solved" and bool(school))
+    owners = list(linked if members else scores)
     if not sso.enabled():
         profiles = {row[0]: {"handle": row[1]} for row in db.execute("""
             SELECT account_id,author_handle FROM submissions WHERE author_handle IS NOT NULL
@@ -46,56 +51,66 @@ def _standings(db, order, school):
     else:
         profiles = _profiles(owners)
     rows, schools = [], {}
+    has_previous = False
     for owner in owners:
         handle = profiles.get(owner, {}).get("handle")
         if not handle:
             continue
-        count, score = scores.get(owner, (0, 0))
+        score = scores.get(owner, user_rating.PracticeScore(0, 0))
+        has_previous |= score.solved_before_month
         partner = linked.get(owner, {})
         names = partner.get("schools", {})
         for key, name in names.items():
             group = schools.setdefault(key, {"id": key, "name": name, "members": 0, "solved": 0})
             group["members"] += 1
-            group["solved"] += count
+            group["solved"] += score.solved
         if order == "schools" or (school and school not in names):
             continue
-        rows.append({"handle": handle, "solved": count, "zoj_tier": user_rating.standing(score)["tier"],
-                     "zoj_score": score, "solved_ac_tier": partner.get("tier"), "solved_ac_score": partner.get("score"),
+        if order == "monthly" and not score.monthly_solved:
+            continue
+        rows.append({"handle": handle, "solved": score.solved, "zoj_tier": user_rating.standing(score.rating)["tier"],
+                     **({"monthly_solved": score.monthly_solved} if period else {}),
+                     "zoj_score": score.rating, "solved_ac_tier": partner.get("tier"), "solved_ac_score": partner.get("score"),
                      "schools": sorted(names.values()), **badge(owner, handle)})
-    return rows, sorted(schools.values(), key=lambda group: group["name"])
+    return rows, sorted(schools.values(), key=lambda group: group["name"]), has_previous
 
 
 @router.get("/rankings")
 def rankings(db: Annotated[Connection, Depends(get_db)], response: Response,
              order: Order = "overall",
+             month: Annotated[str | None, Query(pattern=r"^[1-9][0-9]{3}-(0[1-9]|1[0-2])$")] = None,
              school: Annotated[str, Query(pattern=r"^[0-9]{0,20}$")] = "",
              q: Annotated[str, Query(max_length=120)] = "",
              offset: Annotated[int, Query(ge=0, le=2**31-1)] = 0,
              limit: Annotated[int, Query(ge=1, le=100)] = 30):
     response.headers["Cache-Control"] = "private, no-store"
-    rows, schools = _standings(db, order, school)
+    period = None
+    metadata = {}
+    if order == "monthly":
+        current = datetime.now(KST).strftime("%Y-%m")
+        month = month or current
+        period = _month_window(month, current)
+        metadata = {"month": month, "current_month": current}
+    rows, schools, has_previous = _standings(db, order, school, period)
+    if period:
+        metadata["has_previous_month"] = has_previous
     name = "handle"
-    if order == "overall":
-        tiers = _places(rows, _tier)
-        solves = _places(rows, lambda row: row["solved"])
-        for row in rows:
-            row["tier_rank"] = tiers[_tier(row)]
-            row["solve_rank"] = solves[row["solved"]]
-            row["rank_sum"] = row["tier_rank"] + row["solve_rank"]
+    if order in ("overall", "zoj"):  # Maintain older links to the ZOJ tier tab.
         def score(row):
-            return -row["rank_sum"]
-    elif order in ("zoj", "solved_ac"):
+            return row["zoj_score"], row["solved"]
+    elif order == "solved_ac":
         def score(row):
-            tier = row[order + "_tier"]
-            return (_tier(row) if order == "solved_ac" else difficulty.level_of(tier) or 0, row[order + "_score"])
+            return row["solved_ac_score"]
     else:
         if order == "schools":
             rows, name = schools, "name"
+        metric = "monthly_solved" if order == "monthly" else "solved"
+
         def score(row):
-            return row["solved"]
+            return row[metric]
     places = _places(rows, score)
     term = q.strip().casefold().lstrip("@")
     matches = [dict(row, rank=places[score(row)]) for row in rows if term in row[name].casefold()]
     matches.sort(key=lambda row: (row["rank"], row[name].casefold()))
-    return {"items": matches[offset:offset+limit], "total": len(matches),
+    return {**metadata, "items": matches[offset:offset+limit], "total": len(matches),
             "schools": [{"id": item["id"], "name": item["name"]} for item in schools] if order != "schools" else []}

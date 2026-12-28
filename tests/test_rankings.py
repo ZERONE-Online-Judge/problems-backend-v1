@@ -20,7 +20,7 @@ def test_rankings_do_not_duplicate_or_leak_and_keep_search_rank(sharing):
     assert value["total"] == 3 and "account_id" not in str(value)
     assert client.get("/api/rankings?order=zoj&offset=1&limit=1").json()["items"][0]["handle"] == "brad"
     assert client.get("/api/rankings?order=solved&q=@CARL").json()["items"][0]["rank"] == 2
-    assert client.get("/api/rankings").json()["items"][0]["rank_sum"] == 2
+    assert client.get("/api/rankings").json() == client.get("/api/rankings?order=zoj").json()
     assert client.get("/api/rankings?order=solved_ac").json()["items"] == []
     assert client.get("/api/rankings?order=invalid").status_code == 422
 
@@ -50,3 +50,95 @@ def test_rankings_affiliations_and_unlink(enabled, monkeypatch):
     assert client.get("/api/rankings?order=schools").json()["total"] == 0
     solved_ac.forget("author")
     assert client.get("/api/rankings?order=solved_ac").json()["total"] == 0
+
+
+def test_overall_uses_local_rating_then_solve_count_even_for_linked_accounts(sharing, monkeypatch):
+    client, _ = sharing
+    for pid in (2, 3, 4):
+        another_problem(pid)
+    with connect() as db:
+        for pid, tier in enumerate(["골드 V", "브론즈 V", "브론즈 IV", "브론즈 III"], 1):
+            db.execute("UPDATE publications SET document=json_set(document, '$.difficulty', ?) WHERE id=?", (tier, pid))
+        for owner, ids in (("hard", [1]), ("more", [2, 3]), ("linked", [4]), ("other", [4])):
+            for pid in ids:
+                insert(db, owner + str(pid), account=owner, problem=pid)
+    def rankings(order):
+        return client.get("/api/rankings", params={"order": order}).json()["items"]
+
+    def local():
+        return [(r["handle"], r["zoj_score"], r["solved"], r["rank"]) for r in rankings("overall")]
+    expected = [("hard", 12, 1, 1), ("more", 4, 2, 2), ("linked", 4, 1, 3), ("other", 4, 1, 3)]
+    assert local() == expected
+    monkeypatch.setattr(solved_ac, "ranking_profiles", lambda: {
+        "linked": {"tier": "루비 I", "score": 2900}, "hard": {"tier": "브론즈 IV", "score": 65},
+    })
+    assert local() == expected
+    assert rankings("zoj") == rankings("overall")
+    assert [row["handle"] for row in rankings("solved_ac")] == ["linked", "hard"]
+    assert rankings("solved")[0]["handle"] == "more"
+    assert not ({"rank_sum", "solve_rank", "tier_rank"} & rankings("overall")[0].keys())
+
+
+def test_monthly_uses_first_full_solve_in_kst_and_keeps_lifetime_rating(sharing, monkeypatch):
+    from datetime import datetime
+    from problems_service import rankings
+
+    client, _ = sharing
+    for pid in (2, 3, 4):
+        another_problem(pid)
+    with connect() as db:
+        def add(name, pid, stamp, account="anna", status="accepted", score=0):
+            insert(db, name, problem=pid, account=account, status=status)
+            db.execute("UPDATE submissions SET created_at=?, score=? WHERE id=?", (stamp + "+00:00", score, name))
+
+        add("old", 1, "2023-12-31T14:59:59.999999")
+        add("repeat", 1, "2024-01-01T03:00:00")
+        add("miss", 2, "2023-12-31T14:55:00", status="wrong_answer", score=50)
+        add("first", 2, "2023-12-31T15:00:00")
+        add("full", 3, "2024-01-31T14:59:59.999999", status="wrong_answer", score=100)
+        add("other", 2, "2024-01-31T14:59:59", account="brad")
+        add("other_repeat", 2, "2024-01-31T14:59:59.999999", account="brad")
+        add("february", 1, "2024-01-31T15:00:00", account="carl")
+        add("leap", 2, "2024-02-29T14:59:59", account="carl")
+        add("march", 3, "2024-02-29T15:00:00", account="carl")
+        add("hidden", 4, "2024-01-31T14:59:59", account="drew")
+        db.execute("UPDATE publications SET status='pending' WHERE id=4")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime.fromisoformat("2024-02-29T15:01:00+00:00").astimezone(tz)
+    monkeypatch.setattr(rankings, "datetime", Clock)
+    path = "/api/rankings?order=monthly"
+    march = client.get(path).json()
+    assert march["month"] == march["current_month"] == "2024-03"
+    assert march["items"][0]["monthly_solved"] == 1
+    assert client.get(path + "&month=2024-02").json()["items"][0]["monthly_solved"] == 2
+    jan = client.get(path + "&month=2024-01").json()
+    assert jan["month"] == "2024-01" and jan["current_month"] == "2024-03"
+    assert jan["has_previous_month"]
+    assert not client.get(path + "&month=2023-12").json()["has_previous_month"]
+    assert [(r["handle"], r["monthly_solved"], r["solved"], r["rank"]) for r in jan["items"]] == [
+        ("anna", 2, 3, 1), ("brad", 1, 1, 2)]
+    assert jan["items"][0]["zoj_score"] == client.get("/api/rankings?q=anna").json()["items"][0]["zoj_score"]
+    assert client.get(path + "&month=2024-01&q=brad").json()["items"][0]["rank"] == 2
+    assert client.get(path + "&month=2023-11").json()["total"] == 0
+    for bad in ("2024-04", "2023-00", "2023-13", "2023-1", "foo"):
+        assert client.get(path + "&month=" + bad).status_code == 422
+
+
+def test_school_drilldown_uses_local_solve_counts_including_zero(sharing, monkeypatch):
+    client, _ = sharing
+    with connect() as db:
+        insert(db, "one", account="active")
+    monkeypatch.setattr(sso, "enabled", lambda: True)
+    monkeypatch.setattr(sso, "call", lambda _, data: {
+        "profiles": {owner: {"handle": owner} for owner in data["account_ids"]}})
+    monkeypatch.setattr(solved_ac, "ranking_profiles", lambda: {
+        "idle": {"score": 2900, "tier": "루비 I", "schools": {"23": "학교"}},
+        "active": {"score": 40, "tier": "브론즈 V", "schools": {"23": "학교"}},
+    })
+    assert client.get("/api/rankings?order=schools").json()["items"][0]["members"] == 2
+    people = client.get("/api/rankings?order=solved&school=23").json()["items"]
+    assert [(p["handle"], p["solved"]) for p in people] == [("active", 1), ("idle", 0)]
+    assert client.get("/api/rankings?order=overall&school=23").json()["total"] == 1

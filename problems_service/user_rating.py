@@ -6,6 +6,7 @@ import sqlite3
 from bisect import bisect_right
 from heapq import heappush, heappushpop
 from math import floor
+from typing import NamedTuple
 
 from . import difficulty, solved_ac, statistics
 from .db import connect
@@ -79,29 +80,44 @@ def user_rating(solves):
     }
 
 
-def practice_scores(db, owners=None):
+class PracticeScore(NamedTuple):
+    solved: int
+    rating: int
+    monthly_solved: int = 0
+    solved_before_month: bool = False
+
+
+def practice_scores(db, owners=None, *, period=None):
     """Use the profile rules for both the leaderboard and per-page badges."""
-    scope = "s.account_id IN (SELECT value FROM json_each(?))" if owners is not None else "1"
     join, level, _ = difficulty.catalog_tiers(db)
+    # Group before filtering by month. Resubmitting an old solution must
+    # neither add a new solve nor displace a problem in the lifetime top 100.
+    start, end = period or (None, None)
+    params = {"owners": json.dumps(owners), "start": start, "end": end}
+    scope = "s.account_id IN (SELECT value FROM json_each(:owners))" if owners is not None else "1"
+    first = "MIN(s.created_at)" if period else "NULL"
     rows = db.execute(f"""
         WITH solves AS (
-            SELECT DISTINCT s.account_id, s.problem_id
+            SELECT s.account_id, s.problem_id, {first} AS first_solve
             FROM submissions s
             WHERE {scope}
               AND (s.status='accepted' OR s.score>0) AND ({SOLVED})
+            GROUP BY s.account_id, s.problem_id
         ), ranked AS (
-            SELECT s.account_id, {level} AS level,
+            SELECT s.account_id, s.first_solve, {level} AS level,
                    ROW_NUMBER() OVER (
                        PARTITION BY s.account_id ORDER BY {level} DESC, p.id
                    ) AS position
             FROM solves s JOIN publications p ON p.id=s.problem_id {join}
             WHERE p.status='approved'
         )
-        SELECT account_id, COUNT(*), COALESCE(SUM(level) FILTER (WHERE position <= {TOP_LIMIT}), 0)
+        SELECT account_id, COUNT(*), COALESCE(SUM(level) FILTER (WHERE position <= {TOP_LIMIT}), 0),
+               COUNT(*) FILTER (WHERE first_solve >= :start AND first_solve < :end),
+               MIN(first_solve) < :start
         FROM ranked GROUP BY account_id
-    """, (json.dumps(owners),) if owners is not None else ())
-    for owner, count, base in rows:
-        yield owner, count, base + solve_bonus(count)
+    """, params)
+    for owner, count, base, monthly, earlier in rows:
+        yield owner, PracticeScore(count, base + solve_bonus(count), monthly, bool(earlier))
 
 
 def account_badges(account_ids):
@@ -114,8 +130,8 @@ def account_badges(account_ids):
         # callers' write transactions and any existing catalog attachments.
         with connect() as db:
             tiers = dict.fromkeys(owners, standing(0)["tier"])
-            for owner, _, score in practice_scores(db, owners):
-                tiers[owner] = standing(score)["tier"]
+            for owner, score in practice_scores(db, owners):
+                tiers[owner] = standing(score.rating)["tier"]
             badges = {owner: {"user_tier": tier} for owner, tier in tiers.items()}
             for owner, rating in solved_ac.public_ratings(owners).items():
                 badges[owner] = {"user_tier": rating["tier"], "user_tier_source": "solved.ac"}

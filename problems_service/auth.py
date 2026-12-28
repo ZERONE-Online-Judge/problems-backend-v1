@@ -19,6 +19,10 @@ class ProblemsUser(BaseModel):
     permissions: list[str] = []
     can_access_admin: bool = False
 
+    @property
+    def can_manage_community(self) -> bool:
+        return self.is_service_master or (self.can_access_admin and "problems.community.manage" in self.permissions)
+
 
 bearer = HTTPBearer(auto_error=False)
 Credential = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]

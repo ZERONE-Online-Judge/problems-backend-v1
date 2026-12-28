@@ -62,6 +62,7 @@ def current_profile(viewer: Viewer):
                      "handle": viewer.handle, "is_service_master": viewer.is_service_master,
                      "avatar_url": viewer.avatar_url, "avatar_emoji": viewer.avatar_emoji,
                      **(account_badges([viewer.account_id]).get(viewer.account_id, {}) if viewer.handle else {"user_tier": None}),
+                     "can_manage_community": viewer.can_manage_community,
                      "service_admin": viewer.can_access_admin or viewer.is_service_master}}
 
 
@@ -76,4 +77,5 @@ def register(body: HandleUpdate, request: Request, viewer: Viewer):
     return {"data": {"handle": changed["handle"], "is_service_master": changed["is_service_master"],
                      "avatar_url": changed.get("avatar_url"), "avatar_emoji": changed.get("avatar_emoji"),
                      **account_badges([viewer.account_id]).get(viewer.account_id, {}),
+                     "can_manage_community": viewer.can_manage_community,
                      "service_admin": changed.get("can_access_admin", viewer.can_access_admin) or changed["is_service_master"]}}

@@ -30,7 +30,8 @@ def community(monkeypatch, tmp_path):
                 "account_id": handle + "-secret-account-id",
                 "handle": None if handle == "unregistered" else handle,
                 "is_service_master": handle == "master",
-                "can_access_admin": handle == "staff",
+                "can_access_admin": handle in ("staff", "quota"),
+                "permissions": {"staff": ["problems.community.manage"], "quota": ["developer.limits.manage"]}.get(handle, []),
             }},
         )
 
@@ -634,3 +635,34 @@ def test_member_reports_and_manual_admin_review(community, monkeypatch):
     assert community.post(manual, headers=admin, json=actions).status_code == 409
     assert community.post(manual, headers=admin, json={"status": "sanctioned", "note": "deleted manually"}).is_success
     assert community.get(queue, headers=admin).json()["data"]["total"] == 0
+
+
+def test_other_service_operators_cannot_use_community_management(community):
+    from problems_service.identity_routes import router as identity
+    community.app.include_router(identity, prefix="/api")
+    quota = {"Authorization": "Bearer quota"}
+    for viewer in (STAFF, MASTER, quota, ALICE):
+        result = community.get("/api/auth/general/problems-id", headers=viewer).json()["data"]
+        assert result["can_manage_community"] == (viewer in (STAFF, MASTER))
+        assert "permissions" not in result
+    url = new_thread(community)
+    comments = url + "/comments"
+    root = community.post(comments, headers=BOB, json={"body": "hidden"}).json()["comment_id"]
+    target = comments + "/" + root
+    for entry in (url, target):
+        assert community.delete(entry, headers=quota).status_code == 403
+        assert community.put(entry + "/visibility", headers=quota, json={"hidden": True}).status_code == 403
+    assert community.get(POSTS + "?scope=hidden", headers=quota).status_code == 403
+    assert community.get(RESTRICTIONS, headers=quota).status_code == 403
+    assert community.post(RESTRICTIONS, headers=quota, json={"handle": "bob"}).status_code == 403
+    assert community.delete(RESTRICTIONS + "/" + "0"*32, headers=quota).status_code == 403
+    community.post(comments, headers=ALICE, json={"body": "reply", "reply_to_id": root})
+    reply = community.post(comments, headers=BOB, json={"body": "last", "reply_to_id": root}).json()
+    community.post(comments, headers=ALICE, json={"body": "newer"})
+    position = comments + "/" + reply["comment_id"] + "/position"
+    assert community.get(position, headers=quota).status_code == 403
+    assert community.get(position, headers=STAFF).json() == {"root_id": root, "comment_index": 1, "reply_index": 1}
+    assert community.put(target + "/visibility", headers=STAFF, json={"hidden": True}).is_success
+    assert community.get(url, headers=quota).json()["post"]["comment_count"] == 1
+    assert community.put(url + "/visibility", headers=STAFF, json={"hidden": True}).is_success
+    assert community.get(url, headers=quota).status_code == 404

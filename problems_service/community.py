@@ -131,12 +131,12 @@ Member = Annotated[ProblemsUser, Depends(require_problems_user)]
 
 
 def _operator(account):
-    return bool(account and account.handle and (account.is_service_master or account.can_access_admin))
+    return bool(account and account.handle and account.can_manage_community)
 
 
 def _require_operator(account: Member):
     if not _operator(account):
-        raise HTTPException(403, "서비스 운영자만 커뮤니티를 관리할 수 있습니다.")
+        raise HTTPException(403, "문제집 커뮤니티 관리 권한이 필요합니다.")
     return account
 
 
@@ -889,3 +889,23 @@ def report_entry(post_id: EntryId, payload: Report, db: Db, account: Member):
                (uuid4().hex, post_id, payload.comment_id or "", kind, account.account_id,
                 payload.reason, now(), entry["author_account_id"], entry["author_handle"], post["title"], entry["body"]))
     return {"reported": True}
+
+
+@router.get("/posts/{post_id}/comments/{comment_id}/position")
+def comment_position(post_id: EntryId, comment_id: EntryId, db: Db, account: Operator):
+    # Match the latest-first thread order and oldest-first reply order at the
+    # time the operator opens a report, including ties and deleted anchors.
+    db.execute("BEGIN")
+    _require_post(db, post_id, account)
+    entry = _require_comment(db, post_id, comment_id, account)
+    root = entry
+    reply_index = 0
+    if entry["root_id"]:
+        root = _require_comment(db, post_id, entry["root_id"], account, include_deleted=True)
+        reply_index = db.execute('''SELECT count(*) FROM community_comments WHERE root_id=?
+                                 AND (created_at, comment_id) < (?, ?)''',
+                                 (entry["root_id"], entry["created_at"], comment_id)).fetchone()[0]
+    index = db.execute('''SELECT count(*) FROM community_comments WHERE post_id=? AND root_id IS NULL
+                          AND (created_at>? OR (created_at=? AND comment_id<?))''',
+                       (post_id, root["created_at"], root["created_at"], root["comment_id"])).fetchone()[0]
+    return {"root_id": root["comment_id"], "comment_index": index, "reply_index": reply_index}

@@ -6,6 +6,11 @@ from fastapi import HTTPException
 
 from . import sso
 
+# The service handle is a display rule, independent of staff permissions.
+SERVICE_HANDLE = "admin"
+# IS NOT keeps legacy submissions whose author handle was not recorded.
+PUBLIC_AUTHOR_SQL = f"submissions.author_handle IS NOT '{SERVICE_HANDLE}' COLLATE NOCASE"
+
 _lock = Lock()
 _snapshot: tuple[float, dict[str, str]] = (0, {})
 

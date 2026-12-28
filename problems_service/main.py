@@ -49,7 +49,7 @@ async def invalid_request(request: Request, exc: RequestValidationError):
 async def private_responses(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
-    if (request.url.path == "/api/solved-ac/sso" or request.headers.get("authorization") or request.url.path in {"/api" + editor_transfer.EXPORT, "/api" + publications.EDITOR_PATH, "/api" + publication_updates.EDITOR_PATH}
+    if (request.url.path.startswith("/api/community/") or request.url.path == "/api/solved-ac/sso" or request.headers.get("authorization") or request.url.path in {"/api" + editor_transfer.EXPORT, "/api" + publications.EDITOR_PATH, "/api" + publication_updates.EDITOR_PATH}
             or request.url.path.startswith("/api/auth/")):
         response.headers["Cache-Control"] = "private, no-store"
     return response

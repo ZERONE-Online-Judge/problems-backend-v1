@@ -256,3 +256,22 @@ def test_additive_policy_migration_does_not_rewrite_existing_records(sharing):
         assert [tuple(row)for row in db.execute('SELECT post_id,author_account_id,author_handle,title,body,category,problem_id,created_at FROM community_posts')]==before['community_posts']
     assert browser.get('/api/submissions/'+original['id'],headers=headers('author')).json()['code_public']is True
     assert browser.get('/api/community/posts/legacy').json()['post']['question_type']=='question'
+
+
+def test_admin_submissions_are_excluded_before_public_pagination(sharing):
+    client, users = sharing
+    users["admin"] = users["author"].model_copy(update={"handle": "admin", "account_id": "admin"})
+    with connect() as db:
+        insert(db, "first", account="reader")
+        insert(db, "last", account="admin")
+        db.execute("UPDATE submissions SET score=100 WHERE id IN ('first','last')")
+    for path in ("/api/public/submissions", "/api/problems/1/submissions", "/api/problems/1/records"):
+        page = client.get(path, params={"limit": 1}).json()
+        assert page["total"] == 1
+        assert page["items"][0]["author_handle"] == "reader"
+    for path in ("/api/public/submissions", "/api/problems/1/submissions"):
+        assert client.get(path + "?handle=admin").json()["total"] == 0
+    assert client.get("/api/submissions/last", headers={"Authorization": "Bearer reader"}).status_code == 404
+    auth = {"Authorization": "Bearer admin"}
+    assert client.get("/api/submissions", headers=auth).json()["total"] == 1
+    assert client.get("/api/problems/1/submissions?scope=mine", headers=auth).json()["total"] == 1

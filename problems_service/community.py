@@ -83,11 +83,19 @@ def init_board(db):
                 post_id TEXT PRIMARY KEY, priority INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS board.pin_order ON pins(priority);
+            CREATE TABLE IF NOT EXISTS board.hidden_posts (
+                post_id TEXT PRIMARY KEY, operator_id TEXT NOT NULL, hidden_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS board.posting_restrictions (
+                account_id TEXT PRIMARY KEY, restriction_id TEXT UNIQUE NOT NULL, handle TEXT NOT NULL,
+                operator_id TEXT NOT NULL, created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS board.agreements (
                 account_id TEXT PRIMARY KEY, version INTEGER NOT NULL, accepted_at TEXT NOT NULL
             );
         """)
         db.execute("DELETE FROM board.pins WHERE post_id NOT IN (SELECT post_id FROM community_posts)")
+        db.execute("DELETE FROM board.hidden_posts WHERE post_id NOT IN (SELECT post_id FROM community_posts)")
     db.execute("DETACH DATABASE board")
 
 
@@ -103,11 +111,36 @@ class GuideAgreement(BaseModel):
 Member = Annotated[ProblemsUser, Depends(require_problems_user)]
 
 
+def _operator(account):
+    return bool(account and account.handle and (account.is_service_master or account.can_access_admin))
+
+
+def _require_operator(account: Member):
+    if not _operator(account):
+        raise HTTPException(403, "서비스 운영자만 커뮤니티를 관리할 수 있습니다.")
+    return account
+
+
+Operator = Annotated[ProblemsUser, Depends(_require_operator)]
+
+
+def _restricted(db, account):
+    return db.execute("SELECT 1 FROM board.posting_restrictions WHERE account_id=?",
+                      (account.account_id,)).fetchone() is not None
+
+
+def _require_posting(db, account):
+    if _restricted(db, account):
+        raise HTTPException(403, detail={"code": "community_posting_restricted",
+                                         "message": "운영자가 게시글 작성을 제한했습니다."})
+
+
 @router.get("/guide")
 def guide(db: Db, account: Member):
     accepted = db.execute("SELECT 1 FROM board.agreements WHERE account_id=? AND version=?",
                           (account.account_id, GUIDE_VERSION)).fetchone() is not None
-    return {"version": GUIDE_VERSION, "accepted": accepted}
+    return {"version": GUIDE_VERSION, "accepted": accepted,
+            **({"posting_restricted": True} if _restricted(db, account) else {})}
 
 
 @router.put("/guide")
@@ -117,7 +150,7 @@ def accept_guide(payload: GuideAgreement, db: Db, account: Member):
     db.execute("""INSERT INTO board.agreements VALUES (?, ?, ?)
                ON CONFLICT(account_id) DO UPDATE SET version=excluded.version, accepted_at=excluded.accepted_at
                WHERE version!=excluded.version""", (account.account_id, GUIDE_VERSION, now()))
-    return {"version": GUIDE_VERSION, "accepted": True}
+    return guide(db, account)
 
 
 def require_writer(db: Db, account: Member):
@@ -165,22 +198,24 @@ class SeenPosts(BaseModel):
     post_ids: list[EntryId] = Field(min_length=1, max_length=50)
 
 
-def _has_unseen(db, account_id: str) -> bool:
+def _has_unseen(db, viewer) -> bool:
     return db.execute("""
-        SELECT 1 FROM community_posts AS p WHERE NOT EXISTS (
+        SELECT 1 FROM community_posts AS p WHERE
+        (? OR p.post_id NOT IN (SELECT post_id FROM board.hidden_posts)) AND NOT EXISTS (
             SELECT 1 FROM community_seen_posts WHERE post_id=p.post_id AND account_id=?
         ) LIMIT 1
-    """, (account_id,)).fetchone() is not None
+    """, (_operator(viewer), viewer.account_id)).fetchone() is not None
 
 
 @router.get("/unseen")
 def unseen_posts(db: Db, viewer: Viewer, response: Response, after: EntryId | None = None):
     response.headers["Cache-Control"] = "private, no-store"
     if viewer:
-        return {"unseen": _has_unseen(db, viewer.account_id)}
+        return {"unseen": _has_unseen(db, viewer)}
     # Guests compare public IDs locally, without sending browsing history to the server.
     ids = [r[0] for r in db.execute(
-        "SELECT post_id FROM community_posts WHERE post_id>? ORDER BY post_id LIMIT 501", (after or "",))]
+        """SELECT post_id FROM community_posts WHERE post_id>?
+           AND post_id NOT IN (SELECT post_id FROM board.hidden_posts) ORDER BY post_id LIMIT 501""", (after or "",))]
     return {"post_ids": ids[:500], "next": ids[499] if len(ids) > 500 else None}
 
 
@@ -191,8 +226,9 @@ def mark_seen(payload: SeenPosts, db: Db, viewer: Viewer):
     db.executemany("""
         INSERT OR IGNORE INTO community_seen_posts(post_id, account_id)
         SELECT post_id, ? FROM community_posts WHERE post_id=?
-    """, ((viewer.account_id, post_id) for post_id in set(payload.post_ids)))
-    return {"unseen": _has_unseen(db, viewer.account_id)}
+        AND (? OR post_id NOT IN (SELECT post_id FROM board.hidden_posts))
+    """, ((viewer.account_id, post_id, _operator(viewer)) for post_id in set(payload.post_ids)))
+    return {"unseen": _has_unseen(db, viewer)}
 
 
 class NewComment(CommentText):
@@ -243,6 +279,7 @@ def _can_delete(row: Row, account: ProblemsUser | None) -> bool:
 def _post(row, account, attachments=()):
     return {
         "post_id": row["post_id"],
+        **({"can_moderate": True, "hidden": bool(row["hidden"])} if _operator(account) else {}),
         "pinned": row["priority"] is not None,
         "can_move_up": bool(row["can_move_up"]),
         "can_move_down": bool(row["can_move_down"]),
@@ -258,7 +295,7 @@ def _post(row, account, attachments=()):
         "comment_count": row["comment_count"],
         "bookmarked": bool(row["bookmarked"]),
         "attachment_count": row["attachment_count"],
-        "can_delete": _can_delete(row, account),
+        "can_delete": _operator(account) or _can_delete(row, account),
         "can_edit": bool(account and account.handle and row["author_account_id"] == account.account_id),
         "edited_at": row["edited_at"],
         "like_count": row["like_count"],
@@ -290,6 +327,7 @@ def _comment(row, account, attachments=()):
 
 POST_SELECTION = """
 SELECT posts.*, linked_problem.title AS problem_title, pin.priority,
+    EXISTS(SELECT 1 FROM board.hidden_posts WHERE post_id=posts.post_id) AS hidden,
     pin.priority < (SELECT MAX(priority) FROM board.pins) AS can_move_up,
     pin.priority > (SELECT MIN(priority) FROM board.pins) AS can_move_down,
     (SELECT count(*) FROM community_post_marks WHERE post_id=posts.post_id AND kind='like') AS like_count,
@@ -318,9 +356,9 @@ def _viewer(account):
     return account.account_id if account else None
 
 
-def _require_post(db: Connection, post_id: str, account=None) -> Row:
+def _require_post(db: Connection, post_id: str, account) -> Row:
     row = db.execute(POST_SELECTION + " WHERE posts.post_id = ?", (_viewer(account), _viewer(account), post_id)).fetchone()
-    if row is None:
+    if row is None or (row["hidden"] and not _operator(account)):
         raise HTTPException(404, detail="게시글을 찾을 수 없습니다.")
     return row
 
@@ -332,7 +370,7 @@ def list_posts(
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
     category: Category | None = None,
-    scope: Literal["all", "mine", "commented", "bookmarked"] = "all",
+    scope: Literal["all", "mine", "commented", "bookmarked", "hidden"] = "all",
     question_type: QuestionType | None = None,
     problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     q: Annotated[str, Query(max_length=120)] = "",
@@ -340,7 +378,12 @@ def list_posts(
     db.execute("BEGIN")
     conditions = []
     parameters = []
-    if scope != "all":
+    if scope == "hidden":
+        _require_operator(viewer)
+        conditions.append("posts.post_id IN (SELECT post_id FROM board.hidden_posts)")
+    elif not _operator(viewer):
+        conditions.append("posts.post_id NOT IN (SELECT post_id FROM board.hidden_posts)")
+    if scope not in {"all", "hidden"}:
         if viewer is None:
             raise HTTPException(401, detail="로그인이 필요합니다.")
         if scope == "mine":
@@ -392,6 +435,8 @@ async def create_post_files(request: Request, db: Db, account: Writer):
 
 
 def _create_post(payload, db, account, uploads=()):
+    db.execute("BEGIN IMMEDIATE")
+    _require_posting(db, account)
     if payload.pinned:
         _require_moderator(account)
     post_id = uuid4().hex
@@ -433,7 +478,7 @@ def _pin(db, post_id):
 def change_pin(post_id: str, payload: PinAction, db: Db, account: Member):
     _require_moderator(account)
     db.execute("BEGIN IMMEDIATE")
-    priority = _require_post(db, post_id)["priority"]
+    priority = _require_post(db, post_id, account)["priority"]
     if payload.action == "pin":
         _pin(db, post_id)
     elif payload.action == "unpin":
@@ -445,11 +490,71 @@ def change_pin(post_id: str, payload: PinAction, db: Db, account: Member):
         if other:
             db.executemany("UPDATE board.pins SET priority=? WHERE post_id=?",
                            [(priority, other["post_id"]), (other["priority"], post_id)])
-    return {"pinned": _require_post(db, post_id)["priority"] is not None}
+    return {"pinned": _require_post(db, post_id, account)["priority"] is not None}
+
+
+class Visibility(BaseModel):
+    hidden: bool = Field(strict=True)
+
+
+@router.put("/posts/{post_id}/visibility")
+def change_visibility(post_id: EntryId, payload: Visibility, db: Db, account: Operator):
+    db.execute("BEGIN IMMEDIATE")
+    _require_post(db, post_id, account)
+    if payload.hidden:
+        db.execute("INSERT OR IGNORE INTO board.hidden_posts VALUES (?, ?, ?)",
+                   (post_id, account.account_id, now()))
+    else:
+        db.execute("DELETE FROM board.hidden_posts WHERE post_id=?", (post_id,))
+    return {"hidden": payload.hidden}
+
+
+class Restriction(BaseModel):
+    handle: str = Field(pattern=r"^[a-z0-9_.]{3,24}$")
+    post_id: EntryId | None = None
+
+
+@router.get("/posting-restrictions")
+def restrictions(db: Db, account: Operator, response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
+    rows = db.execute("""SELECT restriction_id, handle, created_at
+                         FROM board.posting_restrictions ORDER BY created_at DESC""")
+    return {"items": [dict(row) for row in rows]}
+
+
+@router.post("/posting-restrictions")
+def restrict_posting(payload: Restriction, db: Db, account: Operator):
+    if payload.post_id:
+        post = _require_post(db, payload.post_id, account)
+        if post["author_handle"] != payload.handle:
+            raise HTTPException(409, "게시글 작성자를 다시 확인해 주세요.")
+        owner = post["author_account_id"]
+    else:
+        profile = sso.call("public-profiles/by-handle", {"handle": payload.handle})
+        owner = profile.get("account_id")
+        if not owner or profile.get("handle") != payload.handle:
+            raise HTTPException(404, "사용자를 찾을 수 없습니다.")
+    if owner == account.account_id:
+        raise HTTPException(409, "본인의 글쓰기는 제한할 수 없습니다.")
+    db.execute("""INSERT INTO board.posting_restrictions VALUES (?, ?, ?, ?, ?)
+                  ON CONFLICT(account_id) DO NOTHING""",
+               (owner, uuid4().hex, payload.handle, account.account_id, now()))
+    return {"restricted": True}
+
+
+@router.delete("/posting-restrictions/{restriction_id}")
+def allow_posting(restriction_id: EntryId, db: Db, account: Operator):
+    db.execute("DELETE FROM board.posting_restrictions WHERE restriction_id=?", (restriction_id,))
+    return {"restricted": False}
 
 
 @router.get("/files/{file_id}")
-def download_file(file_id: EntryId, request: Request, db: Db):
+def download_file(file_id: EntryId, request: Request, db: Db, viewer: Viewer):
+    db.execute("BEGIN")
+    if not _operator(viewer) and db.execute("""
+            SELECT 1 FROM community_files JOIN board.hidden_posts USING(post_id) WHERE file_id=?
+            """, (file_id,)).fetchone():
+        raise HTTPException(404, "첨부파일을 찾을 수 없습니다.")
     return files.download(db, file_id, request)
 
 
@@ -512,6 +617,7 @@ def replies(post_id: str, comment_id: str, db: Db, viewer: Viewer,
             offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
             limit: Annotated[int, Query(ge=1, le=50)] = 20):
     db.execute("BEGIN")
+    _require_post(db, post_id, viewer)
     root = _require_comment(db, post_id, comment_id, include_deleted=True)
     if root["root_id"]:
         raise HTTPException(404, "원 댓글을 찾을 수 없습니다.")
@@ -537,7 +643,7 @@ async def create_comment_files(post_id: str, request: Request, db: Db, account: 
 
 def _create_comment(post_id, payload, db, account, uploads=()):
     db.execute("BEGIN IMMEDIATE")
-    post = _require_post(db, post_id)
+    post = _require_post(db, post_id, account)
     target = None
     comment_id = uuid4().hex
     root = None
@@ -558,7 +664,7 @@ def _create_comment(post_id, payload, db, account, uploads=()):
 @router.delete("/posts/{post_id}/marks/{kind}")
 def post_mark(post_id: str, kind: Literal["like", "bookmark"], request: Request, db: Db, account: Member):
     db.execute("BEGIN IMMEDIATE")
-    post = _require_post(db, post_id)
+    post = _require_post(db, post_id, account)
     sql = ("INSERT OR IGNORE INTO community_post_marks(post_id,account_id,kind) VALUES(?,?,?)"
            if request.method == "PUT" else
            "DELETE FROM community_post_marks WHERE post_id=? AND account_id=? AND kind=?")
@@ -572,6 +678,7 @@ def post_mark(post_id: str, kind: Literal["like", "bookmark"], request: Request,
 @router.delete("/posts/{post_id}/comments/{comment_id}/like")
 def comment_like(post_id: str, comment_id: str, request: Request, db: Db, account: Member):
     db.execute("BEGIN IMMEDIATE")
+    _require_post(db, post_id, account)
     comment = _require_comment(db, post_id, comment_id)
     sql = ("INSERT OR IGNORE INTO community_comment_likes(comment_id,account_id) VALUES(?,?)"
            if request.method == "PUT" else
@@ -605,7 +712,10 @@ async def edit_comment_files(post_id: str, comment_id: str, request: Request, db
 
 def _edit(post_id, payload, db, account, comment_id=None, uploads=()):
     db.execute("BEGIN IMMEDIATE")
-    entry = _require_comment(db, post_id, comment_id) if comment_id else _require_post(db, post_id)
+    post = _require_post(db, post_id, account)
+    if not comment_id:
+        _require_posting(db, account)
+    entry = _require_comment(db, post_id, comment_id) if comment_id else post
     if entry["author_account_id"] != account.account_id:
         raise HTTPException(403, "작성자만 수정할 수 있습니다.")
     stored = dict(db.execute("SELECT file_id,size FROM community_files WHERE post_id=? AND comment_id IS ?",
@@ -637,10 +747,12 @@ def _edit(post_id, payload, db, account, comment_id=None, uploads=()):
 @router.delete("/posts/{post_id}")
 def delete_post(post_id: str, db: Db, account: Member):
     db.execute("BEGIN IMMEDIATE")
-    if not _can_delete(_require_post(db, post_id), account):
+    post = _require_post(db, post_id, account)
+    if not _operator(account) and not _can_delete(post, account):
         raise HTTPException(403, "게시글을 삭제할 권한이 없습니다.")
     ids = [r[0] for r in db.execute("SELECT file_id FROM community_files WHERE post_id=?", (post_id,))]
     db.execute("DELETE FROM board.pins WHERE post_id=?", (post_id,))
+    db.execute("DELETE FROM board.hidden_posts WHERE post_id=?", (post_id,))
     db.execute("DELETE FROM community_posts WHERE post_id=?", (post_id,))
     db.commit()
     files.discard(ids)
@@ -650,6 +762,7 @@ def delete_post(post_id: str, db: Db, account: Member):
 @router.delete("/posts/{post_id}/comments/{comment_id}")
 def delete_comment(post_id: str, comment_id: str, db: Db, account: Member):
     db.execute("BEGIN IMMEDIATE")
+    _require_post(db, post_id, account)
     row = _require_comment(db, post_id, comment_id)
     if not _can_delete(row, account):
         raise HTTPException(403, "댓글을 삭제할 권한이 없습니다.")

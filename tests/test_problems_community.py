@@ -29,6 +29,7 @@ def community(monkeypatch, tmp_path):
                 "account_id": handle + "-secret-account-id",
                 "handle": None if handle == "unregistered" else handle,
                 "is_service_master": handle == "master",
+                "can_access_admin": handle == "staff",
             }},
         )
 
@@ -424,3 +425,74 @@ def test_pin_permissions_order_filters_and_removal(community):
     assert change(b, "unpin") == 200 and order() == "CAB"
     assert community.delete(POSTS+"/"+c["post_id"], headers=BOB).status_code == 200
     assert order() == "AB" and not community.get(POSTS).json()["items"][0]["can_move_up"]
+
+
+STAFF = {"Authorization": "Bearer staff"}
+RESTRICTIONS = "/api/community/posting-restrictions"
+
+
+def test_staff_only_hidden_posts_and_attachments(community):
+    import json
+
+    payload = {"category": "general", "title": "Hidden", "body": "body"}
+    post = community.post(POSTS + "/with-files", headers=ALICE, data={"payload": json.dumps(payload)},
+                          files={"files": ("answer.py", b"print(1)")}).json()
+    path = POSTS + "/" + post["post_id"]
+    url = "/api/community/files/" + post["attachments"][0]["file_id"]
+    assert community.post(path + "/comments", headers=BOB, json={"body": "answer"}).is_success
+    for headers in (ALICE, BOB):
+        assert community.put(path + "/visibility", json={"hidden": True}, headers=headers).status_code == 403
+    assert community.put(path + "/visibility", json={"hidden": True}, headers=STAFF).is_success
+    for headers in ({}, ALICE, BOB):
+        assert community.get(POSTS, headers=headers, params={"q": "Hidden"}).json()["total"] == 0
+        assert community.get(POSTS + "?scope=hidden", headers=headers).status_code == 403
+        assert community.get(path, headers=headers).status_code == 404
+        assert community.get(url, headers=headers).status_code == 404
+    assert community.get(POSTS + "?scope=mine", headers=ALICE).json()["total"] == 0
+    assert not community.get("/api/community/unseen", headers=BOB).json()["unseen"]
+    assert not community.get("/api/community/unseen").json()["post_ids"]
+    assert community.post(path + "/comments", headers=BOB, json={"body": "test"}).status_code == 404
+    assert community.delete(path, headers=ALICE).status_code == 404
+    for headers in (STAFF, MASTER):
+        item = community.get(POSTS + "?scope=hidden", headers=headers).json()["items"][0]
+        assert item["can_moderate"] and item["can_delete"] and item["hidden"]
+        assert community.get(url, headers=headers).content == b"print(1)"
+        assert community.get(path, headers=headers).json()["comments_total"] == 1
+    assert community.put(path + "/visibility", json={"hidden": False}, headers=STAFF).is_success
+    assert community.get(path).is_success and community.get(url).is_success
+    assert community.get("/api/community/unseen", headers=BOB).json()["unseen"]
+    assert community.delete(path, headers=STAFF).is_success
+    assert community.get(path, headers=STAFF).status_code == 404
+
+
+def test_posting_restrictions_survive_post_deletion_and_allow_comments(community, monkeypatch):
+    from problems_service import sso
+
+    payload = {"category": "general", "title": "Title", "body": "body"}
+    post_id = community.post(POSTS, headers=ALICE, json=payload).json()["post_id"]
+    path = POSTS + "/" + post_id
+    body = {"handle": "alice", "post_id": post_id}
+    assert community.get(RESTRICTIONS, headers=BOB).status_code == 403
+    assert community.post(RESTRICTIONS, headers=BOB, json=body).status_code == 403
+    assert community.post(RESTRICTIONS, headers=STAFF, json={**body, "handle": "bob"}).status_code == 409
+    assert community.post(RESTRICTIONS, headers=STAFF, json=body).is_success
+    assert community.get("/api/community/guide", headers=ALICE).json()["posting_restricted"]
+    assert community.post(POSTS, headers=ALICE, json=payload).status_code == 403
+    assert community.put(path, headers=ALICE, json={"title": "Edit", "body": "test"}).status_code == 403
+    assert community.post(path + "/comments", headers=ALICE, json={"body": "ok"}).is_success
+    assert community.delete(path, headers=STAFF).is_success
+    assert community.post(POSTS, headers=ALICE, json=payload).status_code == 403
+
+    def lookup(action, data):
+        assert action == "public-profiles/by-handle"
+        return {"handle": data["handle"], "account_id": data["handle"] + "-secret-account-id"}
+
+    monkeypatch.setattr(sso, "call", lookup)
+    assert community.post(RESTRICTIONS, headers=STAFF, json={"handle": "staff"}).status_code == 409
+    assert community.post(RESTRICTIONS, headers=MASTER, json={"handle": "alice"}).is_success
+    [item] = community.get(RESTRICTIONS, headers=STAFF).json()["items"]
+    assert item["handle"] == "alice" and "secret-account-id" not in str(item)
+    remove = RESTRICTIONS + "/" + item["restriction_id"]
+    assert community.delete(remove, headers=BOB).status_code == 403
+    assert community.delete(remove, headers=STAFF).is_success
+    assert community.post(POSTS, headers=ALICE, json=payload).is_success

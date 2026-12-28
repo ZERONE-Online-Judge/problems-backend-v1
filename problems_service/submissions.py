@@ -2,7 +2,7 @@ from .user_rating import account_badges, tiered, with_tier
 from . import sample_runs, solved_ac
 from .runtime_errors import public_runtime_reason
 from .judge_catalog import effective_limits
-from .operator_badges import badge
+from .operator_badges import PUBLIC_AUTHOR_SQL, SERVICE_HANDLE, badge
 from .judge_catalog import CATALOG_ID, CATALOG_DIGEST, ACTIVE_LANGUAGES, PROFILES
 from .submission_catalog import metadata as language_metadata, current as current_catalog, require_current as require_current_catalog
 import asyncio
@@ -283,7 +283,7 @@ def public_submissions(
     limit: Annotated[int, Query(ge=1, le=100)] = 30, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
 ):
     conditions,values = filter_conditions(handle=handle,language=language,language_family=language_family,status=status)
-    conditions.append("publications.status='approved'")
+    conditions.extend(("publications.status='approved'", PUBLIC_AUTHOR_SQL))
     number_filter = int(submission_id) if submission_id and len(submission_id) != 32 else submission_number
     if submission_id and len(submission_id) != 32 and submission_number is not None and number_filter != submission_number:
         raise HTTPException(422,detail="제출 번호 필터가 서로 다릅니다.")
@@ -327,7 +327,7 @@ def public_submissions(
                        AND NOT EXISTS (SELECT 1 FROM submission_batch_runs WHERE submission_id=submissions.id
                            AND (status IN ('waiting','preparing','judging') OR (status='pending' AND attempted=1))))
                )) AS pending_dispatch
-        {PUBLIC_JOIN} WHERE publications.status='approved' AND submissions.status IN {ACTIVE_SQL}
+        {PUBLIC_JOIN} WHERE publications.status='approved' AND {PUBLIC_AUTHOR_SQL} AND submissions.status IN {ACTIVE_SQL}
     """).fetchone()
 
     ahead = queue.waiting_count + counts["pending_dispatch"] if queue else 0
@@ -429,6 +429,8 @@ def problem_history(
     if scope == "mine":
         conditions.append("submissions.account_id=?")
         values.append(viewer.account_id)
+    else:
+        conditions.append(PUBLIC_AUTHOR_SQL)
     where = " WHERE " + " AND ".join(conditions)
     total = db.execute("SELECT count(*) FROM submissions"+submission_sharing.SHARING_JOIN+where,values).fetchone()[0]
     order = "sharing.submission_number DESC"
@@ -450,6 +452,8 @@ def detail(submission_id: str, db: Db, viewer: Member):
     if not row:
         raise HTTPException(404, detail="제출 내역을 찾을 수 없습니다.")
     if row["account_id"] != viewer.account_id and not submission_sharing.can_manage_sources(viewer):
+        if row["author_handle"] == SERVICE_HANDLE:
+            raise HTTPException(404, detail="제출 내역을 찾을 수 없습니다.")
         find_problem(db,row["problem_id"])
     solved = submission_sharing.personal_progress(db,[row["problem_id"]],viewer)[row["problem_id"]]["has_solved"]
     access = submission_sharing.source_access(row,viewer,solved=solved)

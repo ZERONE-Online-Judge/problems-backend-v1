@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from . import difficulty, publications, solved_ac, sso, statistics, submission_sharing, workbooks
 from .auth import ProblemsUser, optional_problems_user
 from .db import get_db
+from .operator_badges import SERVICE_HANDLE
 from .profile_stats import profile_stats
 
 
@@ -55,6 +56,8 @@ def public_profile(
     problems_only: bool = False,
 ):
     # Handles can change. Only the current owner determines whose solves to show.
+    if handle == SERVICE_HANDLE:
+        raise HTTPException(404, detail="공개 프로필을 찾을 수 없습니다.")
     account = sso.call("public-profiles/by-handle", {"handle": handle})
     if account.get("handle") != handle or not account.get("account_id") or account.get("suspended"):
         raise HTTPException(404, detail="공개 프로필을 찾을 수 없습니다.")

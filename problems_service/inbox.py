@@ -114,6 +114,7 @@ VISIBLE = """ FROM inbox_events AS e
  LEFT JOIN publications AS q ON q.id=s.problem_id
  LEFT JOIN submission_sharing AS sh ON sh.submission_id=s.id
  WHERE e.recipient=:recipient AND NOT e.deleted AND e.created_at>=:since
+ AND (e.post_id IS NULL OR e.post_id NOT IN (SELECT post_id FROM board.hidden_posts))
  AND (e.comment_id IS NULL OR c.deleted=0)
  AND (e.submission_id IS NULL OR q.status='approved')"""
 
@@ -148,6 +149,7 @@ def inbox(query: InboxRequest, request: Request, response: Response, db: Connect
         return {key: stats[key] for key in ("solved_count", "unsolved_count", "submission_count", "rank",
                 "zoj_rank", "solved_ac_rank", "verdict_counts", "streak", "today", "activity")} | partner | {"rating": {k: stats["rating"][k] for k in
                 ("score", "tier", "floor", "next_score", "next_tier", "history")}}
+    db.execute("ATTACH DATABASE ? AS board", (str(settings.data_dir / "community.sqlite3"),))
     params = {"recipient": query.account_id, "since": int(time.time())-RETENTION,
               "limit": query.limit, "offset": query.offset, "id": query.notification_id, "at": query.issued_at}
     if query.action != "list":

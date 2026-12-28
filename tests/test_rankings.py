@@ -16,8 +16,9 @@ def test_rankings_do_not_duplicate_or_leak_and_keep_search_rank(sharing):
         db.execute("UPDATE publications SET status='pending' WHERE id=3")
         insert(db, "failed", account="lost", status="wrong_answer")
     value = client.get("/api/rankings?order=solved").json()
-    assert [(p["rank"], p["solved"]) for p in value["items"]] == [(1,2),(2,1),(2,1)]
-    assert value["total"] == 3 and "account_id" not in str(value)
+    assert [(p["rank"], p["solved"]) for p in value["items"]] == [(1,2),(2,1),(2,1),(4,0)]
+    assert value["items"][-1]["handle"] == "lost"
+    assert value["total"] == 4 and "account_id" not in str(value)
     assert client.get("/api/rankings?order=zoj&offset=1&limit=1").json()["items"][0]["handle"] == "brad"
     assert client.get("/api/rankings?order=solved&q=@CARL").json()["items"][0]["rank"] == 2
     assert client.get("/api/rankings").json() == client.get("/api/rankings?order=zoj").json()
@@ -170,10 +171,10 @@ def test_monthly_uses_first_full_solve_in_kst_and_keeps_lifetime_rating(sharing,
     assert jan["has_previous_month"]
     assert not client.get(path + "&month=2023-12").json()["has_previous_month"]
     assert [(r["handle"], r["monthly_solved"], r["solved"], r["rank"]) for r in jan["items"]] == [
-        ("anna", 2, 3, 1), ("brad", 1, 1, 2)]
+        ("anna", 2, 3, 1), ("brad", 1, 1, 2), ("carl", 0, 3, 3)]
     assert jan["items"][0]["zoj_score"] == client.get("/api/rankings?q=anna").json()["items"][0]["zoj_score"]
     assert client.get(path + "&month=2024-01&q=brad").json()["items"][0]["rank"] == 2
-    assert client.get(path + "&month=2023-11").json()["total"] == 0
+    assert [r["rank"] for r in client.get(path + "&month=2023-11").json()["items"]] == [1, 1, 1]
     for bad in ("2024-04", "2023-00", "2023-13", "2023-1", "foo"):
         assert client.get(path + "&month=" + bad).status_code == 422
 
@@ -192,7 +193,7 @@ def test_school_drilldown_uses_local_solve_counts_including_zero(sharing, monkey
     assert client.get("/api/rankings?order=schools").json()["items"][0]["members"] == 2
     people = client.get("/api/rankings?order=solved&school=23").json()["items"]
     assert [(p["handle"], p["solved"]) for p in people] == [("active", 1), ("idle", 0)]
-    assert client.get("/api/rankings?order=overall&school=23").json()["total"] == 1
+    assert client.get("/api/rankings?order=overall&school=23").json()["total"] == 2
 
 
 def test_daily_and_weekly_follow_kst_midnight_and_monday(sharing, monkeypatch):
@@ -225,20 +226,20 @@ def test_daily_and_weekly_follow_kst_midnight_and_monday(sharing, monkeypatch):
         now = client.get(path).json()
         assert now[unit] == now["current_" + unit] == "2026-01-05"
         assert now["has_previous_" + unit]
-        assert [(r["handle"], r[order + "_solved"]) for r in now["items"]] == [("carl", 1)]
+        assert [(r["handle"], r[order + "_solved"]) for r in now["items"]] == [("carl", 1), ("anna", 0), ("brad", 0)]
         assert not client.get(path + "&" + unit + "=2025-12-28").json()["has_previous_" + unit]
         for bad in ("2026-01-12", "2025-02-29", "2026-01-00", "2025-1-2", "foo"):
             assert client.get(path + "&" + unit + "=" + bad).status_code == 422
 
     daily = client.get("/api/rankings?order=daily&day=2026-01-04").json()
     assert [(r["handle"], r["daily_solved"], r["rank"]) for r in daily["items"]] == [
-        ("anna", 1, 1), ("brad", 1, 1)]
-    assert client.get("/api/rankings?order=daily&day=2026-01-03").json()["total"] == 0
+        ("anna", 1, 1), ("brad", 1, 1), ("carl", 0, 3)]
+    assert client.get("/api/rankings?order=daily&day=2026-01-03").json()["total"] == 3
     week = "/api/rankings?order=weekly&week=2026-01-04"
     weekly = client.get(week).json()
     assert weekly["week"] == "2025-12-29"
     assert [(r["handle"], r["weekly_solved"], r["solved"], r["rank"]) for r in weekly["items"]] == [
-        ("brad", 2, 2, 1), ("anna", 1, 2, 2)]
+        ("brad", 2, 2, 1), ("anna", 1, 2, 2), ("carl", 0, 1, 3)]
     assert client.get(week + "&q=anna").json()["items"][0]["rank"] == 2
 
 
@@ -251,7 +252,7 @@ def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(sharing, mon
     with connect() as db:
         for pid, level in enumerate(["골드 V", "브론즈 V", "브론즈 II"], 1):
             db.execute("UPDATE publications SET document=json_set(document, '$.difficulty', ?) WHERE id=?", (level, pid))
-        for owner, ids in (("anna", [1]), ("brad", [2, 3]), ("carl", [1]), ("hidden", [1, 2, 3])):
+        for owner, ids in (("anna", [1]), ("brad", [2, 3]), ("carl", [1]), ("hidden", [1, 2, 3]), ("admin", [1, 2, 3])):
             for pid in ids:
                 insert(db, owner + str(pid), account=owner, problem=pid)
 
@@ -261,21 +262,28 @@ def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(sharing, mon
     def lookup(action, data):
         if action == "public-profiles/by-handle":
             return {"account_id": data["handle"], **public_info(data["handle"])}
+        if action == "ranking-profiles":
+            if data["after"] == "carl":
+                return {"profiles": {k: public_info(k) for k in ("idle", "never")}}
+            assert data["after"] == ""
+            return {"profiles": {k: public_info(k) for k in ("admin", "anna", "brad", "carl")}, "next": "carl"}
         assert action == "public-profiles"
         return {"profiles": {owner: public_info(owner) for owner in data["account_ids"] if owner != "hidden"}}
 
     monkeypatch.setattr(sso, "enabled", lambda: True)
     monkeypatch.setattr(sso, "call", lookup)
     partners = {owner: {"tier": "실버 I", "score": score}
-                for owner, score in (("anna", 750), ("brad", 800), ("idle", 750), ("hidden", 900))}
+                for owner, score in (("anna", 750), ("brad", 800), ("idle", 750), ("hidden", 900), ("admin", 1000))}
     monkeypatch.setattr(solved_ac, "ranking_profiles", lambda: partners)
     monkeypatch.setattr(solved_ac, "public_ratings", lambda owners: {k: partners[k] for k in owners if k in partners})
     for order, field in (("overall", "zoj_rank"), ("solved", "rank"), ("solved_ac", "solved_ac_rank")):
         rows = client.get("/api/rankings?order=" + order).json()["items"]
         places = {r["handle"]: r["rank"] for r in rows}
-        assert "hidden" not in places
+        assert "hidden" not in places and "admin" not in places
         assert [(r["handle"], r["status_message"]) for r in rows if "status_message" in r] == [("anna", "매일 한 문제")]
-        for owner in ("anna", "brad", "carl", "idle"):
+        if order != "solved_ac":
+            assert places["idle"] == places["never"] == 4
+        for owner in ("anna", "brad", "carl", "idle", "never"):
             data = client.get("/api/public/profiles/" + owner).json()
             assert data[field] == places.get(owner)
             assert data.get("status_message") == public_info(owner).get("status_message")
@@ -283,3 +291,24 @@ def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(sharing, mon
                 assert practice_records(db, owner, 24, 0)[field] == places.get(owner)
     profile = client.get("/api/public/profiles/anna").json()
     assert (profile["zoj_rank"], profile["rank"], profile["solved_ac_rank"]) == (1, 2, 2)
+
+
+def test_service_account_is_not_a_competitor_or_a_public_profile(sharing, monkeypatch):
+    client, _ = sharing
+    another_problem(2)
+    with connect() as db:
+        insert(db, "a", account="admin")
+        insert(db, "b", account="admin", problem=2)
+        insert(db, "c", account="admin2")
+    school = {"id": "11", "name": "학교", "kind": "university"}
+    monkeypatch.setattr(solved_ac, "ranking_profiles", lambda: {
+        name: {"score": score, "tier": "실버 I", "affiliations": [school]}
+        for name, score in (("admin", 999), ("admin2", 700))
+    })
+    for order in ("overall", "zoj", "daily", "weekly", "monthly", "solved", "solved_ac"):
+        page = client.get("/api/rankings", params={"order": order, "limit": 1}).json()
+        assert page["total"] == 1
+        assert [(item["handle"], item["rank"]) for item in page["items"]] == [("admin2", 1)]
+    school_row = client.get("/api/rankings?order=schools").json()["items"][0]
+    assert school_row["members"] == school_row["solved"] == 1
+    assert client.get("/api/public/profiles/admin").status_code == 404

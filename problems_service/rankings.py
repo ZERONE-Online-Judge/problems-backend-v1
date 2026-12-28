@@ -53,12 +53,11 @@ def _standings(db, order, school, period):
     scores = dict(user_rating.practice_scores(db, period=period))
     linked = solved_ac.ranking_profiles()
     # An affiliation drill-down includes linked members with zero solves as well.
-    members = order in ("solved_ac", "schools") or (order == "solved" and bool(school))
-    owners = list(linked if members else scores)
-    profiles = public_profiles(db, owners)
+    members = order in ("solved_ac", "schools") or bool(school)
+    profiles = public_profiles(db, list(linked) if members else None)
     rows, schools = [], {}
     has_previous = False
-    for owner in owners:
+    for owner in (linked if members else profiles):
         profile = profiles.get(owner, {})
         handle = profile.get("handle")
         if not handle:
@@ -72,8 +71,6 @@ def _standings(db, order, school, period):
             group["members"] += 1
             group["solved"] += score.solved
         if order == "schools" or (school and not any(item["id"] == school for item in affiliations)):
-            continue
-        if period and not score.period_solved:
             continue
         rows.append({"handle": handle, "solved": score.solved, "zoj_tier": user_rating.standing(score.rating)["tier"],
                      **({"status_message": profile["status_message"]} if profile.get("status_message") else {}),

@@ -1,5 +1,5 @@
 from .user_rating import account_badges, tiered
-from .operator_badges import marked_row
+from .operator_badges import PUBLIC_AUTHOR_SQL, marked_row
 from .temporary_workspaces import directory as temporary_directory
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -861,7 +861,7 @@ def records(
     order = ("score DESC, " if scored else "") + f"{metric} ASC NULLS LAST, created_at ASC, id ASC"
     args = (problem_id,) if language is None else (problem_id, language)
     condition = "AND language = ?" if language is not None else ""
-    author = "length(author_handle) BETWEEN 3 AND 24 AND author_handle NOT GLOB '*[^a-z0-9_.]*'"
+    author = f"{PUBLIC_AUTHOR_SQL} AND length(author_handle) BETWEEN 3 AND 24 AND author_handle NOT GLOB '*[^a-z0-9_.]*'"
     rows = db.execute(
         f"""
         WITH qualifying AS (

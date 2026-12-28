@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import difficulty, publications, solved_ac, sso, statistics, submission_sharing, workbooks
+from . import difficulty, problem_query, publications, solved_ac, sso, statistics, submission_sharing, workbooks
 from .auth import ProblemsUser, optional_problems_user
 from .db import get_db
 from .operator_badges import SERVICE_HANDLE
@@ -67,7 +67,7 @@ class PublicFilters(BaseModel):
     tag_mode: Literal["all", "any"] = "all"
     handle: str | None = Field(None, pattern=r"^[a-z0-9_.]{4,16}$")
     status: Literal["solved", "unsolved"] | None = None
-    q: str = Field("", max_length=120)
+    q: str = Field("", max_length=512)
 
 
 class RandomQuery(PublicFilters):
@@ -86,8 +86,12 @@ def public_scope(db, query, sort="number"):
         raise HTTPException(422, "풀이 여부를 지정하려면 ZOJ 아이디를 입력해 주세요.")
     account = public_account(query.handle) if query.handle else None
     where, params, tier_join, level = publications.catalog_scope(
-        db, None, "", query.q, query.include_tags, query.tag_mode, query.min_tier, query.max_tier,
+        db, None, "", "", query.include_tags, query.tag_mode, query.min_tier, query.max_tier,
         sort=sort, topic=query.topic, exclude=query.exclude_tags)
+    if query.q.strip():
+        clause, values, tier_join, level = problem_query.Expression(db, query.q, tier_join, level).compile()
+        where += clause
+        params += values
     if account:
         operator = "IN" if query.status == "solved" else "NOT IN"
         where += f""" AND p.id {operator} (

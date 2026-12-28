@@ -91,3 +91,49 @@ def test_search_uses_random_pool_before_sorting_and_paging(random_catalog):
     assert random_catalog.get(path, params={"q": "2"}).json()["total"] == 1
     assert random_catalog.get(path, params={"q": "%"}).json()["total"] == 0
     assert random_catalog.get(path, params={"sort": "unknown"}).status_code == 422
+
+
+def test_search_expression_precedence_and_catalog_filters(random_catalog):
+    with connect() as db:
+        db.executemany("UPDATE publications SET title=? WHERE id=?", [
+            ("최단 경로 그래프", 1), ("그래프 최단 경로 연습", 2), ("트리 최단 긴 경로", 3),
+            ("A+B", 4), ("최단 경로 그래프", 5)])
+        db.execute("""UPDATE publications SET document=json_set(document,'$.statement',?)
+                      WHERE id=1""", ('<!--ZOJ_META:{"hidden":"private"}-->Two words here',))
+
+    def ids(q, **filters):
+        params = dict(q=q, **filters)
+        page = random_catalog.get("/api/public/problems/search", params=params)
+        assert page.status_code == 200, page.text
+        result = {int(row["id"]) for row in page.json()["items"]}
+        params.pop("sort", None)
+        sample = random_catalog.get(PATH, params={**params, "count": 1000})
+        assert {int(row["id"]) for row in sample.json()["items"]} == result
+        return result
+
+    assert ids('"최단 경로" (그래프 OR 트리) -연습') == {1}
+    assert ids("최단   경로 -그래프") == {3}
+    assert ids('intitle:"최단 경로" OR 트리 AND 연습') == {1, 2}
+    assert ids('title:A+B | id:1..2') == {1, 2, 4}
+    assert ids('-(연습 OR 트리) -tier:미정') == {1}
+    assert ids('tag:수학 tag:"다이나믹 프로그래밍" -tag:strings') == {1}
+    assert ids('tier:실버..골드 -tag:math') == {2}
+    assert ids('tier:"실버 II"') == {3}
+    assert ids('tier:>=6 tier:<골드', sort="difficulty_asc") == {1, 3}
+    assert ids('tier:6..15', min_tier=8, max_tier=12) == {3}
+    assert ids("id:1 OR id:2", handle="current", status="solved") == {1}
+    assert ids("id:..3 -id:>=2") == {1}
+    assert ids("id:2.. -tier:골드") == {3, 4}
+    assert ids('intext:"two words"') == {1}
+    assert not ids("text:private")
+    assert not ids('"OR"')
+    assert not ids('"%"')
+
+
+@pytest.mark.parametrize("q", [
+    '"unterminated', "()", "(", "test)", "dp OR", "AND", "a AND OR b", "foo:bar", "tag:unknown",
+    "tier:36", "tier:10..1", "tier:..", "id:0", "id:>9223372036854775807", "a " * 25, "(((((((1)))))))",
+])
+def test_query_errors(random_catalog, q):
+    result = random_catalog.get(PATH, params={"q": q})
+    assert result.status_code == 422 and result.json()["detail"]["code"].startswith("query_")

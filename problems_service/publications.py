@@ -654,16 +654,21 @@ def catalog(
     min_level: Level = None, max_level: Level = None, topic: Topic = "",
     viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None,
 ):
-    where, arguments, tier_join, level = catalog_scope(
+    scope = catalog_scope(
         db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort, topic, exclude=exclude_algorithm)
+    result = catalog_page(db, scope, sort, days, limit, offset, viewer)
+    if topic:
+        result["topic_title"] = algorithm_topics.get(topic)["title"]
+    return result
+
+
+def catalog_page(db, scope, sort, days, limit, offset, viewer=None):
+    where, arguments, tier_join, level = scope
     total = db.execute("SELECT count(*) FROM publications AS p" + tier_join +
                        " WHERE p.status = 'approved'" + where, arguments).fetchone()[0]
     rows = catalog_rows(db, sort=sort, period=statistics.window(days), where=where, arguments=arguments,
                         limit=limit, offset=offset, tier_join=tier_join, level=level)
-    result = {"items": summaries(db, rows, viewer=viewer), "total": total}
-    if topic:
-        result["topic_title"] = algorithm_topics.get(topic)["title"]
-    return result
+    return {"items": summaries(db, rows, viewer=viewer), "total": total}
 
 
 # Keep the sort and page selection independent of large JSON columns.

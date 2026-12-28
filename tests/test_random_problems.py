@@ -73,3 +73,21 @@ def test_invalid_filters_and_private_accounts(random_catalog):
                    {"include_tags": "dp", "exclude_tags": "dp"}, {"status": "unsolved"},
                    {"status": "attempted", "handle": "current"}, {"tag_mode": "none"}):
         assert random_catalog.get(PATH, params=params).status_code == 422
+
+
+def test_search_uses_random_pool_before_sorting_and_paging(random_catalog):
+    path = "/api/public/problems/search"
+    params = dict(q="Example", min_tier=6, max_tier=15, include_tags="dp", exclude_tags="strings")
+    pool = random_catalog.get(PATH, params={**params, "count": 10}).json()
+    assert {p["id"] for p in pool["items"]} == {"1", "2"}
+    for offset, pid in enumerate(("2", "1")):
+        page = random_catalog.get(path, params={**params, "sort": "difficulty_desc", "limit": 1, "offset": offset})
+        assert page.headers["cache-control"] == "no-store"
+        assert page.json()["total"] == pool["total"] == 2
+        assert [p["id"] for p in page.json()["items"]] == [pid]
+    for status, pid in (("solved", "1"), ("unsolved", "2")):
+        page = random_catalog.get(path, params={**params, "handle": "current", "status": status})
+        assert [p["id"] for p in page.json()["items"]] == [pid]
+    assert random_catalog.get(path, params={"q": "2"}).json()["total"] == 1
+    assert random_catalog.get(path, params={"q": "%"}).json()["total"] == 0
+    assert random_catalog.get(path, params={"sort": "unknown"}).status_code == 422

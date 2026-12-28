@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from . import solved_ac, user_rating
+from .auth import ProblemsUser, optional_problems_user
 from .standings import overall, public_profiles
 from .db import get_db
 from .operator_badges import badge
@@ -51,7 +52,7 @@ def _period_window(unit, value):
 def _standings(db, order, school, period):
     scores = dict(user_rating.practice_scores(db, period=period))
     linked = solved_ac.ranking_profiles()
-    # A school drill-down includes linked members with zero solves as well.
+    # An affiliation drill-down includes linked members with zero solves as well.
     members = order in ("solved_ac", "schools") or (order == "solved" and bool(school))
     owners = list(linked if members else scores)
     profiles = public_profiles(db, owners)
@@ -65,12 +66,12 @@ def _standings(db, order, school, period):
         score = scores.get(owner, user_rating.PracticeScore(0, 0))
         has_previous |= score.solved_before_period
         partner = linked.get(owner, {})
-        names = partner.get("schools", {})
-        for key, name in names.items():
-            group = schools.setdefault(key, {"id": key, "name": name, "members": 0, "solved": 0})
+        affiliations = partner.get("affiliations", [])
+        for item in affiliations:
+            group = schools.setdefault(item["id"], {**item, "members": 0, "solved": 0})
             group["members"] += 1
             group["solved"] += score.solved
-        if order == "schools" or (school and school not in names):
+        if order == "schools" or (school and not any(item["id"] == school for item in affiliations)):
             continue
         if period and not score.period_solved:
             continue
@@ -78,12 +79,13 @@ def _standings(db, order, school, period):
                      **({"status_message": profile["status_message"]} if profile.get("status_message") else {}),
                      **({f"{order}_solved": score.period_solved} if period else {}),
                      "zoj_score": score.rating, "solved_ac_tier": partner.get("tier"), "solved_ac_score": partner.get("score"),
-                     "schools": sorted(names.values()), **badge(owner, handle)})
+                     "schools": [a["name"] for a in affiliations], "affiliations": affiliations, **badge(owner, handle)})
     return rows, sorted(schools.values(), key=lambda group: group["name"]), has_previous
 
 
 @router.get("/rankings")
 def rankings(db: Annotated[Connection, Depends(get_db)], response: Response,
+             viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)],
              order: Order = "overall",
              day: DateParam = None,
              week: DateParam = None,
@@ -116,8 +118,12 @@ def rankings(db: Annotated[Connection, Depends(get_db)], response: Response,
         def score(row):
             return row[metric]
     places = _places(rows, score)
+    if viewer and viewer.handle and order != "schools":
+        mine = next((row for row in rows if row["handle"] == viewer.handle), None)
+        if mine:
+            metadata["mine"] = dict(mine, rank=places[score(mine)])
     term = q.strip().casefold().lstrip("@")
     matches = [dict(row, rank=places[score(row)]) for row in rows if term in row[name].casefold()]
     matches.sort(key=lambda row: (row["rank"], row[name].casefold()))
     return {**metadata, "items": matches[offset:offset+limit], "total": len(matches),
-            "schools": [{"id": item["id"], "name": item["name"]} for item in schools] if order != "schools" else []}
+            "schools": [{k: item[k] for k in ("id", "name", "kind")} for item in schools] if order != "schools" else []}

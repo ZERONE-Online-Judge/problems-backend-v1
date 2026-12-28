@@ -48,17 +48,24 @@ class Profile(User):
     tier: int | None = Field(ge=0, le=31)
     affiliations: list | None = None
 
-    def schools(self):
-        result = {}
+    def public_affiliations(self):
+        names, kinds = {}, {}
         for item in self.affiliations or []:
-            if not isinstance(item, dict) or item.get("type") not in (
-                "university", "school", "high_school", "middle_school", "elementary_school",
-            ):
+            if not isinstance(item, dict):
                 continue
             key, name = item.get("affiliationId"), item.get("name")
-            if type(key) is int and key > 0 and isinstance(name, str) and 0 < len(name.strip()) <= 200:
-                result[str(key)] = name.strip()
-        return result
+            if type(key) is not int or key <= 0 or not isinstance(name, str) or not 0 < len(name.strip()) <= 200:
+                continue
+            category = str(item.get("type")).lower()
+            if category in ("university", "school", "college") or category.endswith("_school"):
+                kind = "school"
+            elif category in ("company", "corporation", "business"):
+                kind = "company"
+            else:
+                kind = "organization"
+            names[str(key)] = name.strip()
+            kinds[str(key)] = kind
+        return names, kinds
 
     def label(self):
         if self.tier == 31:

@@ -114,6 +114,11 @@ def initialize():
         if "schools" not in {row[1] for row in db.execute("PRAGMA table_info(links)")}:
             db.execute("ALTER TABLE links ADD COLUMN schools TEXT")
             db.execute("UPDATE links SET refresh=1,due=0 WHERE phase='active' AND retry=0")
+        if "affiliation_sync" not in {row[1] for row in db.execute("PRAGMA table_info(links)")}:
+            db.execute("ALTER TABLE links ADD COLUMN affiliation_sync INTEGER NOT NULL DEFAULT 1")
+        if "affiliation_types" not in {row[1] for row in db.execute("PRAGMA table_info(links)")}:
+            db.execute("ALTER TABLE links ADD COLUMN affiliation_types TEXT")
+            db.execute("UPDATE links SET refresh=1,due=0 WHERE phase='active' AND retry=0 AND affiliation_sync=1")
         db.execute("INSERT OR IGNORE INTO identities SELECT owner,account_key FROM links")
         if "display_name" not in {row[1] for row in db.execute("PRAGMA table_info(links)")}:
             db.execute("ALTER TABLE links ADD COLUMN display_name TEXT")
@@ -140,7 +145,7 @@ def _profiles(owners):
     try:
         with store() as db:
             rows = db.execute("""
-                SELECT owner, phase, handle, tier, score, checked,
+                SELECT owner, phase, handle, tier, score, checked, affiliation_sync, schools, affiliation_types,
                        (phase='active' AND checked>=? AND consent=?) AS visible
                 FROM links WHERE owner IN (SELECT value FROM json_each(?))
             """, (int(time.time()) - FRESH, CONSENT, json.dumps(owners)))
@@ -150,8 +155,18 @@ def _profiles(owners):
         return None
 
 
+def _affiliations(row):
+    if not row["affiliation_sync"]:
+        return []
+    # Prior to company support, every name cached in schools was a school.
+    names = json.loads(row["schools"] or "{}")
+    kinds = json.loads(row["affiliation_types"] or "{}")
+    return [{"id": key, "name": name, "kind": kinds.get(key, "school")}
+            for key, name in sorted(names.items(), key=lambda pair: (pair[1], pair[0]))]
+
+
 def _rating(row):
-    return {k: row[k] for k in ("handle", "tier", "score", "checked")}
+    return {k: row[k] for k in ("handle", "tier", "score", "checked")} | {"affiliations": _affiliations(row)}
 
 
 def public_ratings(owners):
@@ -163,8 +178,8 @@ def ranking_profiles():
         return {}
     with store() as db:
         return {row["owner"]: {"tier": row["tier"], "score": row["score"],
-                               "schools": json.loads(row["schools"] or "{}")}
-                for row in db.execute("""SELECT owner,tier,score,schools FROM links
+                               "affiliations": _affiliations(row)}
+                for row in db.execute("""SELECT owner,tier,score,affiliation_sync,schools,affiliation_types FROM links
                     WHERE phase='active' AND checked>=? AND consent=? AND tier IS NOT NULL AND score IS NOT NULL""",
                                       (int(time.time()) - FRESH, CONSENT))}
 
@@ -194,7 +209,7 @@ def require_ready():
 
 def status(owner):
     with store() as db:
-        row = db.execute("""SELECT phase, synced, retry,
+        row = db.execute("""SELECT phase, synced, retry, affiliation_sync, schools, affiliation_types,
             (SELECT count(*) FROM standings WHERE owner=links.owner AND sent>0) AS sent,
             (SELECT count(*) FROM contributions WHERE owner=links.owner) AS migrated,
             (SELECT count(*) FROM refusals WHERE owner=links.owner) AS refused FROM links WHERE owner=?""",
@@ -203,6 +218,8 @@ def status(owner):
         return {"phase": "local"}
     scope = settings.solved_problem_ids
     return {"phase": row["phase"], "synced": row["synced"], "sent": row["sent"],
+            "affiliation_sync": bool(row["affiliation_sync"]),
+            "affiliations": _affiliations(row),
             "sync_scope": "all" if scope == "all" else "pilot" if scope else "off",
             "migrated": row["migrated"], "refused": row["refused"],
             "retrying": bool(row["retry"]), **public_profile(owner)}
@@ -258,12 +275,40 @@ def start(body: Consent, viewer: Viewer):
     return {"url": provider.authorize(state, verifier), "verifier": verifier}
 
 
-def save_profile(owner, profile):
+def save_profile(owner, profile, *, enable_affiliations=False):
     with store() as db:
-        db.execute("""UPDATE links SET phase='active', handle=?, tier=?, score=?, schools=?, checked=?, retry=0
-                      WHERE owner=? AND remote_id=? AND phase!='removing'""",
-                   (profile.handle, profile.label(), profile.rating, json.dumps(profile.schools()),
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT affiliation_sync FROM links WHERE owner=? AND remote_id=? AND phase!='removing'",
+                         (owner, profile.id)).fetchone()
+        if not row:
+            return
+        sync = enable_affiliations or bool(row["affiliation_sync"])
+        names, kinds = profile.public_affiliations() if sync else (None, None)
+        db.execute("""UPDATE links SET phase='active', handle=?, tier=?, score=?, affiliation_sync=?,
+                      schools=?, affiliation_types=?, checked=?, retry=0 WHERE owner=? AND remote_id=?""",
+                   (profile.handle, profile.label(), profile.rating, sync,
+                    json.dumps(names) if names else None, json.dumps(kinds) if kinds else None,
                     int(time.time()), owner, profile.id))
+
+
+def set_affiliation_sync(owner, enabled):
+    if not isinstance(enabled, bool):
+        raise HTTPException(422, "소속 정보 설정을 확인해 주세요.")
+    with locked(owner):
+        with store() as db:
+            row = db.execute("""SELECT account_key, remote_id FROM links
+                                WHERE owner=? AND phase='active' AND consent=?""", (owner, CONSENT)).fetchone()
+            if not row:
+                raise HTTPException(409, "solved.ac 연동 상태를 확인해 주세요.")
+            if not enabled:
+                db.execute("UPDATE links SET affiliation_sync=0, schools=NULL, affiliation_types=NULL WHERE owner=?", (owner,))
+        if enabled:
+            profile = provider.verified(row["account_key"], row["remote_id"])
+            if not profile:
+                forget(owner)
+                return status(owner)
+            save_profile(owner, profile, enable_affiliations=True)
+        return status(owner)
 
 
 @router.post("/complete")
@@ -386,7 +431,7 @@ def withdraw(owner):
         db.execute("DELETE FROM grants WHERE owner=?", (owner,))
         for table in ("standings", "pending", "contributions", "contribution_checks", "refusals"):
             db.execute(f"DELETE FROM {table} WHERE owner=?", (owner,))
-        db.execute("""UPDATE links SET phase='removing', handle=NULL, schools=NULL, tier=NULL, score=NULL,
+        db.execute("""UPDATE links SET phase='removing', handle=NULL, schools=NULL, affiliation_types=NULL, tier=NULL, score=NULL,
                       checked=NULL, synced=NULL, remote_id=NULL, due=0, retry=0 WHERE owner=?""", (owner,))
 
 
@@ -470,6 +515,8 @@ def sso_operation(action, owner, data):
         viewer = ProblemsUser(account_id=owner)
         if action == "status":
             return summary(viewer)
+        if action == "affiliation-sync":
+            return set_affiliation_sync(owner, data["enabled"])
         if action == "unlink":
             return unlink(viewer)
         if action == "start":

@@ -25,6 +25,25 @@ def test_rankings_do_not_duplicate_or_leak_and_keep_search_rank(sharing):
     assert client.get("/api/rankings?order=invalid").status_code == 422
 
 
+def test_my_rank_uses_the_same_standings_before_search_and_pagination(sharing):
+    client, _ = sharing
+    another_problem(2)
+    with connect() as db:
+        for owner, ids in (("author", [1, 2]), ("reader", [1]), ("other", [1])):
+            for pid in ids:
+                insert(db, owner + str(pid), account=owner, problem=pid)
+    headers = {"Authorization": "Bearer reader"}
+    path = "/api/rankings?order=solved"
+    page = client.get(path + "&limit=1", headers=headers).json()
+    assert page["mine"]["rank"] == 2 and page["mine"]["handle"] == "reader"
+    assert page["total"] == 3 and [row["handle"] for row in page["items"]] == ["author"]
+    assert client.get(path + "&q=author", headers=headers).json()["mine"] == page["mine"]
+    assert client.get(path + "&q=reader", headers=headers).json()["items"] == [page["mine"]]
+    assert "mine" not in client.get(path).json()
+    for criteria in ("solved&school=999", "solved_ac", "schools"):
+        assert "mine" not in client.get("/api/rankings?order=" + criteria, headers=headers).json()
+
+
 def test_rankings_affiliations_and_unlink(enabled, monkeypatch):
     client, fake = enabled
     with connect() as db:
@@ -33,13 +52,45 @@ def test_rankings_affiliations_and_unlink(enabled, monkeypatch):
     profile = solved_provider.Profile(id=fake.remote_id, handle=fake.handle, rating=1234, tier=13, affiliations=[
         {"type":"university","affiliationId":12,"name":"정답대"},
         {"type":"university","affiliationId":12,"name":"정답대"},
-        {"type":"company","affiliationId":99,"name":"ignore"}])
+        {"type":"university","affiliationId":13,"name":"알고리즘대"},
+        {"type":"company","affiliationId":99,"name":" ZOJ "},
+        {"type":"company","affiliationId":False,"name":"bad id"},
+        {"type":"school","affiliationId":45,"name":"  "}])
+    expected = [
+        {"id": "99", "name": "ZOJ", "kind": "company"},
+        {"id": "13", "name": "알고리즘대", "kind": "school"},
+        {"id": "12", "name": "정답대", "kind": "school"},
+    ]
+    solved_ac.save_profile("author", profile)
+    assert solved_ac.status("author")["affiliation_sync"]
+    assert solved_ac.status("author")["affiliations"] == expected
+
+    def unexpected_fetch(*_):
+        raise AssertionError("Disabling affiliation sync should work offline")
+
+    monkeypatch.setattr(solved_provider, "verified", unexpected_fetch)
+    result = solved_ac.sso_operation("affiliation-sync", "author", {"enabled": False})
+    assert not result["affiliation_sync"] and not result["affiliations"]
+    solved_ac.save_profile("author", profile)
+    with solved_ac.store() as db:
+        assert tuple(db.execute("SELECT schools, affiliation_types FROM links WHERE owner='author'").fetchone()) == (None, None)
+    assert not solved_ac.public_profile("author")["solved_ac"]["affiliations"]
+    assert not client.get("/api/rankings?order=schools").json()["items"]
+    assert client.get("/api/rankings?order=solved_ac").json()["items"][0]["solved_ac_score"] == 1234
+    monkeypatch.setattr(solved_provider, "verified", lambda *_: profile)
+    result = solved_ac.sso_operation("affiliation-sync", "author", {"enabled": True})
+    assert result["affiliation_sync"] and result["affiliations"] == expected
     solved_ac.save_profile("author",profile)
     assert client.get("/api/rankings?order=schools").json()["items"] == [
-        {"rank":1, "members":1, "solved":1, "id":"12", "name":"정답대"}]
+        {**affiliation, "rank": 1, "members": 1, "solved": 1} for affiliation in expected]
+    assert solved_ac.public_profile("author")["solved_ac"]["affiliations"] == expected
+    assert solved_ac.account_profile("author")["solved_ac"]["affiliations"] == expected
+    assert client.get("/api/rankings?order=zoj").json()["total"] == 1
+    for affiliation in expected:
+        assert client.get("/api/rankings?order=zoj&school=" + affiliation["id"]).json()["total"] == 1
     person = client.get("/api/rankings?order=solved_ac&school=12").json()["items"][0]
     assert person["solved_ac_score"] == 1234 and person["zoj_score"] != 1234
-    assert client.get("/api/rankings?order=zoj&school=99").json()["total"] == 0
+    assert person["affiliations"] == expected
     monkeypatch.setattr(sso, "enabled", lambda: True)
     monkeypatch.setattr(sso, "call", lambda *args: {"profiles": {}})
     assert client.get("/api/rankings").json()["total"] == 0
@@ -135,8 +186,8 @@ def test_school_drilldown_uses_local_solve_counts_including_zero(sharing, monkey
     monkeypatch.setattr(sso, "call", lambda _, data: {
         "profiles": {owner: {"handle": owner} for owner in data["account_ids"]}})
     monkeypatch.setattr(solved_ac, "ranking_profiles", lambda: {
-        "idle": {"score": 2900, "tier": "루비 I", "schools": {"23": "학교"}},
-        "active": {"score": 40, "tier": "브론즈 V", "schools": {"23": "학교"}},
+        "idle": {"score": 2900, "tier": "루비 I", "affiliations": [{"id":"23", "name":"학교", "kind":"school"}]},
+        "active": {"score": 40, "tier": "브론즈 V", "affiliations": [{"id":"23", "name":"학교", "kind":"school"}]},
     })
     assert client.get("/api/rankings?order=schools").json()["items"][0]["members"] == 2
     people = client.get("/api/rankings?order=solved&school=23").json()["items"]

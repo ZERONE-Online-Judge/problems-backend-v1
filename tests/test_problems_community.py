@@ -41,6 +41,35 @@ def community(monkeypatch, tmp_path):
     return client
 
 
+def test_unseen_tracks_loaded_ids_per_account_without_requiring_a_thread_visit(community):
+    def create(title):
+        return community.post(POSTS, headers=ALICE, json={"title": title, "body": title, "category": "general"}).json()["post_id"]
+
+    def unseen(headers):
+        return community.get("/api/community/unseen", headers=headers).json()["unseen"]
+
+    def mark(*ids):
+        return community.put("/api/community/seen", headers=BOB, json={"post_ids": ids})
+
+    assert not unseen(BOB)
+    first, second = create("First"), create("Second")
+    assert unseen(BOB)
+    guest = community.get("/api/community/unseen").json()
+    assert sorted(guest["post_ids"]) == sorted([first, second])
+    assert community.put("/api/community/seen", json={"post_ids": [first]}).status_code == 401
+    loaded = community.get(POSTS, params={"q": "First"}, headers=BOB).json()["items"]
+    assert mark(loaded[0]["post_id"]).json()["unseen"]
+    assert unseen(BOB)
+    assert mark(second, second).json() == {"unseen": False}
+    assert unseen(ALICE) and not unseen(BOB)
+    latest = create("Third")
+    assert unseen(BOB)
+    assert mark(first, second).json()["unseen"]
+    assert community.delete(POSTS + "/" + latest, headers=ALICE).is_success
+    assert not unseen(BOB)
+    assert mark("invalid").status_code == 422
+
+
 def test_public_board_and_authenticated_comments_with_moderation(community):
     payload = {"category": "question", "title": "Hello", "body": "My question"}
     assert community.post(POSTS, json=payload).status_code == 401

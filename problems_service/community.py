@@ -5,7 +5,7 @@ from sqlite3 import Connection, Row
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from . import inbox
@@ -52,6 +52,11 @@ CREATE TABLE IF NOT EXISTS community_post_marks (
     PRIMARY KEY(post_id, kind, account_id)
 );
 CREATE INDEX IF NOT EXISTS community_marks_account ON community_post_marks(account_id, kind, post_id);
+CREATE TABLE IF NOT EXISTS community_seen_posts (
+    post_id TEXT NOT NULL REFERENCES community_posts(post_id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    PRIMARY KEY(post_id, account_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS community_comment_likes (
     comment_id TEXT NOT NULL REFERENCES community_comments(comment_id) ON DELETE CASCADE,
     account_id TEXT NOT NULL,
@@ -154,6 +159,40 @@ class CommentText(BaseModel):
 
 
 EntryId = Annotated[str, StringConstraints(pattern="^[0-9a-f]{32}$")]
+
+
+class SeenPosts(BaseModel):
+    post_ids: list[EntryId] = Field(min_length=1, max_length=50)
+
+
+def _has_unseen(db, account_id: str) -> bool:
+    return db.execute("""
+        SELECT 1 FROM community_posts AS p WHERE NOT EXISTS (
+            SELECT 1 FROM community_seen_posts WHERE post_id=p.post_id AND account_id=?
+        ) LIMIT 1
+    """, (account_id,)).fetchone() is not None
+
+
+@router.get("/unseen")
+def unseen_posts(db: Db, viewer: Viewer, response: Response, after: EntryId | None = None):
+    response.headers["Cache-Control"] = "private, no-store"
+    if viewer:
+        return {"unseen": _has_unseen(db, viewer.account_id)}
+    # Guests compare public IDs locally, without sending browsing history to the server.
+    ids = [r[0] for r in db.execute(
+        "SELECT post_id FROM community_posts WHERE post_id>? ORDER BY post_id LIMIT 501", (after or "",))]
+    return {"post_ids": ids[:500], "next": ids[499] if len(ids) > 500 else None}
+
+
+@router.put("/seen")
+def mark_seen(payload: SeenPosts, db: Db, viewer: Viewer):
+    if not viewer:
+        raise HTTPException(401, "로그인이 필요합니다.")
+    db.executemany("""
+        INSERT OR IGNORE INTO community_seen_posts(post_id, account_id)
+        SELECT post_id, ? FROM community_posts WHERE post_id=?
+    """, ((viewer.account_id, post_id) for post_id in set(payload.post_ids)))
+    return {"unseen": _has_unseen(db, viewer.account_id)}
 
 
 class NewComment(CommentText):

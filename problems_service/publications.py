@@ -613,10 +613,11 @@ Topic = Annotated[str, Query(max_length=64)]
 CatalogState = Literal["", "solved", "attempted", "unsolved", "unsubmitted", "marked"]
 
 
-def _catalog_scope(db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort="number", topic=""):
+def catalog_scope(db, viewer, state, q, algorithm, algorithm_match, min_level, max_level,
+                  sort="number", topic="", *, exclude=""):
     topic_tags = algorithm_topics.get(topic)["tags"] if topic else ()
     db.execute("BEGIN")
-    where, arguments = catalog_algorithms.predicate(db, algorithm, algorithm_match, topic_tags)
+    where, arguments = catalog_algorithms.predicate(db, algorithm, algorithm_match, topic_tags, exclude)
     # Leave the status index covering the unfiltered count.
     if q.strip():
         term = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
@@ -648,12 +649,13 @@ def catalog(
     algorithm: Annotated[str, Query(max_length=800)] = "", algorithm_match: Literal["all", "any"] = "all",
     limit: Annotated[int, Query(ge=1, le=1000)] = 50, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
     state: CatalogState = "",
+    exclude_algorithm: Annotated[str, Query(max_length=800)] = "",
     sort: CatalogSort = "number", days: Annotated[int, Query(ge=1, le=365)] = 30,
     min_level: Level = None, max_level: Level = None, topic: Topic = "",
     viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None,
 ):
-    where, arguments, tier_join, level = _catalog_scope(
-        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort, topic)
+    where, arguments, tier_join, level = catalog_scope(
+        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort, topic, exclude=exclude_algorithm)
     total = db.execute("SELECT count(*) FROM publications AS p" + tier_join +
                        " WHERE p.status = 'approved'" + where, arguments).fetchone()[0]
     rows = catalog_rows(db, sort=sort, period=statistics.window(days), where=where, arguments=arguments,
@@ -799,7 +801,7 @@ def random_problem(db: Db, algorithm: Annotated[str, Query(max_length=800)] = ""
                    q: Annotated[str, Query(max_length=120)] = "", state: CatalogState = "",
                    min_level: Level = None, max_level: Level = None, topic: Topic = "",
                    viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None):
-    where, params, tier_join, _ = _catalog_scope(
+    where, params, tier_join, _ = catalog_scope(
         db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, topic=topic)
     row = db.execute(
         "SELECT p.id FROM publications AS p" + tier_join +

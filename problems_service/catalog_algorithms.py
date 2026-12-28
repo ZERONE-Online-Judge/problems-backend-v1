@@ -142,18 +142,19 @@ def apply_partner_tags(value, pid):
         value["algorithms"] = display(ids)
 
 
-def predicate(db, algorithm: str, match: str, topic_tags=()):
-    if not algorithm and not topic_tags:
+def predicate(db, algorithm: str, match: str, topic_tags=(), exclude=""):
+    if not algorithm and not topic_tags and not exclude:
         return "", ()
     tags = set(algorithm.split(",")) if algorithm else set()
-    if not tags <= LABELS.keys():
+    omitted = set(exclude.split(",")) if exclude else set()
+    if not (tags | omitted) <= LABELS.keys() or tags & omitted:
         raise HTTPException(422, "알고리즘 분류를 확인해 주세요.")
 
     # One scan for both filters, even when an all-match spans the two sources.
     topic = set(topic_tags)
     found = []
     for pid, labels in approved_tags(db):
-        if topic and topic.isdisjoint(labels):
+        if not omitted.isdisjoint(labels) or (topic and topic.isdisjoint(labels)):
             continue
         if not tags or (tags.issubset(labels) if match == "all" else not tags.isdisjoint(labels)):
             found.append(pid)

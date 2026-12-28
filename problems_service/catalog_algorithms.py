@@ -117,7 +117,7 @@ def for_problem(row, document):
 
 
 def partner_tags(numbers=None):
-    return {pid: tags for pid, _, tags in solved_metadata.rows(numbers) if tags}
+    return {row.number: row.tags for row in solved_metadata.rows(numbers) if row.tags}
 
 
 def _merge(local, remote):
@@ -134,11 +134,15 @@ def _merge(local, remote):
     return tuple(ids), list(extra.values())
 
 
-def apply_partner_tags(value, pid):
-    tags = partner_tags([pid]).get(pid)
-    if tags:
+def apply_partner_metadata(value, pid):
+    rows = solved_metadata.rows([pid])
+    if not rows:
+        return
+    partner = rows[0]
+    value["solved_ac_problem_id"] = partner.remote_number
+    if partner.tags:
         local = (item["id"] for item in value.get("algorithms", ()))
-        ids, value["solved_tags"] = _merge(local, tags)
+        ids, value["solved_tags"] = _merge(local, partner.tags)
         value["algorithms"] = display(ids)
 
 

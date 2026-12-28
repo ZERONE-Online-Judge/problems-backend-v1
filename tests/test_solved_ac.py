@@ -426,11 +426,15 @@ def test_local_problem_numbers_and_solved_ac_destinations(enabled):
     another_problem(4888)
     assert finish(client).status_code == 200
     assert links.contribution_destination("author", 1)["problem_id"] is None
+    assert "solved_ac_problem_id" not in client.get("/api/problems/1").json()
     sync.sync_catalog()
     for number, remote in ((1, 320001), (4888, 324888)):
         problem = fake.problems[str(number)]
         assert (problem["problemId"], problem["number"]) == (str(number), number)
         assert links.contribution_destination("author", number)["problem_id"] == remote
+        public = client.get(f"/api/problems/{number}").json()
+        assert public["solved_ac_problem_id"] == remote
+        assert "solved_contribution" not in public
 
     # The partner can change its assignment or withdraw it through the feed.
     changed = [{"problemId": 330012, "level": 4, "tags": []}]
@@ -441,6 +445,7 @@ def test_local_problem_numbers_and_solved_ac_destinations(enabled):
             db.execute("UPDATE feed SET target=?", (seq,))
         sync.catalog.read_feed()
         assert links.contribution_destination("author", 4888)["problem_id"] == expected
+        assert client.get("/api/problems/4888").json().get("solved_ac_problem_id") == expected
 
 
 def test_contributions_only_on_partner_never_replay_legacy_votes(enabled):
@@ -784,6 +789,7 @@ def test_public_partner_levels_tags_and_unchanged_local_fallback(enabled, monkey
     assert client.get("/api/problems?algorithm=dp").json()["total"] == 0
     assert client.get("/api/problems?algorithm=cartesian_tree").json()["total"] == 1
     monkeypatch.setattr(settings, "solved_problem_ids", frozenset({"2"}))
+    assert "solved_ac_problem_id" not in client.get("/api/problems/1").json()
     assert client.get("/api/problems?max_level=5&algorithm=strings").json()["total"] == 1
     monkeypatch.setattr(settings, "solved_problem_ids", "all")
     feed(0, [])

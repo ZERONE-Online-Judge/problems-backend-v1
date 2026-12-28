@@ -51,7 +51,8 @@ def test_public_algorithm_filters_and_spoilers(monkeypatch, tmp_path):
     # The legacy release catalog and solved.ac may each supply part of an all-match.
     feed = [(1, 6, ["string", "impl", "implementation"]), (2, 0, ["string"]), (3, 6, ["impl"])]
     monkeypatch.setattr(solved_metadata, "rows", lambda numbers=None: [
-        row for row in feed if numbers is None or row[0] in numbers
+        solved_metadata.ProblemMetadata(pid, 320000 + pid, level, tags)
+        for pid, level, tags in feed if numbers is None or pid in numbers
     ])
     assert [t["id"] for t in client.get("/api/problems/1").json()["algorithms"]] == [
         "strings", "dp", "implementation"]

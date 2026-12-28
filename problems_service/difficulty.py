@@ -128,7 +128,7 @@ def apply_assignments(items, key="id"):
                 assignments = {pid: (level, provisional) for pid, level, provisional in rows}
         except HTTPException:
             logging.getLogger(__name__).exception("Tier assignments unavailable")
-    confirmed = {pid: level for pid, level, _ in solved_metadata.rows(ids) if level and 1 <= level <= 30}
+    confirmed = {row.number: row.level for row in solved_metadata.rows(ids) if row.level and 1 <= row.level <= 30}
     assignments.update((pid, (level, False)) for pid, level in confirmed.items())
     partnered = solved_metadata.available()
     for item in items:

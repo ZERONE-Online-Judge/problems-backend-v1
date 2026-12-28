@@ -571,3 +571,66 @@ def test_staff_can_restrict_reply_author_and_release_after_deletion(community):
     assert community.post(comments, headers=ALICE, json=payload).is_success
     assert community.delete(RESTRICTIONS + "/" + restriction["restriction_id"], headers=STAFF).is_success
     assert community.post(comments, headers=BOB, json=payload).is_success
+
+
+def test_member_reports_and_manual_admin_review(community, monkeypatch):
+    from pydantic import SecretStr
+    from problems_service import core_admin, sso
+
+    key = "dedicated-report-bridge-secret-fixture"
+    monkeypatch.setattr(settings, "core_admin_token", SecretStr(key))
+    monkeypatch.setattr(sso, "public_profiles", lambda ids: {"operator": {"handle": "staff"}})
+    admin = {"Authorization": "Bearer " + key, "X-Core-Admin-Actor": "operator"}
+    community.app.include_router(core_admin.router, prefix="/api")
+    queue = "/api/internal/core-admin/community-reports"
+    url = new_thread(community)
+    submit, comments = url + "/reports", url + "/comments"
+    root = community.post(comments, headers=BOB, json={"body": "first"}).json()["comment_id"]
+    target = community.post(comments, headers=ALICE, json={"body": "second", "reply_to_id": root}).json()["comment_id"]
+    reason = {"reason": "private reason"}
+    assert community.post(submit, json=reason).status_code == 401
+    assert community.post(submit, json=reason, headers=ALICE).status_code == 409
+    for bad in (" ", "x"*501):
+        assert community.post(submit, json={"reason": bad}, headers=BOB).status_code == 422
+    wrong = new_thread(community)
+    assert community.post(wrong + "/reports", json={**reason, "comment_id": target}, headers=BOB).status_code == 404
+    for _ in range(2):
+        assert community.post(submit, json=reason, headers=BOB).is_success
+        assert community.post(submit, json={**reason, "comment_id": target}, headers=BOB).is_success
+        assert community.post(submit, json={**reason, "comment_id": root}, headers=ALICE).is_success
+    assert community.get(url, headers=BOB).json()["post"]["has_reported"]
+    assert not community.get(url, headers=ALICE).json()["post"]["has_reported"]
+    assert "private reason" not in community.get(url, headers=STAFF).text
+    assert community.get(queue, headers=STAFF).status_code == 401
+    assert community.put(comments + "/" + target, headers=ALICE, json={"body": "changed"}).is_success
+    result = community.get(queue, headers=admin)
+    assert result.json()["data"]["total"] == 3
+    assert "secret-account-id" not in result.text
+    reports = {r["kind"]: r for r in result.json()["data"]["items"]}
+    assert reports["reply"]["body"] == "second"
+    assert reports["post"]["reason"] == "private reason"
+    assert len(community.get(queue + "?offset=1&limit=1", headers=admin).json()["data"]["items"]) == 1
+    post = queue + "/" + reports["post"]["report_id"]
+    dismiss = {"status": "dismissed", "note": "acceptable"}
+    assert community.post(post, headers=admin, json={**dismiss, "hide": True}).status_code == 422
+    assert community.post(post, headers=admin, json=dismiss).is_success
+    assert community.post(post, headers=admin, json={"status": "sanctioned", "hide": True}).status_code == 409
+    assert community.get(url).is_success
+    [reviewed] = community.get(queue + "?status=dismissed", headers=admin).json()["data"]["items"]
+    assert reviewed["note"] == "acceptable" and reviewed["reviewer_handle"] == "staff" and reviewed["reviewed_at"]
+    review = queue + "/" + reports["reply"]["report_id"]
+    actions = {"status": "sanctioned", "hide": True, "restrict": True}
+    assert community.post(review, headers=STAFF, json=actions).status_code == 401
+    assert community.post(review, headers={**admin, "X-Core-Admin-Actor": "alice-secret-account-id"},
+                          json=actions).status_code == 409
+    assert community.get(url).json()["post"]["comment_count"] == 2
+    assert community.post(review, headers=admin, json=actions).is_success
+    assert community.get(url).json()["post"]["comment_count"] == 1
+    assert community.post(submit, json={**reason, "comment_id": target}, headers=BOB).status_code == 404
+    assert community.post(comments, headers=ALICE, json={"body": "again"}).status_code == 403
+    assert community.post(comments, headers=BOB, json={"body": "ok"}).is_success
+    assert community.delete(comments + "/" + root, headers=STAFF).is_success
+    manual = queue + "/" + reports["comment"]["report_id"]
+    assert community.post(manual, headers=admin, json=actions).status_code == 409
+    assert community.post(manual, headers=admin, json={"status": "sanctioned", "note": "deleted manually"}).is_success
+    assert community.get(queue, headers=admin).json()["data"]["total"] == 0

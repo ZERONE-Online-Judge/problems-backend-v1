@@ -97,6 +97,17 @@ def init_board(db):
             CREATE TABLE IF NOT EXISTS board.comment_restrictions (
                 restriction_id TEXT PRIMARY KEY REFERENCES posting_restrictions(restriction_id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS board.reports (
+                report_id TEXT PRIMARY KEY NOT NULL,
+                post_id TEXT NOT NULL, comment_id TEXT NOT NULL, kind TEXT NOT NULL,
+                reporter_id TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL,
+                author_id TEXT NOT NULL, author_handle TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', reviewer_id TEXT, reviewed_at TEXT,
+                note TEXT NOT NULL DEFAULT '', did_hide INTEGER NOT NULL DEFAULT 0,
+                did_restrict INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(post_id, comment_id, reporter_id)
+            );
+            CREATE INDEX IF NOT EXISTS board.report_queue ON reports(status, created_at DESC, report_id DESC);
             CREATE TABLE IF NOT EXISTS board.agreements (
                 account_id TEXT PRIMARY KEY, version INTEGER NOT NULL, accepted_at TEXT NOT NULL
             );
@@ -308,6 +319,7 @@ def _post(row, account, attachments=()):
         **badge(row["author_account_id"], row["author_handle"]),
         "title": row["title"],
         "body": row["body"],
+        "has_reported": bool(row["has_reported"]),
         "category": row["category"],
         "question_type": (row["question_type"] or "question") if row["category"] == "question" else None,
         "problem_id": str(row["problem_id"]) if row["problem_id"] is not None else None,
@@ -338,6 +350,7 @@ def _comment(row, account, attachments=()):
         "author_handle": row["author_handle"],
         **badge(row["author_account_id"], row["author_handle"]),
         "body": row["body"],
+        "has_reported": bool(row["has_reported"]),
         "created_at": row["created_at"],
         "can_delete": not row["deleted"] and _can_delete(row, account),
         "can_edit": bool(account and account.handle and row["author_account_id"] == account.account_id),
@@ -352,11 +365,12 @@ def _post_selection(viewer):
     comments = _comments_for(viewer)
     return f"""
 SELECT posts.*, linked_problem.title AS problem_title, pin.priority,
+    EXISTS(SELECT 1 FROM board.reports WHERE post_id=posts.post_id AND comment_id='' AND reporter_id=?1) AS has_reported,
     EXISTS(SELECT 1 FROM board.hidden_posts WHERE post_id=posts.post_id) AS hidden,
     pin.priority < (SELECT MAX(priority) FROM board.pins) AS can_move_up,
     pin.priority > (SELECT MIN(priority) FROM board.pins) AS can_move_down,
     (SELECT count(*) FROM community_post_marks WHERE post_id=posts.post_id AND kind='like') AS like_count,
-    EXISTS(SELECT 1 FROM community_post_marks WHERE post_id=posts.post_id AND kind='like' AND account_id=?) AS liked,
+    EXISTS(SELECT 1 FROM community_post_marks WHERE post_id=posts.post_id AND kind='like' AND account_id=?1) AS liked,
     EXISTS(SELECT 1 FROM community_post_marks WHERE post_id=posts.post_id AND kind='bookmark' AND account_id=?) AS bookmarked,
     (SELECT count(*) FROM community_files WHERE post_id=posts.post_id AND comment_id IS NULL) AS attachment_count, (
     SELECT count(*) FROM {comments} AS comments WHERE comments.post_id = posts.post_id AND NOT comments.deleted
@@ -371,10 +385,11 @@ def _comment_selection(viewer):
     comments = _comments_for(viewer)
     return f"""
 SELECT c.*, p.author_account_id=c.author_account_id AS is_author, target.author_handle AS reply_to_handle,
+    EXISTS(SELECT 1 FROM board.reports WHERE post_id=c.post_id AND comment_id=c.comment_id AND reporter_id=?1) AS has_reported,
     EXISTS(SELECT 1 FROM board.hidden_comments WHERE comment_id=c.comment_id) AS hidden,
     (SELECT count(*) FROM {comments} WHERE root_id=c.comment_id) AS reply_count,
     (SELECT count(*) FROM community_comment_likes WHERE comment_id=c.comment_id) AS like_count,
-    EXISTS(SELECT 1 FROM community_comment_likes WHERE comment_id=c.comment_id AND account_id=?) AS liked
+    EXISTS(SELECT 1 FROM community_comment_likes WHERE comment_id=c.comment_id AND account_id=?1) AS liked
 FROM {comments} c JOIN community_posts p ON p.post_id=c.post_id
 LEFT JOIN {comments} target ON target.comment_id=c.reply_to_id
 """
@@ -583,16 +598,20 @@ def restrict_posting(payload: Restriction, db: Db, account: Operator):
         owner = profile.get("account_id")
         if not owner or profile.get("handle") != payload.handle:
             raise HTTPException(404, "사용자를 찾을 수 없습니다.")
-    if owner == account.account_id:
+    apply_restriction(db, owner, payload.handle, account.account_id, comments=bool(payload.comment_id))
+    return {"restricted": True}
+
+
+def apply_restriction(db, owner, handle, actor_id, *, comments):
+    if owner == actor_id:
         raise HTTPException(409, "본인의 글쓰기는 제한할 수 없습니다.")
     db.execute("""INSERT INTO board.posting_restrictions VALUES (?, ?, ?, ?, ?)
                   ON CONFLICT(account_id) DO NOTHING""",
-               (owner, uuid4().hex, payload.handle, account.account_id, now()))
-    if payload.comment_id:
+               (owner, uuid4().hex, handle, actor_id, now()))
+    if comments:
         # Extend an existing post-only restriction without losing its release ID.
         db.execute("""INSERT OR IGNORE INTO board.comment_restrictions(restriction_id)
                       SELECT restriction_id FROM board.posting_restrictions WHERE account_id=?""", (owner,))
-    return {"restricted": True}
 
 
 @router.delete("/posting-restrictions/{restriction_id}")
@@ -844,3 +863,29 @@ def delete_comment(post_id: str, comment_id: str, db: Db, account: Member):
     db.commit()
     files.discard(ids)
     return {"deleted": True}
+
+
+class Report(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    comment_id: EntryId | None = None
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+@router.post("/posts/{post_id}/reports")
+def report_entry(post_id: EntryId, payload: Report, db: Db, account: Member):
+    db.execute("BEGIN IMMEDIATE")
+    post = _require_post(db, post_id, account)
+    entry, kind = post, "post"
+    if payload.comment_id:
+        entry = _require_comment(db, post_id, payload.comment_id, account)
+        kind = "reply" if entry["root_id"] else "comment"
+    if entry["author_account_id"] == account.account_id:
+        raise HTTPException(409, "본인이 작성한 글은 신고할 수 없습니다.")
+    # Save the text as seen when reported. Never copy file contents or trust
+    # client-supplied ownership, and keep the first submission on retries.
+    db.execute('''INSERT INTO board.reports(report_id,post_id,comment_id,kind,reporter_id,reason,
+                  created_at,author_id,author_handle,title,body) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                  ON CONFLICT(post_id,comment_id,reporter_id) DO NOTHING''',
+               (uuid4().hex, post_id, payload.comment_id or "", kind, account.account_id,
+                payload.reason, now(), entry["author_account_id"], entry["author_handle"], post["title"], entry["body"]))
+    return {"reported": True}

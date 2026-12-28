@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import admin_history, judge_inspection, publications
+from . import admin_history, community_reports, judge_inspection, publications
 from .auth import ProblemsUser
 from .config import settings
 
@@ -33,6 +33,7 @@ router = APIRouter(
 
 router.include_router(judge_inspection.router)
 router.include_router(admin_history.router)
+router.include_router(community_reports.router)
 
 
 class JudgeActorQuery(BaseModel):

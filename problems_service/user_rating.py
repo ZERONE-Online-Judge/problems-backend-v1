@@ -83,14 +83,14 @@ def user_rating(solves):
 class PracticeScore(NamedTuple):
     solved: int
     rating: int
-    monthly_solved: int = 0
-    solved_before_month: bool = False
+    period_solved: int = 0
+    solved_before_period: bool = False
 
 
 def practice_scores(db, owners=None, *, period=None):
     """Use the profile rules for both the leaderboard and per-page badges."""
     join, level, _ = difficulty.catalog_tiers(db)
-    # Group before filtering by month. Resubmitting an old solution must
+    # Group before filtering by period. Resubmitting an old solution must
     # neither add a new solve nor displace a problem in the lifetime top 100.
     start, end = period or (None, None)
     params = {"owners": json.dumps(owners), "start": start, "end": end}
@@ -116,8 +116,8 @@ def practice_scores(db, owners=None, *, period=None):
                MIN(first_solve) < :start
         FROM ranked GROUP BY account_id
     """, params)
-    for owner, count, base, monthly, earlier in rows:
-        yield owner, PracticeScore(count, base + solve_bonus(count), monthly, bool(earlier))
+    for owner, count, base, period_count, earlier in rows:
+        yield owner, PracticeScore(count, base + solve_bonus(count), period_count, bool(earlier))
 
 
 def account_badges(account_ids):

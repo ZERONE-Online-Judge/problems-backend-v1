@@ -11,7 +11,9 @@ from .operator_badges import badge
 from .profile_stats import KST
 
 router = APIRouter()
-Order = Literal["overall", "solved", "monthly", "solved_ac", "zoj", "schools"]
+Order = Literal["overall", "solved", "daily", "weekly", "monthly", "solved_ac", "zoj", "schools"]
+DateParam = Annotated[str | None, Query(pattern=r"^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$")]
+PERIOD_UNITS = {"daily": "day", "weekly": "week", "monthly": "month"}
 
 
 def _places(rows, key):
@@ -21,12 +23,28 @@ def _places(rows, key):
     return places
 
 
-def _month_window(month, current):
-    if month > current:
-        raise HTTPException(422, "미래의 월은 조회할 수 없습니다.")
-    start = datetime.strptime(month, "%Y-%m").replace(tzinfo=KST)
-    end = (start + timedelta(days=31)).replace(day=1)
-    return start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat()
+def _period_window(unit, value):
+    """Return a half-open UTC interval and its calendar labels in Korea."""
+    fmt = "%Y-%m" if unit == "month" else "%Y-%m-%d"
+    current = datetime.now(KST).replace(hour=0, minute=0, second=0, microsecond=0)
+    if unit == "month":
+        current = current.replace(day=1)
+    elif unit == "week":
+        current -= timedelta(days=current.weekday())
+    try:
+        start = datetime.strptime(value, fmt).replace(tzinfo=KST) if value else current
+    except ValueError:
+        raise HTTPException(422, "올바른 날짜를 입력해 주세요.") from None
+    if unit == "week":
+        start -= timedelta(days=start.weekday())
+    if start > current:
+        raise HTTPException(422, "미래의 기간은 조회할 수 없습니다.")
+    if unit == "month":
+        end = (start + timedelta(days=31)).replace(day=1)
+    else:
+        end = start + timedelta(days=7 if unit == "week" else 1)
+    bounds = start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat()
+    return bounds, {unit: start.strftime(fmt), f"current_{unit}": current.strftime(fmt)}
 
 
 def _profiles(owners):
@@ -57,7 +75,7 @@ def _standings(db, order, school, period):
         if not handle:
             continue
         score = scores.get(owner, user_rating.PracticeScore(0, 0))
-        has_previous |= score.solved_before_month
+        has_previous |= score.solved_before_period
         partner = linked.get(owner, {})
         names = partner.get("schools", {})
         for key, name in names.items():
@@ -66,10 +84,10 @@ def _standings(db, order, school, period):
             group["solved"] += score.solved
         if order == "schools" or (school and school not in names):
             continue
-        if order == "monthly" and not score.monthly_solved:
+        if period and not score.period_solved:
             continue
         rows.append({"handle": handle, "solved": score.solved, "zoj_tier": user_rating.standing(score.rating)["tier"],
-                     **({"monthly_solved": score.monthly_solved} if period else {}),
+                     **({f"{order}_solved": score.period_solved} if period else {}),
                      "zoj_score": score.rating, "solved_ac_tier": partner.get("tier"), "solved_ac_score": partner.get("score"),
                      "schools": sorted(names.values()), **badge(owner, handle)})
     return rows, sorted(schools.values(), key=lambda group: group["name"]), has_previous
@@ -78,6 +96,8 @@ def _standings(db, order, school, period):
 @router.get("/rankings")
 def rankings(db: Annotated[Connection, Depends(get_db)], response: Response,
              order: Order = "overall",
+             day: DateParam = None,
+             week: DateParam = None,
              month: Annotated[str | None, Query(pattern=r"^[1-9][0-9]{3}-(0[1-9]|1[0-2])$")] = None,
              school: Annotated[str, Query(pattern=r"^[0-9]{0,20}$")] = "",
              q: Annotated[str, Query(max_length=120)] = "",
@@ -86,14 +106,12 @@ def rankings(db: Annotated[Connection, Depends(get_db)], response: Response,
     response.headers["Cache-Control"] = "private, no-store"
     period = None
     metadata = {}
-    if order == "monthly":
-        current = datetime.now(KST).strftime("%Y-%m")
-        month = month or current
-        period = _month_window(month, current)
-        metadata = {"month": month, "current_month": current}
+    unit = PERIOD_UNITS.get(order)
+    if unit:
+        period, metadata = _period_window(unit, {"day": day, "week": week, "month": month}[unit])
     rows, schools, has_previous = _standings(db, order, school, period)
-    if period:
-        metadata["has_previous_month"] = has_previous
+    if unit:
+        metadata[f"has_previous_{unit}"] = has_previous
     name = "handle"
     if order in ("overall", "zoj"):  # Maintain older links to the ZOJ tier tab.
         def score(row):
@@ -104,7 +122,7 @@ def rankings(db: Annotated[Connection, Depends(get_db)], response: Response,
     else:
         if order == "schools":
             rows, name = schools, "name"
-        metric = "monthly_solved" if order == "monthly" else "solved"
+        metric = f"{order}_solved" if period else "solved"
 
         def score(row):
             return row[metric]

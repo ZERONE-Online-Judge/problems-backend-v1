@@ -142,3 +142,50 @@ def test_school_drilldown_uses_local_solve_counts_including_zero(sharing, monkey
     people = client.get("/api/rankings?order=solved&school=23").json()["items"]
     assert [(p["handle"], p["solved"]) for p in people] == [("active", 1), ("idle", 0)]
     assert client.get("/api/rankings?order=overall&school=23").json()["total"] == 1
+
+
+def test_daily_and_weekly_follow_kst_midnight_and_monday(sharing, monkeypatch):
+    from datetime import datetime
+    from problems_service import rankings
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime.fromisoformat("2026-01-04T15:01:00+00:00").astimezone(tz)
+
+    monkeypatch.setattr(rankings, "datetime", Clock)
+    client, _ = sharing
+    another_problem(2)
+    with connect() as db:
+        def add(name, owner, pid, stamp):
+            insert(db, name, problem=pid, account=owner)
+            db.execute("UPDATE submissions SET created_at=? WHERE id=?", (stamp + "+00:00", name))
+
+        add("last", "anna", 1, "2025-12-28T14:59:59.999999")
+        add("repeat", "anna", 1, "2025-12-28T15:00:00")
+        add("monday", "brad", 1, "2025-12-28T15:00:00")
+        add("sunday", "brad", 2, "2026-01-04T14:59:59.999999")
+        add("tie", "anna", 2, "2026-01-04T14:55:00")
+        add("repeatNext", "brad", 2, "2026-01-04T15:00:00")
+        add("today", "carl", 2, "2026-01-04T15:00:00")
+
+    for order, unit in (("daily", "day"), ("weekly", "week")):
+        path = "/api/rankings?order=" + order
+        now = client.get(path).json()
+        assert now[unit] == now["current_" + unit] == "2026-01-05"
+        assert now["has_previous_" + unit]
+        assert [(r["handle"], r[order + "_solved"]) for r in now["items"]] == [("carl", 1)]
+        assert not client.get(path + "&" + unit + "=2025-12-28").json()["has_previous_" + unit]
+        for bad in ("2026-01-12", "2025-02-29", "2026-01-00", "2025-1-2", "foo"):
+            assert client.get(path + "&" + unit + "=" + bad).status_code == 422
+
+    daily = client.get("/api/rankings?order=daily&day=2026-01-04").json()
+    assert [(r["handle"], r["daily_solved"], r["rank"]) for r in daily["items"]] == [
+        ("anna", 1, 1), ("brad", 1, 1)]
+    assert client.get("/api/rankings?order=daily&day=2026-01-03").json()["total"] == 0
+    week = "/api/rankings?order=weekly&week=2026-01-04"
+    weekly = client.get(week).json()
+    assert weekly["week"] == "2025-12-29"
+    assert [(r["handle"], r["weekly_solved"], r["solved"], r["rank"]) for r in weekly["items"]] == [
+        ("brad", 2, 2, 1), ("anna", 1, 2, 2)]
+    assert client.get(week + "&q=anna").json()["items"][0]["rank"] == 2

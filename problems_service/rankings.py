@@ -58,7 +58,8 @@ def _standings(db, order, school, period):
     rows, schools = [], {}
     has_previous = False
     for owner in owners:
-        handle = profiles.get(owner, {}).get("handle")
+        profile = profiles.get(owner, {})
+        handle = profile.get("handle")
         if not handle:
             continue
         score = scores.get(owner, user_rating.PracticeScore(0, 0))
@@ -74,6 +75,7 @@ def _standings(db, order, school, period):
         if period and not score.period_solved:
             continue
         rows.append({"handle": handle, "solved": score.solved, "zoj_tier": user_rating.standing(score.rating)["tier"],
+                     **({"status_message": profile["status_message"]} if profile.get("status_message") else {}),
                      **({f"{order}_solved": score.period_solved} if period else {}),
                      "zoj_score": score.rating, "solved_ac_tier": partner.get("tier"), "solved_ac_score": partner.get("score"),
                      "schools": sorted(names.values()), **badge(owner, handle)})

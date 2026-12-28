@@ -67,6 +67,7 @@ def public_profile(
         "banner_url": account.get("banner_url"),
         "avatar_url": account.get("avatar_url"),
         "avatar_emoji": account.get("avatar_emoji"),
+        **({"status_message": account["status_message"]} if account.get("status_message") else {}),
         "service_admin": bool(account.get("service_admin")),
         **partner,
         **profile_stats(db, owner, limit, offset, unsolved_offset, problems_only, linked=bool(partner)),

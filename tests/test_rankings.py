@@ -204,11 +204,14 @@ def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(sharing, mon
             for pid in ids:
                 insert(db, owner + str(pid), account=owner, problem=pid)
 
+    def public_info(owner):
+        return {"handle": owner, **({"status_message": "매일 한 문제"} if owner == "anna" else {})}
+
     def lookup(action, data):
         if action == "public-profiles/by-handle":
-            return {"account_id": data["handle"], "handle": data["handle"]}
+            return {"account_id": data["handle"], **public_info(data["handle"])}
         assert action == "public-profiles"
-        return {"profiles": {owner: {"handle": owner} for owner in data["account_ids"] if owner != "hidden"}}
+        return {"profiles": {owner: public_info(owner) for owner in data["account_ids"] if owner != "hidden"}}
 
     monkeypatch.setattr(sso, "enabled", lambda: True)
     monkeypatch.setattr(sso, "call", lookup)
@@ -220,9 +223,11 @@ def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(sharing, mon
         rows = client.get("/api/rankings?order=" + order).json()["items"]
         places = {r["handle"]: r["rank"] for r in rows}
         assert "hidden" not in places
+        assert [(r["handle"], r["status_message"]) for r in rows if "status_message" in r] == [("anna", "매일 한 문제")]
         for owner in ("anna", "brad", "carl", "idle"):
             data = client.get("/api/public/profiles/" + owner).json()
             assert data[field] == places.get(owner)
+            assert data.get("status_message") == public_info(owner).get("status_message")
             with connect() as db:
                 assert practice_records(db, owner, 24, 0)[field] == places.get(owner)
     profile = client.get("/api/public/profiles/anna").json()

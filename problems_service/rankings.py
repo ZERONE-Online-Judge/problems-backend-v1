@@ -73,6 +73,7 @@ def _standings(db, order, school, period):
         if order == "schools" or (school and not any(item["id"] == school for item in affiliations)):
             continue
         rows.append({"handle": handle, "solved": score.solved, "zoj_tier": user_rating.standing(score.rating)["tier"],
+                     "avatar_url": profile.get("avatar_url"), "avatar_emoji": profile.get("avatar_emoji"),
                      **({"status_message": profile["status_message"]} if profile.get("status_message") else {}),
                      **({f"{order}_solved": score.period_solved} if period else {}),
                      "zoj_score": score.rating, "solved_ac_tier": partner.get("tier"), "solved_ac_score": partner.get("score"),

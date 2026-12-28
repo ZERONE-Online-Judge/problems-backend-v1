@@ -270,7 +270,8 @@ def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(sharing, mon
                 insert(db, owner + str(pid), account=owner, problem=pid)
 
     def public_info(owner):
-        return {"handle": owner, **({"status_message": "매일 한 문제"} if owner == "anna" else {})}
+        return {"handle": owner, **({"status_message": "매일 한 문제", "avatar_url": "https://sso.zoj.kr/avatar.webp",
+                                     "avatar_emoji": "🍎"} if owner == "anna" else {})}
 
     def lookup(action, data):
         if action == "public-profiles/by-handle":
@@ -294,6 +295,9 @@ def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(sharing, mon
         places = {r["handle"]: r["rank"] for r in rows}
         assert "hidden" not in places and "admin" not in places
         assert [(r["handle"], r["status_message"]) for r in rows if "status_message" in r] == [("anna", "매일 한 문제")]
+        for row in rows:
+            for key in ("avatar_url", "avatar_emoji"):
+                assert row[key] == public_info(row["handle"]).get(key)
         if order != "solved_ac":
             assert places["idle"] == places["never"] == 4
         for owner in ("anna", "brad", "carl", "idle", "never"):

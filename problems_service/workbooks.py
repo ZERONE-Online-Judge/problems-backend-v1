@@ -351,6 +351,26 @@ def overview(db: Db):
     return dict(counts)
 
 
+MINE_VISIBILITY = """author_account_id = ? AND (
+    group_id IS NULL OR EXISTS (
+        SELECT 1 FROM study_group_members WHERE group_id = workbooks.group_id AND account_id = ?
+    )
+)"""
+
+
+@router.get("/workbook-count")
+def workbook_count(db: Db, viewer: Viewer, response: Response):
+    # Match the two list scopes, counting a public workbook by its owner once.
+    where = PUBLIC_VISIBILITY
+    parameters = ()
+    if viewer and viewer.handle:
+        where = f"({PUBLIC_VISIBILITY}) OR ({MINE_VISIBILITY})"
+        parameters = (viewer.account_id, viewer.account_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    total = db.execute("SELECT count(*) FROM workbooks WHERE " + where, parameters).fetchone()[0]
+    return {"total": total}
+
+
 @router.get("/workbooks")
 def list_workbooks(
     db: Db,
@@ -368,11 +388,7 @@ def list_workbooks(
             raise HTTPException(401, detail="ZOJ에 로그인해 주세요.")
         member = require_problems_user(viewer)
         if scope == "mine":
-            where = """ WHERE author_account_id = ? AND (
-                group_id IS NULL OR EXISTS (
-                    SELECT 1 FROM study_group_members WHERE group_id = workbooks.group_id AND account_id = ?
-                )
-            )"""
+            where = " WHERE " + MINE_VISIBILITY
             parameters.extend((member.account_id, member.account_id))
         else:
             where = " WHERE " + PUBLIC_VISIBILITY + """ AND EXISTS (

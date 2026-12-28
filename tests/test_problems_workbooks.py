@@ -56,6 +56,17 @@ def payload(**overrides):
     }
 
 
+def test_workbook_count_combines_public_and_mine_once(client):
+    path = "/api/workbook-count"
+    assert client.get(path).json() == {"total": 0}
+    for headers, visibility in [(OWNER, "public"), (OWNER, "private"), (OTHER, "public")]:
+        assert client.post(WORKBOOKS, headers=headers, json=payload(visibility=visibility)).status_code == 201
+    for headers, total in [({}, 2), (UNREGISTERED, 2), (OTHER, 2), (OWNER, 3)]:
+        result = client.get(path, headers=headers)
+        assert result.json() == {"total": total}
+        assert "no-store" in result.headers["Cache-Control"]
+
+
 def test_workbook_lifecycle_and_visibility(client):
     assert client.post(WORKBOOKS, json=payload()).status_code == 401
     assert client.post(WORKBOOKS, headers=UNREGISTERED, json=payload()).status_code == 409

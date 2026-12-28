@@ -115,6 +115,9 @@ def test_private_group_members_workbooks_progress_and_board(client):
     assert client.get(path, headers=member).json()["workbook_count"] == 2
     assert client.get(WORKBOOKS).json()["total"] == 0
     assert client.get("/api/overview").json()["workbook_count"] == 0
+    assert client.get("/api/workbook-count", headers=helper).json()["total"] == 2
+    assert client.get("/api/workbook-count", headers=owner).json()["total"] == 0
+    assert client.get("/api/workbook-count").json()["total"] == 0
 
     created_at = datetime.now(timezone.utc)
     rows = [

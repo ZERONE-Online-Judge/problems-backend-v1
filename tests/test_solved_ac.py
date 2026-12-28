@@ -760,18 +760,29 @@ def test_public_partner_levels_tags_and_unchanged_local_fallback(enabled, monkey
             assert bool(item.get("difficulty_provisional")) is provisional
 
     check_tier(5, True)
-    feed(13, ["dp", "new_partner_key"])
+    feed(13, ["dp", "Dynamic-Programming", "new_partner_key", "NEW.partner-key"])
     check_tier(13, False)
     page = client.get("/api/problems?min_level=13&max_level=13&algorithm=dp").json()
     assert page["total"] == 1 and page["items"][0]["difficulty"] == "골드 III"
-    assert client.get("/api/problems?algorithm=strings").json()["total"] == 0
+    assert client.get("/api/problems?algorithm=strings").json()["total"] == 1
+    assert client.get("/api/problems?algorithm=strings,dp").json()["total"] == 1
+    assert client.get("/api/problems?algorithm=dp,math").json()["total"] == 0
+    assert client.get("/api/problems/random?topic=dp&algorithm=strings").json()["id"] == "1"
     assert client.get("/api/problems/random?max_level=5").status_code == 404
     detail = client.get("/api/problems/1").json()
     assert detail["difficulty"] == "골드 III" and not detail.get("difficulty_provisional")
-    assert detail["algorithms"][0]["id"] == "dp" and detail["solved_tags"] == ["new_partner_key"]
+    assert detail["algorithms"] == catalog_algorithms.display(["strings", "dp"])
+    assert detail["solved_tags"] == ["new_partner_key"]
     with connect() as db:
-        assert list(dict(catalog_algorithms.approved_tags(db))[1]) == ["dp"]
+        assert list(dict(catalog_algorithms.approved_tags(db))[1]) == ["strings", "dp"]
         assert profile_stats(db, "author", 20, 0, 0, by_tier=True)["problems"][0]["difficulty"] == "골드 III"
+    feed(13, ["string", "z", "impl", "구현", "cartesian_tree"])
+    assert client.get("/api/problems/1").json()["algorithms"] == [
+        {"id": "strings", "label": "문자열"}, {"id": "z_function", "label": "Z 알고리즘"},
+        {"id": "implementation", "label": "구현"}, {"id": "cartesian_tree", "label": "데카르트 트리"},
+    ]
+    assert client.get("/api/problems?algorithm=dp").json()["total"] == 0
+    assert client.get("/api/problems?algorithm=cartesian_tree").json()["total"] == 1
     monkeypatch.setattr(settings, "solved_problem_ids", frozenset({"2"}))
     assert client.get("/api/problems?max_level=5&algorithm=strings").json()["total"] == 1
     monkeypatch.setattr(settings, "solved_problem_ids", "all")
@@ -779,7 +790,7 @@ def test_public_partner_levels_tags_and_unchanged_local_fallback(enabled, monkey
     check_tier(5, True)
     detail = client.get("/api/problems/1").json()
     assert detail["difficulty"] == "브론즈 I" and detail["difficulty_provisional"]
-    assert detail["algorithms"][0]["id"] == "strings"
+    assert detail["algorithms"] == catalog_algorithms.display(["strings"])
 
 
 def test_new_approvals_and_translations_preserve_original_title(enabled):

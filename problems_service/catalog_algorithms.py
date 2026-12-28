@@ -82,12 +82,13 @@ def display(ids):
 
 
 @lru_cache(maxsize=2)
-def _load(path: Path, version: int) -> dict[str, frozenset[str]]:
+def _load(path: Path, version: int) -> dict[str, tuple[str, ...]]:
     try:
         data = json.loads(path.read_bytes())
         if isinstance(data, dict):
+            order = {key: i for i, key in enumerate(LABELS)}
             return {
-                key: frozenset(tag for tag in tags if isinstance(tag, str) and tag in LABELS)
+                key: tuple(sorted({tag for tag in tags if isinstance(tag, str) and tag in order}, key=order.get))
                 for key, tags in data.items() if isinstance(tags, list)
             }
     except (OSError, ValueError):
@@ -103,56 +104,64 @@ def _index():
         return {}
 
 
+def _local_ids(tags, origin, fallback):
+    # An approved author selection (even an empty one) replaces the legacy catalog.
+    if isinstance(tags, list):
+        return tuple(dict.fromkeys(key for key in tags if isinstance(key, str) and key in LABELS))
+    return fallback.get(origin, ())
+
+
 def for_problem(row, document):
-    if document.get("algorithm_ids"):
-        return display(document["algorithm_ids"])
-    tags = _index().get(f"{row['source_kind']}:{row['source_id']}", ())
-    return display(key for key in LABELS if key in tags)
+    origin = f"{row['source_kind']}:{row['source_id']}"
+    return display(_local_ids(document.get("algorithm_ids"), origin, _index()))
 
 
 def partner_tags(numbers=None):
     return {pid: tags for pid, _, tags in solved_metadata.rows(numbers) if tags}
 
 
+def _merge(local, remote):
+    """Preserve ZOJ order and append each distinct solved.ac classification once."""
+    ids = dict.fromkeys(local)
+    extra = {}
+    for raw in remote:
+        term = normalize(raw)
+        if term in LOOKUP:
+            ids[LOOKUP[term]] = None
+        elif term:
+            # A new, unrecognized feed key stays visible until the catalog is updated.
+            extra.setdefault(term, raw.strip())
+    return tuple(ids), list(extra.values())
+
+
 def apply_partner_tags(value, pid):
     tags = partner_tags([pid]).get(pid)
     if tags:
-        value["algorithms"] = display(canonical_ids(tags))
-        value["solved_tags"] = [tag for tag in tags if normalize(tag) not in LOOKUP]
+        local = (item["id"] for item in value.get("algorithms", ()))
+        ids, value["solved_tags"] = _merge(local, tags)
+        value["algorithms"] = display(ids)
 
 
-def predicate(algorithm: str, match: str):
-    if not algorithm:
+def predicate(db, algorithm: str, match: str, topic_tags=()):
+    if not algorithm and not topic_tags:
         return "", ()
-    tags = set(algorithm.split(","))
+    tags = set(algorithm.split(",")) if algorithm else set()
     if not tags <= LABELS.keys():
         raise HTTPException(422, "알고리즘 분류를 확인해 주세요.")
-    sources = [
-        origin for origin, labels in _index().items()
-        if (tags <= labels if match == "all" else not tags.isdisjoint(labels))
-    ]
-    # The release catalog predates author-supplied tags. An approved selection
-    # overrides that fallback, including on an updated Contest publication.
-    sql = """
-        AND CASE WHEN json_type(p.document, '$.algorithm_ids') = 'array' THEN
-          (SELECT count(*) FROM json_each(p.document, '$.algorithm_ids') tag
-            WHERE tag.value IN (SELECT value FROM json_each(?))) >= ?
-        ELSE
-          (p.source_kind || ':' || p.source_id) IN (SELECT value FROM json_each(?))
-        END"""
-    params = (json.dumps(sorted(tags)), len(tags) if match == "all" else 1, json.dumps(sources))
-    remote = partner_tags()
-    if not remote:
-        return sql, params
-    found = [pid for pid, raw in remote.items() if (
-        tags.issubset(canonical_ids(raw)) if match == "all" else not tags.isdisjoint(canonical_ids(raw)))]
-    return (f""" AND (p.id IN (SELECT value FROM json_each(?)) OR
-                   (p.id NOT IN (SELECT value FROM json_each(?)) {sql}))""",
-            (json.dumps(found), json.dumps(list(remote)), *params))
+
+    # One scan for both filters, even when an all-match spans the two sources.
+    topic = set(topic_tags)
+    found = []
+    for pid, labels in approved_tags(db):
+        if topic and topic.isdisjoint(labels):
+            continue
+        if not tags or (tags.issubset(labels) if match == "all" else not tags.isdisjoint(labels)):
+            found.append(pid)
+    return " AND p.id IN (SELECT value FROM json_each(?))", (json.dumps(found),)
 
 
 def approved_tags(db):
-    """Use the same author override (including an empty array) as predicate()."""
+    """The public catalog and topic counts use the same tags as problem details."""
     fallback = _index()
     remote = partner_tags()
     rows = db.execute("""
@@ -162,7 +171,5 @@ def approved_tags(db):
         FROM publications WHERE status='approved'
     """)
     for pid, kind, source, tags in rows:
-        labels = json.loads(tags) if tags is not None else fallback.get(f"{kind}:{source}", ())
-        if pid in remote:
-            labels = canonical_ids(remote[pid])
-        yield pid, (key for key in labels if isinstance(key, str))
+        local = _local_ids(json.loads(tags) if tags is not None else None, f"{kind}:{source}", fallback)
+        yield pid, _merge(local, remote[pid])[0] if pid in remote else local

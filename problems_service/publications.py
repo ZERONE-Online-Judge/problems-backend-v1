@@ -614,18 +614,14 @@ CatalogState = Literal["", "solved", "attempted", "unsolved", "unsubmitted", "ma
 
 
 def _catalog_scope(db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort="number", topic=""):
-    where, arguments = catalog_algorithms.predicate(algorithm, algorithm_match)
+    topic_tags = algorithm_topics.get(topic)["tags"] if topic else ()
+    db.execute("BEGIN")
+    where, arguments = catalog_algorithms.predicate(db, algorithm, algorithm_match, topic_tags)
     # Leave the status index covering the unfiltered count.
     if q.strip():
         term = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         where += " AND (p.title LIKE ? ESCAPE '\\' OR CAST(p.id AS TEXT)=?)"
         arguments += (term, q.strip())
-    if topic:
-        # A topic is a union of tags. Additional filters narrow that union.
-        clause, params = catalog_algorithms.predicate(",".join(algorithm_topics.get(topic)["tags"]), "any")
-        where += clause
-        arguments += params
-    db.execute("BEGIN")
     if state:
         clause, params = _catalog_state(db, viewer, state)
         where += clause

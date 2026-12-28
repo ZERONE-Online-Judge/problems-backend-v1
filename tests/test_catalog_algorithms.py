@@ -2,6 +2,7 @@ import json
 
 from fastapi.testclient import TestClient
 
+from problems_service import solved_metadata
 from problems_service.config import settings
 from problems_service.db import connect, init_db
 from problems_service.main import app
@@ -47,6 +48,19 @@ def test_public_algorithm_filters_and_spoilers(monkeypatch, tmp_path):
     assert client.get(base + "&state=solved").status_code == 401
     assert client.get("/api/problems?algorithm=not_a_tag").status_code == 422
     assert client.get("/api/problems/random?algorithm=dp,strings").json()["id"] == "1"
+    # The legacy release catalog and solved.ac may each supply part of an all-match.
+    feed = [(1, 6, ["string", "impl", "implementation"]), (2, 0, ["string"]), (3, 6, ["impl"])]
+    monkeypatch.setattr(solved_metadata, "rows", lambda numbers=None: [
+        row for row in feed if numbers is None or row[0] in numbers
+    ])
+    assert [t["id"] for t in client.get("/api/problems/1").json()["algorithms"]] == [
+        "strings", "dp", "implementation"]
+    assert client.get(base).json()["total"] == 2
+    assert client.get(base + "&topic=implementation").json()["total"] == 1
+    assert client.get("/api/problems?algorithm=implementation,dp&algorithm_match=any").json()["total"] == 2
+    assert client.get("/api/problems/random?algorithm=implementation,dp").json()["id"] == "1"
+    counts = {item["id"]: item["problem_count"] for item in client.get("/api/algorithm-topics").json()["items"]}
+    assert counts == {"strings": 2, "dp": 2, "implementation": 1}
     path.write_text('{"editor:one":["geometry"]}')
     assert client.get(base).json()["total"] == 0
 
@@ -60,6 +74,41 @@ def test_catalog_aliases_are_unambiguous_and_resolve_to_a_stable_id():
             assert canonical_ids([name]) == [choice["id"]]
     assert canonical_ids(["ＤＰ", "동적 계획법", "동적계획법", "Dynamic-Programming"]) == ["dp"]
     assert canonical_ids(["", {"invalid": 1}, None, "알 수 없는 분류"]) == []
+
+
+def test_solved_catalog_keys_have_a_searchable_zoj_classification():
+    from problems_service import algorithm_topics, catalog_algorithms
+
+    # Partner keys from https://solved.ac/ko/tags, including keys beginning with digits.
+    keys = """
+        math impl ds graph dp greedy string brute graph_traversal sort adhoc geom tree number_theory set
+        segtree binary_search construct arithmetic prefix_sum sim combinatorics casework bfs bitmask
+        shortest_path dfs hashset dijkstra sweep dsu backtrack tree_dp pq parametric_search parse game
+        treeset dnc prob stack two_pointer bit_dp lazyprop flow prime_test offline exp_squaring knapsack dag
+        value_compress big recursion grid_graph euclidean linalg mst toposort precompute parity hull
+        prime_sieve incl_excl bipartite_matching traceback lca sparse_table hash modinv random scc
+        floyd_warshall small_to_large line_intersect fft deque sqrt_decomp trie calculus prime_factor
+        diff_array 3d_geom heuristic window ett ternary_search suffix_array mcmf sprague_grundy cht lis
+        pythagorean centroid bitset cycle_decomp exp_linearity mitm bipartite_graph kmp hld gaussian_elim
+        s_t_mincut poly_area euler_path centroid_decomp physics flood_fill 01_bfs flt pigeonhole func_graph
+        articulation queue invariant 2sat deque_trick rerooting tsp angle_sort tree_diameter digit_dp
+        euler_phi crt genfunc linked_list harmonic pst bcc planar_graph point_in_convex max_subarr mo
+        bellman_ford dnc_opt cactus ext_euclidean sos splay_tree pbs hpi vef calipers lcs pollard_rho regex
+        slope_trick miller_rabin multi_segtree manacher aho_corasick cartesian_tree deque_dp mergesort_tree
+        mobius_inversion point_in_nonconvex sa tree_isomorphism hall lichao xor_basis conn_profile_dp
+        rabin_karp linkcut numerical_analysis stat tree_compress aliens berlekamp geom_bool offline_dyn_conn
+        z hungarian lp cdq lucas beats circulation poly_interpol dual voronoi bulldozer green
+        enclosing_circle general_matching discrete_log dual_graph matroid monotone_queue_opt pick
+        suffix_tree hyper_geom kitamasa utf8 burnside degree_seq diff_cryptanalysis dominator_tree
+        tree_decomp bidi_search discrete_sqrt dial pisano top_tree dancing_links knuth_x lgv palindrome_tree
+        rope floor_sum gradient_descent kinetic_segtree stable_marriage bayes birthday bitset_lcs delaunay
+        multipoint_eval knuth chordal_graph hirschberg directed_mst fps lte stoer_wagner hackenbush
+        majority_vote rbtree a_star discrete_kth treewidth
+    """.split()
+    assert len(set(keys)) == 230
+    for key in keys:
+        [tag] = catalog_algorithms.canonical_ids([key])
+        assert tag in algorithm_topics.BY_TAG, key
 
 
 def test_topic_totals_follow_the_catalog_with_duplicate_tags_overrides_and_private_progress(monkeypatch, tmp_path):
@@ -96,6 +145,7 @@ def test_topic_totals_follow_the_catalog_with_duplicate_tags_overrides_and_priva
                            (f'{pid}-{attempt}', pid, score, revision))
 
     client = TestClient(app)
+    assert client.get('/api/problems/4').json()['algorithms'] == []
     def topics():
         res = client.get('/api/algorithm-topics')
         assert res.status_code == 200 and 'no-store' in res.headers['cache-control']

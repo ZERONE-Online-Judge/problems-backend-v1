@@ -61,12 +61,13 @@ def public_profile(
     owner = account["account_id"]
     db.execute("BEGIN")
     response.headers["Cache-Control"] = "no-store"
+    partner = {} if problems_only else solved_ac.public_profile(owner)
     return {
         "handle": handle,
         "banner_url": account.get("banner_url"),
         "avatar_url": account.get("avatar_url"),
         "avatar_emoji": account.get("avatar_emoji"),
         "service_admin": bool(account.get("service_admin")),
-        **({} if problems_only else solved_ac.public_profile(owner)),
-        **profile_stats(db, owner, limit, offset, unsolved_offset, problems_only),
+        **partner,
+        **profile_stats(db, owner, limit, offset, unsolved_offset, problems_only, linked=bool(partner)),
     }

@@ -5,7 +5,8 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
-from . import solved_ac, sso, user_rating
+from . import solved_ac, user_rating
+from .standings import overall, public_profiles
 from .db import get_db
 from .operator_badges import badge
 from .profile_stats import KST
@@ -47,27 +48,13 @@ def _period_window(unit, value):
     return bounds, {unit: start.strftime(fmt), f"current_{unit}": current.strftime(fmt)}
 
 
-def _profiles(owners):
-    # Resolve current handles in batches. Renamed, suspended or deleted users
-    # must never be matched to a different user via a historical handle.
-    profiles = {}
-    for start in range(0, len(owners), 100):
-        profiles.update(sso.call("public-profiles", {"account_ids": owners[start:start+100]})["profiles"])
-    return profiles
-
-
 def _standings(db, order, school, period):
     scores = dict(user_rating.practice_scores(db, period=period))
     linked = solved_ac.ranking_profiles()
     # A school drill-down includes linked members with zero solves as well.
     members = order in ("solved_ac", "schools") or (order == "solved" and bool(school))
     owners = list(linked if members else scores)
-    if not sso.enabled():
-        profiles = {row[0]: {"handle": row[1]} for row in db.execute("""
-            SELECT account_id,author_handle FROM submissions WHERE author_handle IS NOT NULL
-            ORDER BY created_at,id""")}
-    else:
-        profiles = _profiles(owners)
+    profiles = public_profiles(db, owners)
     rows, schools = [], {}
     has_previous = False
     for owner in owners:
@@ -115,7 +102,7 @@ def rankings(db: Annotated[Connection, Depends(get_db)], response: Response,
     name = "handle"
     if order in ("overall", "zoj"):  # Maintain older links to the ZOJ tier tab.
         def score(row):
-            return row["zoj_score"], row["solved"]
+            return overall(row["zoj_score"], row["solved"])
     elif order == "solved_ac":
         def score(row):
             return row["solved_ac_score"]

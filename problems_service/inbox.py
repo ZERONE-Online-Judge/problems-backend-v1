@@ -121,13 +121,16 @@ VISIBLE = """ FROM inbox_events AS e
 def practice_records(db, owner, limit, offset, *, by_tier=False):
     # Only the initial request needs the aggregate statistics.
     pages_only = offset > 0 or by_tier
-    stats = profile_stats(db, owner, limit, offset, offset, problems_only=pages_only, by_tier=by_tier)
+    partner = {} if pages_only else public_profile(owner)
+    stats = profile_stats(db, owner, limit, offset, offset, problems_only=pages_only,
+                          by_tier=by_tier, linked=bool(partner))
     if pages_only:
         return stats
     records = {key: stats[key] for key in ("problems", "unsolved_problems", "solved_count", "unsolved_count",
-                                          "submission_count", "verdict_counts", "languages", "rank")}
+                                          "submission_count", "verdict_counts", "languages", "rank",
+                                          "zoj_rank", "solved_ac_rank")}
     records["rating"] = {key: stats["rating"][key] for key in ("tier", "score", "base", "bonus", "top_problems")}
-    return records | public_profile(owner)
+    return records | partner
 
 
 @router.post("/services/inbox", include_in_schema=False)
@@ -140,9 +143,10 @@ def inbox(query: InboxRequest, request: Request, response: Response, db: Connect
     if records:
         return practice_records(db, query.account_id, query.limit, query.offset, by_tier=query.action == "records-tier")
     if query.action == "stats":
-        stats = profile_stats(db, query.account_id, 1, 0, 0)
+        partner = account_profile(query.account_id)
+        stats = profile_stats(db, query.account_id, 1, 0, 0, linked=bool(partner.get("solved_ac")))
         return {key: stats[key] for key in ("solved_count", "unsolved_count", "submission_count", "rank",
-                "verdict_counts", "streak", "today", "activity")} | account_profile(query.account_id) | {"rating": {k: stats["rating"][k] for k in
+                "zoj_rank", "solved_ac_rank", "verdict_counts", "streak", "today", "activity")} | partner | {"rating": {k: stats["rating"][k] for k in
                 ("score", "tier", "floor", "next_score", "next_tier", "history")}}
     params = {"recipient": query.account_id, "since": int(time.time())-RETENTION,
               "limit": query.limit, "offset": query.offset, "id": query.notification_id, "at": query.issued_at}

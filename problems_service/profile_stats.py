@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from itertools import islice
 
 from . import difficulty, publications, statistics
+from .standings import profile_ranks
 from .submissions import LANGUAGE_FAMILIES
 from .user_rating import SOLVED, user_rating
 
@@ -17,18 +18,6 @@ ATTEMPTS = f"""
 """
 FAMILIES = json.dumps({lang: family for family, versions in LANGUAGE_FAMILIES.items() for lang in versions})
 KST = timezone(timedelta(hours=9))
-
-
-def _rank(db, solved):
-    if not solved:
-        return None
-    # Ranks are shared for ties. A single accepted problem counts once per account.
-    return db.execute(f"""
-        SELECT 1 + COUNT(*) FROM (
-            SELECT s.account_id FROM submissions s JOIN publications p ON p.id=s.problem_id
-            WHERE p.status='approved' AND (s.status='accepted' OR s.score > 0) AND ({SOLVED})
-            GROUP BY s.account_id HAVING COUNT(DISTINCT s.problem_id) > ?
-        )""", (solved,)).fetchone()[0]
 
 
 def _problem_history(db, params, join, level):
@@ -82,7 +71,7 @@ def streaks(solve_days, today):
     return {"current": current, "longest": longest}
 
 
-def profile_stats(db, owner, limit, offset, unsolved_offset, problems_only=False, *, by_tier=False):
+def profile_stats(db, owner, limit, offset, unsolved_offset, problems_only=False, *, by_tier=False, linked=False):
     params = {"owner": owner, "limit": limit, "families": FAMILIES}
     join, level, provisional = difficulty.catalog_tiers(db)
     solves, remaining = [], []
@@ -131,7 +120,7 @@ def profile_stats(db, owner, limit, offset, unsolved_offset, problems_only=False
         GROUP BY day HAVING day IS NOT NULL ORDER BY day
     """, params)
     return {
-        **pages, "rank": _rank(db, len(solves)),
+        **pages, **profile_ranks(db, owner, (join, level, provisional), linked),
         "rating": {**rating, "top_problems": [items[pid] for pid in top]},
         "submission_count": sum(verdicts.values()), "verdict_counts": verdicts,
         "languages": [dict(row) for row in languages],

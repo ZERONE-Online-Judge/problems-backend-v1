@@ -189,3 +189,41 @@ def test_daily_and_weekly_follow_kst_midnight_and_monday(sharing, monkeypatch):
     assert [(r["handle"], r["weekly_solved"], r["solved"], r["rank"]) for r in weekly["items"]] == [
         ("brad", 2, 2, 1), ("anna", 1, 2, 2)]
     assert client.get(week + "&q=anna").json()["items"][0]["rank"] == 2
+
+
+def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(sharing, monkeypatch):
+    from problems_service.inbox import practice_records
+
+    client, _ = sharing
+    another_problem(2)
+    another_problem(3)
+    with connect() as db:
+        for pid, level in enumerate(["골드 V", "브론즈 V", "브론즈 II"], 1):
+            db.execute("UPDATE publications SET document=json_set(document, '$.difficulty', ?) WHERE id=?", (level, pid))
+        for owner, ids in (("anna", [1]), ("brad", [2, 3]), ("carl", [1]), ("hidden", [1, 2, 3])):
+            for pid in ids:
+                insert(db, owner + str(pid), account=owner, problem=pid)
+
+    def lookup(action, data):
+        if action == "public-profiles/by-handle":
+            return {"account_id": data["handle"], "handle": data["handle"]}
+        assert action == "public-profiles"
+        return {"profiles": {owner: {"handle": owner} for owner in data["account_ids"] if owner != "hidden"}}
+
+    monkeypatch.setattr(sso, "enabled", lambda: True)
+    monkeypatch.setattr(sso, "call", lookup)
+    partners = {owner: {"tier": "실버 I", "score": score}
+                for owner, score in (("anna", 750), ("brad", 800), ("idle", 750), ("hidden", 900))}
+    monkeypatch.setattr(solved_ac, "ranking_profiles", lambda: partners)
+    monkeypatch.setattr(solved_ac, "public_ratings", lambda owners: {k: partners[k] for k in owners if k in partners})
+    for order, field in (("overall", "zoj_rank"), ("solved", "rank"), ("solved_ac", "solved_ac_rank")):
+        rows = client.get("/api/rankings?order=" + order).json()["items"]
+        places = {r["handle"]: r["rank"] for r in rows}
+        assert "hidden" not in places
+        for owner in ("anna", "brad", "carl", "idle"):
+            data = client.get("/api/public/profiles/" + owner).json()
+            assert data[field] == places.get(owner)
+            with connect() as db:
+                assert practice_records(db, owner, 24, 0)[field] == places.get(owner)
+    profile = client.get("/api/public/profiles/anna").json()
+    assert (profile["zoj_rank"], profile["rank"], profile["solved_ac_rank"]) == (1, 2, 2)

@@ -8,7 +8,7 @@ from heapq import heappush, heappushpop
 from math import floor
 from typing import NamedTuple
 
-from . import difficulty, solved_ac, statistics
+from . import difficulty, statistics
 from .db import connect
 from .difficulty import grade
 
@@ -87,9 +87,9 @@ class PracticeScore(NamedTuple):
     solved_before_period: bool = False
 
 
-def practice_scores(db, owners=None, *, period=None):
+def practice_scores(db, owners=None, *, period=None, catalog=None):
     """Use the profile rules for both the leaderboard and per-page badges."""
-    join, level, _ = difficulty.catalog_tiers(db)
+    join, level, _ = catalog or difficulty.catalog_tiers(db)
     # Group before filtering by period. Resubmitting an old solution must
     # neither add a new solve nor displace a problem in the lifetime top 100.
     start, end = period or (None, None)
@@ -132,10 +132,7 @@ def account_badges(account_ids):
             tiers = dict.fromkeys(owners, standing(0)["tier"])
             for owner, score in practice_scores(db, owners):
                 tiers[owner] = standing(score.rating)["tier"]
-            badges = {owner: {"user_tier": tier} for owner, tier in tiers.items()}
-            for owner, rating in solved_ac.public_ratings(owners).items():
-                badges[owner] = {"user_tier": rating["tier"], "user_tier_source": "solved.ac"}
-            return badges
+            return {owner: {"user_tier": tier} for owner, tier in tiers.items()}
     except sqlite3.Error:
         # A transient failure in the tier store should not block a submission.
         logging.getLogger(__name__).exception("User tiers unavailable")

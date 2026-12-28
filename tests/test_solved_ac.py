@@ -146,7 +146,7 @@ def test_historical_best_new_result_rejudge_retry_and_unpublish(enabled):
     assert "NEVER EXPORTED" not in str((fake.catalogs, fake.batches))
 
 
-def test_profile_and_badges_revert_before_detach_and_keep_local_data(enabled, monkeypatch):
+def test_linking_preserves_local_badges_and_removes_partner_rank_on_detach(enabled, monkeypatch):
     client, fake = enabled
     monkeypatch.setattr(sso, "call", lambda a, b: {"account_id": "author", "handle": "author"})
     with connect() as db:
@@ -158,7 +158,9 @@ def test_profile_and_badges_revert_before_detach_and_keep_local_data(enabled, mo
     sync.reconcile("author")
     profile = client.get("/api/public/profiles/author").json()
     assert profile["rating"] == before["rating"] and profile["solved_ac"]["score"] == 1145
-    assert account_tiers(["reader", "author"]) == dict(local, author="골드 III")
+    assert account_tiers(["reader", "author"]) == local
+    assert profile["zoj_rank"] == before["zoj_rank"] == 1
+    assert profile["solved_ac_rank"] == 1 and before["solved_ac_rank"] is None
     assert client.delete("/api/solved-ac", headers=headers("author")).json()["phase"] == "removing"
     assert client.get("/api/public/profiles/author").json() == before
     assert account_tiers(["reader", "author"]) == local
@@ -170,7 +172,7 @@ def test_profile_and_badges_revert_before_detach_and_keep_local_data(enabled, mo
     assert links.status("author") == {"phase": "local"} and not fake.keys
 
 
-def test_duplicate_identity_keeps_first_account_and_tier_source(enabled):
+def test_duplicate_identity_keeps_first_account_and_local_tier(enabled):
     from problems_service.user_rating import account_badges
 
     client, fake = enabled
@@ -184,7 +186,8 @@ def test_duplicate_identity_keeps_first_account_and_tier_source(enabled):
     assert links.status("author") == first
     assert links.login_owner(fake.remote_id) == "author"
     badges = account_badges(["reader", "author"])
-    assert badges["author"] == {"user_tier": "골드 III", "user_tier_source": "solved.ac"}
+    assert badges["author"] == {"user_tier": "미배정"}
+    assert links.public_profile("author")["solved_ac"]["tier"] == "골드 III"
     assert badges["reader"] == {"user_tier": "미배정"}
 
 
@@ -398,7 +401,8 @@ def test_private_practice_summary_tracks_link_and_hides_stale_details(enabled, m
     assert active["solved_phase"] == "active"
     assert active["solved_ac"]["handle"] == "linked_user"
     assert active["solved_ac"]["tier"] == "골드 III"
-    assert records() == {**local, "solved_ac": active["solved_ac"]}
+    assert active["solved_ac_rank"] == 1 and active["zoj_rank"] is None
+    assert records() == {**local, "solved_ac": active["solved_ac"], "solved_ac_rank": 1}
     assert "solved_ac" not in records("reader")
     assert "solved_ac" not in records(offset=24)
     assert "solved_phase" not in links.public_profile("author")

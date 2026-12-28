@@ -355,6 +355,8 @@ def test_board_fetches_current_public_avatars_once_per_page(community, monkeypat
     root = community.post(comments, headers=BOB, json={"body": "Hi"}).json()["comment_id"]
     community.post(comments, headers=BOB, json={"body": "Again"})
     community.post(comments, headers=ALICE, json={"body": "Ok", "reply_to_id": root})
+    community.post(POSTS, json={"category": "general", "title": "Next", "body": "Hi"}, headers=BOB)
+    community.post(POSTS, json={"category": "general", "title": "Another", "body": "Hi"}, headers=ALICE)
     calls = []
     alice, bob = "alice-secret-account-id", "bob-secret-account-id"
     profiles = {alice: {"handle": "alice", "avatar_emoji": "🐧", "email": "private"},
@@ -376,14 +378,23 @@ def test_board_fetches_current_public_avatars_once_per_page(community, monkeypat
     assert "secret-account-id" not in response.text and "private" not in response.text
     assert response.json()["post"]["avatar_emoji"] == "🐧"
     assert [c["avatar_url"] for c in response.json()["comments"]] == ["photo.webp"] * 2
+    calls.clear()
+    listing = community.get(POSTS)
+    assert calls == [[alice, bob]]
+    assert "secret-account-id" not in listing.text and "private" not in listing.text
+    items = listing.json()["items"]
+    assert [item["avatar_url"] for item in items if item["author_handle"] == "bob"] == ["photo.webp"]
+    assert [item["avatar_emoji"] for item in items if item["author_handle"] == "alice"] == ["🐧", "🐧"]
     profiles[alice]["avatar_emoji"] = "🚀"
     replies = comments + "/" + root + "/replies"
     assert community.get(replies).json()["items"][0]["avatar_emoji"] == "🚀"
     assert calls[-1] == [alice]
     profiles[bob]["handle"] = "new_handle"
     assert "avatar_url" not in community.get(url).json()["comments"][0]
+    assert "avatar_url" not in community.get(POSTS).text
     profiles.clear()
     assert "avatar_emoji" not in community.get(url).json()["post"]
+    assert "avatar_emoji" not in community.get(POSTS).json()["items"][0]
 
 
 def test_guide_is_required_only_for_writing_and_is_per_account(community):

@@ -459,9 +459,11 @@ def list_posts(
     rows = db.execute(
         _post_selection(viewer) + where + " ORDER BY pin.priority DESC, posts.created_at DESC, posts.post_id DESC LIMIT ? OFFSET ?",
         (_viewer(viewer), _viewer(viewer), *parameters, limit, offset),
-    )
+    ).fetchall()
+    items = tiered(rows, lambda row: _post(row, viewer))
+    _add_avatars(rows, items)
     return {
-        "items": tiered(rows, lambda row: _post(row, viewer)),
+        "items": items,
         "total": total,
         "next_offset": offset + limit if offset + limit < total else None,
     }

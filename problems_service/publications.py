@@ -646,7 +646,7 @@ def _catalog_scope(db, viewer, state, q, algorithm, algorithm_match, min_level, 
 def catalog(
     db: Db, q: Annotated[str, Query(max_length=120)] = "",
     algorithm: Annotated[str, Query(max_length=800)] = "", algorithm_match: Literal["all", "any"] = "all",
-    limit: Annotated[int, Query(ge=1, le=100)] = 50, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 50, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
     state: CatalogState = "",
     sort: CatalogSort = "number", days: Annotated[int, Query(ge=1, le=365)] = 30,
     min_level: Level = None, max_level: Level = None, topic: Topic = "",

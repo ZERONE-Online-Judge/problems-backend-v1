@@ -50,7 +50,7 @@ def public_profile(
     handle: Annotated[str, Path(pattern=r"^[a-z0-9_.]{4,16}$")],
     db: Annotated[Connection, Depends(get_db)],
     response: Response,
-    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 20,
     offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
     unsolved_offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
     problems_only: bool = False,

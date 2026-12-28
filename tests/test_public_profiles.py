@@ -60,7 +60,10 @@ def test_profile_counts_distinct_public_solves_and_ties(sharing, monkeypatch):
     assert profile("previous").json()["problems"]==[]
     assert profile("blocked").status_code==404
     assert profile("someone@example.com").status_code==422
-    assert profile(limit=101).status_code==422
+    assert profile(limit=1000, problems_only=True).status_code == 200
+    assert profile(limit=1001).status_code == 422
+    assert browser.get("/api/problems?limit=1000").status_code == 200
+    assert browser.get("/api/problems?limit=1001").status_code == 422
 
 
 def test_shortest_accepted_before_pagination_and_byte_tiebreak(sharing):

@@ -92,7 +92,7 @@ def rankings(db: Annotated[Connection, Depends(get_db)], response: Response,
              q: Annotated[str, Query(max_length=120)] = "",
              exact: bool = False,
              offset: Annotated[int, Query(ge=0, le=2**31-1)] = 0,
-             limit: Annotated[int, Query(ge=1, le=100)] = 30):
+             limit: Annotated[int, Query(ge=1, le=100)] = 50):
     response.headers["Cache-Control"] = "private, no-store"
     period = None
     metadata = {}

@@ -26,6 +26,19 @@ def test_rankings_do_not_duplicate_or_leak_and_keep_search_rank(sharing):
     assert client.get("/api/rankings?order=invalid").status_code == 422
 
 
+def test_rankings_default_to_fifty_rows_and_keep_ties_across_pages(sharing):
+    client, _ = sharing
+    handles = [f"player{i:02}" for i in range(51)]
+    with connect() as db:
+        for handle in handles:
+            insert(db, handle, account=handle)
+    first = client.get("/api/rankings").json()
+    second = client.get("/api/rankings?offset=50").json()
+    assert first["total"] == second["total"] == 51
+    assert [row["handle"] for row in first["items"]] == handles[:50]
+    assert [(row["handle"], row["rank"]) for row in second["items"]] == [(handles[50], 1)]
+
+
 def test_exact_search_preserves_rank_among_similar_handles(sharing):
     client, _ = sharing
     with connect() as db:

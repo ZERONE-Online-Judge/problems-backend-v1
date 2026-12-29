@@ -184,7 +184,7 @@ def _catalog_settings(store, account_id):
 def get_catalog_settings(member: Member) -> CatalogSettings:
     with _workspace() as store:
         row = _catalog_settings(store, member.account_id)
-        return CatalogSettings(**row) if row else CatalogSettings(revision=0, page_size=20)
+        return CatalogSettings(**row) if row else CatalogSettings(revision=0, page_size=50)
 
 
 @router.put("/me/catalog-settings")

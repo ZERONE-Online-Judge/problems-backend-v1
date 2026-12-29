@@ -101,7 +101,7 @@ def test_practice_preferences_private_and_versioned(clients):
 
 def test_catalog_size_is_private_and_independent_of_editor_settings(clients):
     pc, phone, other = clients
-    defaults = {"revision": 0, "page_size": 20}
+    defaults = {"revision": 0, "page_size": 50}
     assert pc.get(CATALOG).json() == defaults
     original = pc.get(PREFS).json()
     for rev, size in enumerate((10, 30, 50, 100, 20)):

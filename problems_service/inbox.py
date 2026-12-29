@@ -95,7 +95,7 @@ def project(row):
             label = f"{score}점"
         title = ("재채점 결과" if kind == "rejudging" else "채점 결과") + f" ({label})"
         body = f'{row["problem_id"]:05d} {row["problem_title"]}'
-        href = "/problems/status?submission_id=" + quote(str(row["submission_number"] or row["submission_id"]), safe="")
+        href = f'/problems/{row["problem_id"]}?view=mine'
     else:
         title = {"comment": "내 글에 새 댓글이 달렸습니다", "reply": "내 댓글에 답글이 달렸습니다"}.get(kind)
         if kind == "likes":
@@ -113,7 +113,6 @@ VISIBLE = f""" FROM inbox_events AS e
  LEFT JOIN {PUBLIC_COMMENTS} AS c ON c.comment_id=e.comment_id
  LEFT JOIN submissions AS s ON s.id=e.submission_id AND s.account_id=e.recipient
  LEFT JOIN publications AS q ON q.id=s.problem_id
- LEFT JOIN submission_sharing AS sh ON sh.submission_id=s.id
  WHERE e.recipient=:recipient AND NOT e.deleted AND e.created_at>=:since
  AND (e.post_id IS NULL OR e.post_id NOT IN (SELECT post_id FROM board.hidden_posts))
  AND (e.comment_id IS NULL OR c.deleted=0)
@@ -163,7 +162,6 @@ def inbox(query: InboxRequest, request: Request, response: Response, db: Connect
             raise HTTPException(404)
         return {"updated_count": count}
     total, unread = db.execute("SELECT COUNT(*), COUNT(*) FILTER (WHERE NOT e.is_read)" + VISIBLE, params).fetchone()
-    rows = db.execute("""SELECT e.*,p.title,s.status,s.score,s.problem_id,q.title AS problem_title,
-                         sh.submission_number""" + VISIBLE +
+    rows = db.execute("SELECT e.*,p.title,s.status,s.score,s.problem_id,q.title AS problem_title" + VISIBLE +
                       " ORDER BY e.created_at DESC,e.id DESC LIMIT :limit OFFSET :offset", params)
     return {"items": [project(row) for row in rows], "total_count": total, "unread_count": unread}

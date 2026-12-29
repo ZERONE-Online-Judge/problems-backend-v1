@@ -16,7 +16,8 @@ def call(client, user="author", action="list", key="", audience="problems", offs
 
 def test_practice_notices_and_account_stats(sharing, monkeypatch):
     client, _ = sharing
-    entry = create(client)
+    another_problem(4984)
+    entry = create(client, problem_id=4984)
     monkeypatch.setattr(settings, "sso_client_secret", SecretStr("p"*40))
     assert call(client, audience="contest").status_code == 401
     assert call(client).json()["items"] == []
@@ -25,7 +26,8 @@ def test_practice_notices_and_account_stats(sharing, monkeypatch):
     result = call(client)
     assert result.json()["total_count"] == 1 and "private-source-marker" not in result.text
     item = result.json()["items"][0]
-    assert "정답" in item["title"] and "/problems/status?submission_id=" in item["href"]
+    assert "정답" in item["title"]
+    assert item["href"] == "/problems/4984?view=mine"
     assert call(client, "reader", "read", item["id"]).status_code == 404
     assert call(client, action="read-all").json()["updated_count"] == 1
     assert call(client).json()["unread_count"] == 0
@@ -48,6 +50,7 @@ def test_practice_notices_and_account_stats(sharing, monkeypatch):
     assert not detail["problems"] and len(detail["unsolved_problems"]) == 1
     updated = call(client).json()
     assert updated["unread_count"] == 1 and updated["items"][0]["title"] == "재채점 결과 (52점)"
+    assert updated["items"][0]["href"] == item["href"]
 
 
 def test_records_tier_order_across_pages(sharing, monkeypatch):

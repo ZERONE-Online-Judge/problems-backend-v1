@@ -2,6 +2,7 @@
 from sqlite3 import Connection
 import time
 from urllib.parse import quote
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
@@ -38,6 +39,11 @@ CREATE INDEX IF NOT EXISTS inbox_post ON inbox_events(post_id);
 CREATE INDEX IF NOT EXISTS inbox_comment ON inbox_events(comment_id);
 CREATE INDEX IF NOT EXISTS inbox_submission ON inbox_events(submission_id);
 CREATE INDEX IF NOT EXISTS inbox_expiry ON inbox_events(created_at) WHERE milestone IS NULL;
+CREATE TABLE IF NOT EXISTS inbox_moderation (
+    event_id TEXT PRIMARY KEY REFERENCES inbox_events(id) ON DELETE CASCADE,
+    subject TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
 CREATE TRIGGER IF NOT EXISTS inbox_submission_final AFTER UPDATE OF status,score ON submissions
 WHEN NEW.status IN ('accepted','wrong_answer','compile_error','runtime_error','time_limit_exceeded',
                    'memory_limit_exceeded','output_limit_exceeded','system_error')
@@ -86,9 +92,31 @@ def like_added(db, row, actor):
                (author, post_id, comment_id, f"likes:{post_id}:{comment_id or ''}", count))
 
 
+def moderation_notice(db, entry, action, reason):
+    # A notice belongs to the author even after the thread is hidden or removed.
+    # Linking the event to the post/comment would filter it out or cascade-delete it.
+    if "comment_id" in entry.keys():
+        target = "reply" if entry["root_id"] else "comment"
+        text = " ".join(entry["body"].split())
+        subject = text[:80] + ("…" if len(text) > 80 else "")
+    else:
+        target, subject = "post", entry["title"]
+    event = uuid4().hex
+    db.execute("INSERT INTO inbox_events(id,recipient,kind,event_key) VALUES(?,?,?,?)",
+               (event, entry["author_account_id"], target + "_" + action, "moderation:" + event))
+    db.execute("INSERT INTO inbox_moderation(event_id,subject,reason) VALUES(?,?,?)", (event, subject, reason))
+
+
 def project(row):
     kind = row["kind"]
-    if row["submission_id"]:
+    if row["reason"] is not None:
+        target, action = kind.split("_")
+        noun = {"post": "게시글을", "comment": "댓글을", "reply": "답글을"}[target]
+        verb = {"hidden": "비공개로 전환했습니다", "deleted": "삭제했습니다"}[action]
+        title = f"관리자가 내 {noun} {verb}"
+        body = row["subject"]
+        href = "/problems/community"
+    elif row["submission_id"]:
         label = VERDICTS.get(row["status"], "채점 중")
         score = row["score"]
         if score is not None and row["status"] not in {"compile_error", "system_error"}:
@@ -104,11 +132,13 @@ def project(row):
         body = row["title"]
         href = "/problems/community/" + quote(row["post_id"], safe="")
     return {"id": row["id"], "type": kind, "title": title, "body": body, "href": href,
+            **({"reason": row["reason"]} if row["reason"] is not None else {}),
             "created_at": row["created_at"] * 1000, "read": bool(row["is_read"]),
             "dismissed": bool(row["dismissed"])}
 
 
 VISIBLE = f""" FROM inbox_events AS e
+ LEFT JOIN inbox_moderation AS m ON m.event_id=e.id
  LEFT JOIN community_posts AS p ON p.post_id=e.post_id
  LEFT JOIN {PUBLIC_COMMENTS} AS c ON c.comment_id=e.comment_id
  LEFT JOIN submissions AS s ON s.id=e.submission_id AND s.account_id=e.recipient
@@ -162,6 +192,6 @@ def inbox(query: InboxRequest, request: Request, response: Response, db: Connect
             raise HTTPException(404)
         return {"updated_count": count}
     total, unread = db.execute("SELECT COUNT(*), COUNT(*) FILTER (WHERE NOT e.is_read)" + VISIBLE, params).fetchone()
-    rows = db.execute("SELECT e.*,p.title,s.status,s.score,s.problem_id,q.title AS problem_title" + VISIBLE +
+    rows = db.execute("SELECT e.*,m.subject,m.reason,p.title,s.status,s.score,s.problem_id,q.title AS problem_title" + VISIBLE +
                       " ORDER BY e.created_at DESC,e.id DESC LIMIT :limit OFFSET :offset", params)
     return {"items": [project(row) for row in rows], "total_count": total, "unread_count": unread}

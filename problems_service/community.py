@@ -538,17 +538,50 @@ def change_pin(post_id: str, payload: PinAction, db: Db, account: Member):
     return {"pinned": _require_post(db, post_id, account)["priority"] is not None}
 
 
-class Visibility(BaseModel):
+REASON_TEMPLATES = {
+    "광고·홍보": "커뮤니티 주제와 관련 없는 광고나 홍보가 포함되어 있습니다.",
+    "중복·도배": "같은 내용이 반복해서 게시되었습니다.",
+    "욕설·비방": "다른 이용자를 모욕하거나 비방하는 표현이 포함되어 있습니다.",
+    "개인정보 노출": "공개해서는 안 되는 개인정보가 포함되어 있습니다.",
+    "대회 풀이 유출": "진행 중인 대회 문제의 정답이나 풀이가 포함되어 있습니다.",
+}
+
+
+class Moderation(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reason: str = Field(default="", max_length=300)
+
+
+class Visibility(Moderation):
     hidden: bool = Field(strict=True)
+
+
+def _notify_author(db, entry, actor, action, reason):
+    if entry["author_account_id"] == actor:
+        return
+    if not reason:
+        raise HTTPException(422, "작성자에게 전달할 사유를 입력해 주세요.")
+    inbox.moderation_notice(db, entry, action, reason)
+
+
+def hide_entry(db, entry, actor, reason):
+    if "comment_id" in entry.keys():
+        saved = db.execute("INSERT OR IGNORE INTO board.hidden_comments VALUES (?, ?, ?)",
+                           (entry["comment_id"], actor, now()))
+    else:
+        saved = db.execute("INSERT OR IGNORE INTO board.hidden_posts VALUES (?, ?, ?)",
+                           (entry["post_id"], actor, now()))
+    if saved.rowcount:
+        _notify_author(db, entry, actor, "hidden", reason)
+    return bool(saved.rowcount)
 
 
 @router.put("/posts/{post_id}/visibility")
 def change_visibility(post_id: EntryId, payload: Visibility, db: Db, account: Operator):
     db.execute("BEGIN IMMEDIATE")
-    _require_post(db, post_id, account)
+    post = _require_post(db, post_id, account)
     if payload.hidden:
-        db.execute("INSERT OR IGNORE INTO board.hidden_posts VALUES (?, ?, ?)",
-                   (post_id, account.account_id, now()))
+        hide_entry(db, post, account.account_id, payload.reason)
     else:
         db.execute("DELETE FROM board.hidden_posts WHERE post_id=?", (post_id,))
     return {"hidden": payload.hidden}
@@ -558,10 +591,9 @@ def change_visibility(post_id: EntryId, payload: Visibility, db: Db, account: Op
 def change_comment_visibility(post_id: EntryId, comment_id: EntryId, payload: Visibility, db: Db, account: Operator):
     db.execute("BEGIN IMMEDIATE")
     _require_post(db, post_id, account)
-    _require_comment(db, post_id, comment_id, account)
+    comment = _require_comment(db, post_id, comment_id, account)
     if payload.hidden:
-        db.execute("INSERT OR IGNORE INTO board.hidden_comments VALUES (?, ?, ?)",
-                   (comment_id, account.account_id, now()))
+        hide_entry(db, comment, account.account_id, payload.reason)
     else:
         db.execute("DELETE FROM board.hidden_comments WHERE comment_id=?", (comment_id,))
     return {"hidden": payload.hidden}
@@ -674,6 +706,7 @@ def get_post(
     _add_avatars([post, *comments], [article, *items])
     return {
         "post": article,
+        **({"reason_templates": REASON_TEMPLATES} if _operator(viewer) else {}),
         "comments": items,
         "comments_total": total,
         "comments_next_offset": next_offset if next_offset < total else None,
@@ -821,11 +854,12 @@ def _edit(post_id, payload, db, account, comment_id=None, uploads=()):
 
 
 @router.delete("/posts/{post_id}")
-def delete_post(post_id: str, db: Db, account: Member):
+def delete_post(post_id: str, db: Db, account: Member, payload: Moderation | None = None):
     db.execute("BEGIN IMMEDIATE")
     post = _require_post(db, post_id, account)
     if not _can_delete(post, account):
         raise HTTPException(403, "게시글을 삭제할 권한이 없습니다.")
+    _notify_author(db, post, account.account_id, "deleted", payload.reason if payload else "")
     ids = [r[0] for r in db.execute("SELECT file_id FROM community_files WHERE post_id=?", (post_id,))]
     db.execute("""DELETE FROM board.hidden_comments WHERE comment_id IN (
                   SELECT comment_id FROM community_comments WHERE post_id=?)""", (post_id,))
@@ -838,12 +872,13 @@ def delete_post(post_id: str, db: Db, account: Member):
 
 
 @router.delete("/posts/{post_id}/comments/{comment_id}")
-def delete_comment(post_id: str, comment_id: str, db: Db, account: Member):
+def delete_comment(post_id: str, comment_id: str, db: Db, account: Member, payload: Moderation | None = None):
     db.execute("BEGIN IMMEDIATE")
     _require_post(db, post_id, account)
     row = _require_comment(db, post_id, comment_id, account)
     if not _can_delete(row, account):
         raise HTTPException(403, "댓글을 삭제할 권한이 없습니다.")
+    _notify_author(db, row, account.account_id, "deleted", payload.reason if payload else "")
     ids = [r[0] for r in db.execute("SELECT file_id FROM community_files WHERE comment_id=?", (comment_id,))]
     # Deleting a hidden root must not publish the remaining conversation.
     db.execute("""INSERT OR IGNORE INTO board.hidden_comments(comment_id,operator_id,hidden_at)

@@ -101,7 +101,7 @@ def test_public_board_and_authenticated_comments_with_moderation(community):
     assert community.delete(comment_url, headers=ALICE).status_code == 403
     assert community.delete(comment_url, headers=BOB).status_code == 200
     assert community.delete(post_url, headers=BOB).status_code == 403
-    assert community.delete(post_url, headers=MASTER).status_code == 200
+    assert community.request("DELETE", post_url, headers=MASTER, json={"reason": "spam"}).status_code == 200
     assert community.get(post_url).status_code == 404
     with connect() as db:
         assert db.execute("SELECT count(*) FROM community_comments").fetchone()[0] == 0
@@ -309,7 +309,7 @@ def test_media_validation_range_edit_and_cleanup(community, monkeypatch, tmp_pat
     assert community.get(links[0]).status_code == 404
     monkeypatch.setattr(media, "MAX_BYTES", 3)
     assert community.post(attach, data=data, files=[valid], headers=ALICE).status_code == 413
-    assert community.delete(url, headers=MASTER).status_code == 200
+    assert community.request("DELETE", url, headers=MASTER, json={"reason": "spam"}).status_code == 200
     assert community.get(links[1]).status_code == 404
     assert list(media.directory().iterdir()) == []
 
@@ -455,7 +455,7 @@ def test_staff_only_hidden_posts_and_attachments(community):
     assert community.post(path + "/comments", headers=BOB, json={"body": "answer"}).is_success
     for headers in (ALICE, BOB):
         assert community.put(path + "/visibility", json={"hidden": True}, headers=headers).status_code == 403
-    assert community.put(path + "/visibility", json={"hidden": True}, headers=STAFF).is_success
+    assert community.put(path + "/visibility", json={"hidden": True, "reason": "spam"}, headers=STAFF).is_success
     for headers in ({}, ALICE, BOB):
         assert community.get(POSTS, headers=headers, params={"q": "Hidden"}).json()["total"] == 0
         assert community.get(POSTS + "?scope=hidden", headers=headers).status_code == 403
@@ -474,7 +474,7 @@ def test_staff_only_hidden_posts_and_attachments(community):
     assert community.put(path + "/visibility", json={"hidden": False}, headers=STAFF).is_success
     assert community.get(path).is_success and community.get(url).is_success
     assert community.get("/api/community/unseen", headers=BOB).json()["unseen"]
-    assert community.delete(path, headers=STAFF).is_success
+    assert community.request("DELETE", path, headers=STAFF, json={"reason": "spam"}).is_success
     assert community.get(path, headers=STAFF).status_code == 404
 
 
@@ -493,7 +493,7 @@ def test_posting_restrictions_survive_post_deletion_and_allow_comments(community
     assert community.post(POSTS, headers=ALICE, json=payload).status_code == 403
     assert community.put(path, headers=ALICE, json={"title": "Edit", "body": "test"}).status_code == 403
     assert community.post(path + "/comments", headers=ALICE, json={"body": "ok"}).is_success
-    assert community.delete(path, headers=STAFF).is_success
+    assert community.request("DELETE", path, headers=STAFF, json={"reason": "spam"}).is_success
     assert community.post(POSTS, headers=ALICE, json=payload).status_code == 403
 
     def lookup(action, data):
@@ -524,7 +524,7 @@ def test_comment_moderation_filters_threads_replies_actions_and_files(community)
     community.post(comments, headers=ALICE, json={"body": "ok", "reply_to_id": reply["comment_id"]})
     assert community.put(target + "/visibility", headers=ALICE, json={"hidden": True}).status_code == 403
     assert community.delete(target, headers=ALICE).status_code == 403
-    assert community.put(target + "/visibility", headers=STAFF, json={"hidden": True}).is_success
+    assert community.put(target + "/visibility", headers=STAFF, json={"hidden": True, "reason": "spam"}).is_success
     for viewer in ({}, ALICE, BOB):
         thread = community.get(url, headers=viewer).json()
         assert thread["post"]["comment_count"] == 2 and thread["comments"][0]["reply_count"] == 1
@@ -541,7 +541,7 @@ def test_comment_moderation_filters_threads_replies_actions_and_files(community)
         item = community.get(root_url + "/replies", headers=viewer).json()["items"][0]
         assert item["hidden"] and item["can_delete"] and item["can_moderate"] and not item["can_edit"]
         assert community.get(file, headers=viewer).content == b"print(1)"
-    assert community.put(root_url + "/visibility", headers=STAFF, json={"hidden": True}).is_success
+    assert community.put(root_url + "/visibility", headers=STAFF, json={"hidden": True, "reason": "spam"}).is_success
     assert community.get(root_url + "/replies").status_code == 404
     assert community.get(url).json()["comments_total"] == 0
     assert community.get(POSTS).json()["items"][0]["comment_count"] == 0
@@ -549,12 +549,12 @@ def test_comment_moderation_filters_threads_replies_actions_and_files(community)
     assert community.get(root_url + "/replies").json()["total"] == 1
     assert community.put(target + "/visibility", headers=STAFF, json={"hidden": False}).is_success
     assert community.get(file).content == b"print(1)"
-    assert community.put(root_url + "/visibility", headers=STAFF, json={"hidden": True}).is_success
+    assert community.put(root_url + "/visibility", headers=STAFF, json={"hidden": True, "reason": "spam"}).is_success
     assert community.get(file).status_code == 404
-    assert community.delete(root_url, headers=STAFF).is_success
+    assert community.request("DELETE", root_url, headers=STAFF, json={"reason": "spam"}).is_success
     assert community.get(url).json()["comments_total"] == 0
     assert community.get(file).status_code == 404
-    assert community.delete(target, headers=STAFF).is_success
+    assert community.request("DELETE", target, headers=STAFF, json={"reason": "spam"}).is_success
     assert community.get(file, headers=STAFF).status_code == 404
 
 
@@ -578,7 +578,7 @@ def test_staff_can_restrict_reply_author_and_release_after_deletion(community):
     assert community.post(POSTS, headers=BOB, json={"title": "hi", "category": "general", "body": "ok"}).status_code == 403
     assert community.post(other + "/comments", headers=BOB, json={"body": "ok"}).status_code == 403
     assert community.put(comments + "/" + reply, headers=BOB, json={"body": "ok"}).status_code == 403
-    assert community.delete(comments + "/" + reply, headers=STAFF).is_success
+    assert community.request("DELETE", comments + "/" + reply, headers=STAFF, json={"reason": "spam"}).is_success
     assert community.post(comments, headers=BOB, json=payload).status_code == 403
     assert community.post(comments, headers=ALICE, json=payload).is_success
     assert community.delete(RESTRICTIONS + "/" + restriction["restriction_id"], headers=STAFF).is_success
@@ -631,17 +631,23 @@ def test_member_reports_and_manual_admin_review(community, monkeypatch):
     [reviewed] = community.get(queue + "?status=dismissed", headers=admin).json()["data"]["items"]
     assert reviewed["note"] == "acceptable" and reviewed["reviewer_handle"] == "staff" and reviewed["reviewed_at"]
     review = queue + "/" + reports["reply"]["report_id"]
-    actions = {"status": "sanctioned", "hide": True, "restrict": True}
+    actions = {"status": "sanctioned", "hide": True, "restrict": True, "notice_reason": "repeat post",
+               "note": "staff only"}
+    assert community.post(review, headers=admin, json={"status": "sanctioned", "hide": True}).status_code == 422
     assert community.post(review, headers=STAFF, json=actions).status_code == 401
     assert community.post(review, headers={**admin, "X-Core-Admin-Actor": "alice-secret-account-id"},
                           json=actions).status_code == 409
     assert community.get(url).json()["post"]["comment_count"] == 2
     assert community.post(review, headers=admin, json=actions).is_success
+    with connect() as db:
+        notices = db.execute("""SELECT e.recipient, m.subject, m.reason FROM inbox_events e
+            JOIN inbox_moderation m ON m.event_id=e.id WHERE e.kind='reply_hidden'""").fetchall()
+        assert [tuple(r) for r in notices] == [("alice-secret-account-id", "changed", "repeat post")]
     assert community.get(url).json()["post"]["comment_count"] == 1
     assert community.post(submit, json={**reason, "comment_id": target}, headers=BOB).status_code == 404
     assert community.post(comments, headers=ALICE, json={"body": "again"}).status_code == 403
     assert community.post(comments, headers=BOB, json={"body": "ok"}).is_success
-    assert community.delete(comments + "/" + root, headers=STAFF).is_success
+    assert community.request("DELETE", comments + "/" + root, headers=STAFF, json={"reason": "spam"}).is_success
     manual = queue + "/" + reports["comment"]["report_id"]
     assert community.post(manual, headers=admin, json=actions).status_code == 409
     assert community.post(manual, headers=admin, json={"status": "sanctioned", "note": "deleted manually"}).is_success
@@ -673,7 +679,66 @@ def test_other_service_operators_cannot_use_community_management(community):
     position = comments + "/" + reply["comment_id"] + "/position"
     assert community.get(position, headers=quota).status_code == 403
     assert community.get(position, headers=STAFF).json() == {"root_id": root, "comment_index": 1, "reply_index": 1}
-    assert community.put(target + "/visibility", headers=STAFF, json={"hidden": True}).is_success
+    assert community.put(target + "/visibility", headers=STAFF, json={"hidden": True, "reason": "spam"}).is_success
     assert community.get(url, headers=quota).json()["post"]["comment_count"] == 1
-    assert community.put(url + "/visibility", headers=STAFF, json={"hidden": True}).is_success
+    assert community.put(url + "/visibility", headers=STAFF, json={"hidden": True, "reason": "spam"}).is_success
     assert community.get(url, headers=quota).status_code == 404
+
+
+def test_moderation_inbox_persists_for_offline_author(community, monkeypatch):
+    from pydantic import SecretStr
+    from problems_service import inbox
+    from test_inbox import call
+    monkeypatch.setattr(settings, "sso_client_secret", SecretStr("i"*40))
+    community.app.include_router(inbox.router, prefix="/api")
+    url = new_thread(community, "Original title")
+    assert len(community.get(url, headers=STAFF).json()["reason_templates"]) >= 4
+    assert "reason_templates" not in community.get(url, headers=BOB).json()
+    visibility = url + "/visibility"
+    for reason in [" ", "x"*301]:
+        assert community.put(visibility, headers=STAFF, json={"hidden": True, "reason": reason}).status_code == 422
+    assert community.delete(url, headers=STAFF).status_code == 422
+    assert community.get(url, headers=ALICE).is_success
+    for _ in range(2):
+        assert community.put(visibility, headers=STAFF, json={"hidden": True, "reason": "  spam  "}).is_success
+    assert community.get(url, headers=ALICE).status_code == 404
+    assert community.request("DELETE", url, headers=MASTER, json={"reason": "duplicate"}).is_success
+    assert community.get(url, headers=MASTER).status_code == 404
+    with connect() as db:
+        db.execute("UPDATE inbox_events SET created_at=created_at-86400")
+    init_db()
+    author = "alice-secret-account-id"
+    data = call(community, author).json()
+    assert data["total_count"] == data["unread_count"] == 2
+    assert {item["type"]: item["reason"] for item in data["items"]} == {
+        "post_hidden": "spam", "post_deleted": "duplicate"}
+    for item in data["items"]:
+        assert item["body"] == "Original title" and item["href"] == "/problems/community"
+        assert "secret-account-id" not in str(item)
+    key = data["items"][0]["id"]
+    other = "bob-secret-account-id"
+    assert not call(community, other).json()["items"]
+    assert call(community, other, "read", key).status_code == 404
+    assert call(community, author, "read", key).is_success
+    assert call(community, author).json()["unread_count"] == 1
+    with connect() as db:
+        db.execute("UPDATE inbox_events SET created_at=created_at-?", (inbox.RETENTION,))
+    init_db()
+    with connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM inbox_moderation").fetchone()[0] == 0
+
+
+def test_comment_moderation_and_no_notice_for_self_or_restore(community):
+    url = new_thread(community)
+    path = url + "/comments"
+    comment = community.post(path, headers=BOB, json={"body": "comment"}).json()
+    entry = path + "/" + comment["comment_id"]
+    assert community.put(entry + "/visibility", headers=STAFF, json={"hidden": True, "reason": "spam"}).is_success
+    assert community.put(entry + "/visibility", headers=STAFF, json={"hidden": False}).is_success
+    assert community.delete(entry, headers=STAFF).status_code == 422
+    assert community.request("DELETE", entry, headers=STAFF, json={"reason": "duplicate"}).is_success
+    assert community.delete(url, headers=ALICE).is_success
+    with connect() as db:
+        rows = db.execute("SELECT kind,recipient FROM inbox_events").fetchall()
+    assert {tuple(row) for row in rows} == {
+        ("comment_hidden", "bob-secret-account-id"), ("comment_deleted", "bob-secret-account-id")}

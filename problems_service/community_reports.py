@@ -6,7 +6,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from . import sso
-from .community import Db, EntryId, apply_restriction
+from .community import Db, EntryId, REASON_TEMPLATES, apply_restriction, hide_entry
 from .db import now
 
 router = APIRouter(prefix="/community-reports")
@@ -18,6 +18,7 @@ class Review(BaseModel):
     status: Decision
     hide: bool = False
     restrict: bool = False
+    notice_reason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
     note: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = ""
 
 
@@ -49,7 +50,8 @@ def reports(db: Db, response: Response, status: Literal["pending", "sanctioned",
         for field in ("deleted", "hidden", "did_hide", "did_restrict"):
             item[field] = bool(item[field])
         items.append(item)
-    return {"data": {"items": items, "total": counts.get(status, 0), "counts": counts}}
+    return {"data": {"items": items, "total": counts.get(status, 0), "counts": counts,
+                     "reason_templates": REASON_TEMPLATES}}
 
 
 @router.post("/{report_id}")
@@ -66,15 +68,12 @@ def review(report_id: EntryId, payload: Review, db: Db,
     timestamp = now()
     if payload.hide:
         if report["comment_id"]:
-            saved = db.execute("""INSERT OR IGNORE INTO board.hidden_comments
-                          SELECT comment_id,?,? FROM community_comments
-                          WHERE post_id=? AND comment_id=? AND NOT deleted""",
-                         (actor, timestamp, report["post_id"], report["comment_id"]))
+            entry = db.execute("""SELECT * FROM community_comments WHERE post_id=? AND comment_id=? AND NOT deleted""",
+                               (report["post_id"], report["comment_id"])).fetchone()
         else:
-            saved = db.execute("""INSERT OR IGNORE INTO board.hidden_posts
-                          SELECT post_id,?,? FROM community_posts WHERE post_id=?""",
-                         (actor, timestamp, report["post_id"]))
-        if not saved.rowcount:
+            entry = db.execute("SELECT * FROM community_posts WHERE post_id=?", (report["post_id"],)).fetchone()
+        # The report and the internal review note must never be sent to the author.
+        if not entry or not hide_entry(db, entry, actor, payload.notice_reason):
             raise HTTPException(409, "이미 삭제되었거나 비공개인 글입니다. 목록을 새로고침해 주세요.")
     if payload.restrict:
         apply_restriction(db, report["author_id"], report["author_handle"], actor, comments=True)

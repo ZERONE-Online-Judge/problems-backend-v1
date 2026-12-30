@@ -96,9 +96,12 @@ def render_edge(api, web, previous, ingress):
     for target in (api, web, previous):
         require(re.fullmatch(r"[a-zA-Z0-9_.-]+:(?:80|8073)", target), "Invalid upstream")
     ipaddress.ip_network(ingress, strict=True)
+    search_dry_run = os.environ.get("PROBLEMS_SEARCH_DRY_RUN", "on")
+    require(search_dry_run in {"on", "off"}, "Invalid search dry run mode")
     text = (HERE / "bluegreen/edge.conf.template").read_text()
     for key, value in {"PROBLEMS_API_UPSTREAM": api, "PROBLEMS_WEB_UPSTREAM": web,
                        "PROBLEMS_PREVIOUS_WEB_UPSTREAM": previous,
+                       "PROBLEMS_SEARCH_DRY_RUN": search_dry_run,
                        "PROBLEMS_INGRESS_CIDR": ingress}.items():
         text = text.replace("${" + key + "}", value)
     require("${PROBLEMS_" not in text, "Unresolved gateway setting")
@@ -330,6 +333,7 @@ class Controller:
 
     def api_args(self, state, release):
         args = ["--init", "--network", state["network"], "--env-file", str(self.directory / "api.env"),
+                "--env", "FORWARDED_ALLOW_IPS=" + state["edge"]["ip"],
                 "--env", "PROBLEMS_RELEASE_SHA=" + release["api"],
                 "--env", "PROBLEMS_PROCESS_ROLE=api", "--env", "PROBLEMS_SCHEMA_SIGNATURE=" + state["schema_signature"],
                 "--mount", "type=volume,src=" + state["data_volume"] + ",dst=/data",

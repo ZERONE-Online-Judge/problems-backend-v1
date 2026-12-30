@@ -113,7 +113,7 @@ def process(files, save, payload, kwargs):
         return save(payload=payload, uploads=prepared, **kwargs)
 
 
-async def multipart(request: Request, model, save, **kwargs):
+async def multipart(request: Request, model, save, *, admit=None, **kwargs):
     # Authenticate in the route before spooling the body. Keep the JSON route for old clients.
     length = request.headers.get("content-length", "")
     if not length.isdigit() or len(length) > 12 or int(length) > MAX_BYTES + MIB:
@@ -128,6 +128,8 @@ async def multipart(request: Request, model, save, **kwargs):
             payload = model.model_validate_json(form.get("payload"))
         except ValidationError:
             raise HTTPException(422, "작성한 내용을 확인해 주세요.") from None
+        if admit:
+            await run_in_threadpool(admit, payload)
         return await run_in_threadpool(process, files, save, payload, kwargs)
 
 

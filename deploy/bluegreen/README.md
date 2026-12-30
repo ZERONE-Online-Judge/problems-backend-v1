@@ -20,6 +20,12 @@ the dynamic pool. If the subnet overlaps another network, set
 Keep the anchor inside the subnet and outside the pool. The LAN binding and
 NPM allowlist remain independent of this address.
 
+The public anchor forwards catalogue searches directly to the API. Install
+the matching controller and edge template together. The API trusts the
+forwarded client IP only from the pinned anchor. Search limits default to
+monitoring. Set `PROBLEMS_SEARCH_DRY_RUN=off` in the controller environment
+to enforce them on the next route switch. Keep the setting across releases.
+
 Never apply that overlay to an existing installation. Recreating the bridge or
 anchor would disrupt retained slots. An existing dynamic anchor needs an in-place
 Docker network reattachment with a fixed IPv4, preserving its aliases and ports.

@@ -8,7 +8,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from . import inbox
+from . import inbox, protection
 from .community_visibility import PUBLIC_COMMENTS
 from . import community_files as files, sso
 from .user_rating import account_badges, tiered, with_tier
@@ -470,13 +470,15 @@ def list_posts(
 
 
 @router.post("/posts", status_code=201)
-def create_post(payload: NewPost, db: Db, account: Writer):
+def create_post(payload: NewPost, db: Db, account: Writer, request: Request):
+    protection.check(request, account, "post", payload.body)
     return _create_post(payload, db, account)
 
 
 @router.post("/posts/with-files", status_code=201)
 async def create_post_files(request: Request, db: Db, account: Writer):
-    return await files.multipart(request, NewPost, _create_post, db=db, account=account)
+    return await files.multipart(request, NewPost, _create_post, admit=lambda data: protection.check(request, account, "post", data.body),
+                                 db=db, account=account)
 
 
 def _create_post(payload, db, account, uploads=()):
@@ -741,13 +743,15 @@ def replies(post_id: str, comment_id: str, db: Db, viewer: Viewer,
 
 
 @router.post("/posts/{post_id}/comments", status_code=201)
-def create_comment(post_id: str, payload: NewComment, db: Db, account: Writer):
+def create_comment(post_id: str, payload: NewComment, db: Db, account: Writer, request: Request):
+    protection.check(request, account, "comment", payload.body)
     return _create_comment(post_id, payload, db, account)
 
 
 @router.post("/posts/{post_id}/comments/with-files", status_code=201)
 async def create_comment_files(post_id: str, request: Request, db: Db, account: Writer):
-    return await files.multipart(request, NewComment, _create_comment, post_id=post_id, db=db, account=account)
+    return await files.multipart(request, NewComment, _create_comment, post_id=post_id, admit=lambda data: protection.check(request, account, "comment", data.body),
+                                 db=db, account=account)
 
 
 def _create_comment(post_id, payload, db, account, uploads=()):
@@ -909,7 +913,8 @@ class Report(BaseModel):
 
 
 @router.post("/posts/{post_id}/reports")
-def report_entry(post_id: EntryId, payload: Report, db: Db, account: Member):
+def report_entry(post_id: EntryId, payload: Report, db: Db, account: Member, request: Request):
+    protection.check(request, account, "report")
     db.execute("BEGIN IMMEDIATE")
     post = _require_post(db, post_id, account)
     entry, kind = post, "post"

@@ -742,3 +742,44 @@ def test_comment_moderation_and_no_notice_for_self_or_restore(community):
         rows = db.execute("SELECT kind,recipient FROM inbox_events").fetchall()
     assert {tuple(row) for row in rows} == {
         ("comment_hidden", "bob-secret-account-id"), ("comment_deleted", "bob-secret-account-id")}
+
+
+def test_publication_guard_uses_authenticated_author_and_protects_attachments(community, monkeypatch):
+    from problems_service import sso
+    from fastapi import HTTPException
+
+    url = new_thread(community)
+    seen = []
+
+    def call(action, body):
+        if action == "access-token/introspect":
+            return {"account_id": "alice-secret-account-id", "handle": "alice"}
+        if action == "operator-badges":
+            return {"badges": {}}
+        if action == "public-profiles":
+            return {"profiles": {}}
+        assert action == "protection"
+        seen.append(body)
+        if body.get("token") != "verified":
+            raise HTTPException(403, {"code": "verification_required", "details": {"action": body["action"]}})
+        return {"allowed": True}
+
+    monkeypatch.setattr(sso, "enabled", lambda: True)
+    monkeypatch.setattr(sso, "call", call)
+    body = {"body": "Private raw COMMENT"}
+    comments = url + "/comments"
+    first = community.post(comments, headers=ALICE, json=body)
+    assert first.status_code == 403, first.text
+    assert first.json()["detail"]["code"] == "verification_required"
+    assert seen[0]["account_id"] == "alice-secret-account-id"
+    assert "Private" not in str(seen)
+    blocked = community.post(comments + "/with-files", headers=ALICE,
+                             data={"payload": json.dumps({"body":" private  raw comment "})},
+                             files={"files": ("file.png", b"unreadable", "image/png")})
+    assert blocked.status_code == 403
+    assert len(seen[0]["fingerprint"]) == 64 and seen[0]["fingerprint"] == seen[1]["fingerprint"]
+    assert community.get(url).json()["comments_total"] == 0
+    assert community.post(comments, headers={**ALICE, "X-ZOJ-Verification": "verified"}, json=body).status_code == 201
+    assert community.get(url).json()["comments_total"] == 1
+    assert community.post(url + "/reports", headers=ALICE, json={"reason": "신고"}).status_code == 403
+    assert seen[-1]["action"] == "report"

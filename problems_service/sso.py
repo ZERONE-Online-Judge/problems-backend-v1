@@ -29,6 +29,10 @@ def call(action, body):
     if not isinstance(data, dict):
         raise HTTPException(503, detail="ZOJ SSO 응답을 읽을 수 없습니다.")
     if not response.is_success:
+        if action == "protection" and response.status_code in (403, 429):
+            error = data.get("error")
+            if isinstance(error, dict) and error.get("code") in {"verification_required", "verification_failed", "rate_limited"}:
+                raise HTTPException(response.status_code, detail=error)
         if response.status_code == 403 and action == "admin-access":
             raise HTTPException(403, detail="문제집 관리 권한이 없습니다.")
         if response.status_code == 401:

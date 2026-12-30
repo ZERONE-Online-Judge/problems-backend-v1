@@ -242,6 +242,30 @@ def test_health_failure_during_staging_keeps_live_routing_unchanged(deployment):
     assert controller.state()['active'] == state['active']
 
 
+def test_search_policy_defaults_to_monitor_and_validates_mode(monkeypatch):
+    upstreams = ('api:8073', 'web:80', 'old:80', '10.10.10.10/32')
+    monkeypatch.delenv('PROBLEMS_SEARCH_DRY_RUN', raising=False)
+    config = bg.render_edge(*upstreams).decode()
+    assert 'limit_req_dry_run on;' in config
+    assert 'map "$uri:$arg_q" $zoj_search_client' in config
+    assert 'limit_req zone=zoj_search burst=60 nodelay;' in config
+    assert 'limit_req_status 429;' in config
+    monkeypatch.setenv('PROBLEMS_SEARCH_DRY_RUN', 'off')
+    assert b'limit_req_dry_run off;' in bg.render_edge(*upstreams)
+    monkeypatch.setenv('PROBLEMS_SEARCH_DRY_RUN', 'on; return 200')
+    with pytest.raises(bg.DeploymentError):
+        bg.render_edge(*upstreams)
+
+
+def test_api_trusts_forwarded_ip_only_from_pinned_edge(deployment):
+    controller, _, state, _ = deployment
+    state.update(resources={}, schema_signature='test', data_volume='test', ca_source='/test.crt')
+    args = controller.api_args(state, state['active'])
+    assert [arg for arg in args if arg.startswith('FORWARDED_ALLOW_IPS=')] == [
+        'FORWARDED_ALLOW_IPS=172.18.0.3'
+    ]
+
+
 def test_renderer_rejects_injection_and_keeps_service_and_cookie_boundaries():
     with pytest.raises(bg.DeploymentError):
         bg.render_edge('api:8073; return 200', 'web:80', 'old:80', '10.10.10.10/32')

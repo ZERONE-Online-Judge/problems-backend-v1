@@ -12,7 +12,19 @@ map "$problems_ingress_allowed:$problems_health_allowed:$uri" $problems_request_
     ~^1: 1;
     "0:1:/healthz" 1;
 }
+# Count public catalogue searches only. Polling, contests, SSO callbacks
+# and developer clients must not be charged against this budget.
+map "$uri:$arg_q" $zoj_search_client {
+    default "";
+    ~^/problems-api/public/problems/(search|random)/?: $binary_remote_addr;
+    ~^/problems-api/problems/random/?: $binary_remote_addr;
+    ~^/problems-api/(problems|community/posts)/?:.+ $binary_remote_addr;
+}
+limit_req_zone $zoj_search_client zone=zoj_search:8m rate=60r/m;
 server {
+    limit_req zone=zoj_search burst=60 nodelay;
+    limit_req_status 429;
+    limit_req_dry_run ${PROBLEMS_SEARCH_DRY_RUN};
     listen 80;
     server_name problems.zoj.kr;
     root /usr/share/nginx/html;

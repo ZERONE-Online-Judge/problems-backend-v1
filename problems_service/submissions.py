@@ -1,5 +1,5 @@
 from .user_rating import account_badges, tiered, with_tier
-from . import sample_runs, solved_ac
+from . import protection, sample_runs, solved_ac
 from .runtime_errors import public_runtime_reason
 from .judge_catalog import effective_limits
 from .operator_badges import PUBLIC_AUTHOR_SQL, SERVICE_HANDLE, badge
@@ -18,7 +18,7 @@ from sqlite3 import Connection
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import difficulty, core_judge, judge_batches, judge_status, revisions, submission_sharing, upstream
@@ -192,7 +192,8 @@ def _sample_ticket(viewer, problem_id, token=None):
 
 
 @router.post("/problems/{problem_id}/sample-runs", status_code=202)
-def start_sample_run(problem_id: ProblemId, body: SampleRequest, db: Db, viewer: Member):
+def start_sample_run(problem_id: ProblemId, body: SampleRequest, db: Db, viewer: Member, request: Request):
+    protection.check(request, viewer, "sample")
     _validate_source(body)
     problem = find_problem(db, problem_id)
     document = json.loads(problem["document"])
@@ -237,6 +238,11 @@ def read_sample_run(problem_id: ProblemId, token: str, db: Db, viewer: Member, r
 
 
 @router.post("/problems/{problem_id}/submissions", status_code=202)
+def submit_request(problem_id: ProblemId, body: Source, db: Db, viewer: Member, request: Request):
+    protection.check(request, viewer, "submission")
+    return submit(problem_id, body, db, viewer)
+
+
 def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
     _validate_source(body)
     db.execute("BEGIN IMMEDIATE")

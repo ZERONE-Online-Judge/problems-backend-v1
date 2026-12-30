@@ -59,7 +59,8 @@ def initialize():
             consent INTEGER NOT NULL, linked INTEGER NOT NULL,
             handle TEXT, tier TEXT, score INTEGER, checked INTEGER, synced INTEGER,
             retry INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL DEFAULT 0,
-            refresh INTEGER NOT NULL DEFAULT 0, audited INTEGER NOT NULL DEFAULT 0
+            refresh INTEGER NOT NULL DEFAULT 0, audited INTEGER NOT NULL DEFAULT 0,
+            profile_stats TEXT
         );
         CREATE TABLE IF NOT EXISTS feed (
             id INTEGER PRIMARY KEY CHECK(id=1), cursor INTEGER NOT NULL DEFAULT 0,
@@ -123,6 +124,10 @@ def initialize():
         if "display_name" not in {row[1] for row in db.execute("PRAGMA table_info(links)")}:
             db.execute("ALTER TABLE links ADD COLUMN display_name TEXT")
             db.execute("UPDATE links SET refresh=1,due=0 WHERE phase='active' AND retry=0")
+        if "profile_stats" not in {row[1] for row in db.execute("PRAGMA table_info(links)")}:
+            db.execute("ALTER TABLE links ADD COLUMN profile_stats TEXT")
+            db.execute("UPDATE links SET refresh=1 WHERE phase='active'")
+            db.execute("UPDATE links SET due=0 WHERE phase='active' AND retry=0")
 
 
 def digest(value):
@@ -146,6 +151,7 @@ def _profiles(owners):
         with store() as db:
             rows = db.execute("""
                 SELECT owner, phase, handle, tier, score, checked, affiliation_sync, schools, affiliation_types,
+                       profile_stats,
                        (phase='active' AND checked>=? AND consent=?) AS visible
                 FROM links WHERE owner IN (SELECT value FROM json_each(?))
             """, (int(time.time()) - FRESH, CONSENT, json.dumps(owners)))
@@ -285,10 +291,10 @@ def save_profile(owner, profile, *, enable_affiliations=False):
         sync = enable_affiliations or bool(row["affiliation_sync"])
         names, kinds = profile.public_affiliations() if sync else (None, None)
         db.execute("""UPDATE links SET phase='active', handle=?, tier=?, score=?, affiliation_sync=?,
-                      schools=?, affiliation_types=?, checked=?, retry=0 WHERE owner=? AND remote_id=?""",
+                      schools=?, affiliation_types=?, profile_stats=?, checked=?, retry=0 WHERE owner=? AND remote_id=?""",
                    (profile.handle, profile.label(), profile.rating, sync,
                     json.dumps(names) if names else None, json.dumps(kinds) if kinds else None,
-                    int(time.time()), owner, profile.id))
+                    json.dumps(profile.public_stats()), int(time.time()), owner, profile.id))
 
 
 def set_affiliation_sync(owner, enabled):
@@ -432,7 +438,7 @@ def withdraw(owner):
         for table in ("standings", "pending", "contributions", "contribution_checks", "refusals"):
             db.execute(f"DELETE FROM {table} WHERE owner=?", (owner,))
         db.execute("""UPDATE links SET phase='removing', handle=NULL, schools=NULL, affiliation_types=NULL, tier=NULL, score=NULL,
-                      checked=NULL, synced=NULL, remote_id=NULL, due=0, retry=0 WHERE owner=?""", (owner,))
+                      profile_stats=NULL, checked=NULL, synced=NULL, remote_id=NULL, due=0, retry=0 WHERE owner=?""", (owner,))
 
 
 @router.delete("")
@@ -502,6 +508,18 @@ def login_owner(remote_id):
 def sso_operation(action, owner, data):
     require_ready()
     try:
+        if action == "contest-qualifications":
+            # Read the same consent- and freshness-filtered snapshot as public profiles.
+            ids = data["accounts"]
+            if not isinstance(ids, list) or len(ids) > 100 or not all(isinstance(k, str) for k in ids):
+                raise ValueError()
+            rows = _profiles(ids)
+            if rows is None:
+                raise HTTPException(503, "solved.ac 통계를 조회할 수 없습니다.")
+            return {k: {"handle": row["handle"], "checked": row["checked"],
+                        "solved_count": json.loads(row["profile_stats"] or "{}").get("solved_count"),
+                        "affiliations": [item["name"] for item in _affiliations(row)]}
+                    for k, row in rows.items() if row["visible"]}
         if action == "login-start":
             return {"url": provider.authorize(data["state"], data["verifier"], scope="profile")}
         if action == "login":

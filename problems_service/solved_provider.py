@@ -6,7 +6,7 @@ import logging
 from urllib.parse import quote, urlencode
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from .config import settings
 from .difficulty import grade
@@ -47,6 +47,31 @@ class Profile(User):
     rating: int = Field(ge=0)
     tier: int | None = Field(ge=0, le=31)
     affiliations: list | None = None
+    class_level: int | None = Field(None, alias="class", ge=0)
+    class_plus: bool | None = Field(None, alias="classPlus")
+    class_star: bool | None = Field(None, alias="classStar")
+    class_stars: bool | None = Field(None, alias="classStars")
+    solved_count: int | None = Field(None, alias="solvedCount", ge=0)
+    current_streak: int | None = Field(None, alias="currentStreak", ge=0)
+    max_streak: int | None = Field(None, alias="maxStreak", ge=0)
+
+    @field_validator("class_level", "class_plus", "class_star", "class_stars", "solved_count",
+                     "current_streak", "max_streak", mode="wrap")
+    @classmethod
+    def optional_stat(cls, value, validate):
+        # A bad optional statistic must not break identity checks or judge sync.
+        try:
+            return validate(value)
+        except ValidationError:
+            return None
+
+    def public_stats(self):
+        streak = None
+        if self.current_streak is not None and self.max_streak is not None:
+            streak = {"current": self.current_streak, "longest": self.max_streak}
+        return {"class_level": self.class_level, "class_plus": self.class_plus,
+                "class_star": self.class_star, "class_stars": self.class_stars,
+                "solved_count": self.solved_count, "streak": streak}
 
     def public_affiliations(self):
         names, kinds = {}, {}

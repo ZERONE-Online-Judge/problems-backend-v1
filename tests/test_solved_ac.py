@@ -931,3 +931,19 @@ def test_reused_handle_cannot_claim_a_previous_owners_history(enabled, sharing):
     assert len(fake.keys) == 1 and next(iter(fake.keys)).startswith("reused-")
     with links.store() as db:
         assert db.execute("SELECT account_key FROM identities WHERE owner='other'").fetchone()[0] == "reused"
+
+
+def test_contest_qualifications_use_only_visible_cached_stats(enabled):
+    client, fake = enabled
+    fake.profile_stats = {"solvedCount": 2077}
+    finish(client)
+    calls = len(fake.calls)
+    def snapshot():
+        return links.sso_operation("contest-qualifications", None, {"accounts": ["author", "unknown"]})
+    profiles = snapshot()
+    assert list(profiles) == ["author"] and profiles["author"]["solved_count"] == 2077
+    assert set(profiles["author"]) == {"solved_count", "handle", "checked", "affiliations"}
+    assert len(fake.calls) == calls
+    with links.store() as db:
+        db.execute("UPDATE links SET checked=0")
+    assert snapshot() == {}

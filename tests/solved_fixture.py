@@ -10,6 +10,9 @@ class FakePartner:
         self.keys, self.catalogs, self.batches, self.calls = set(), [], [], []
         self.problems, self.records, self.votes = {}, {}, []
         self.remote_id, self.handle = 52, "linked_user"
+        self.profile_stats = {}
+        self.activity_days = []
+        self.activity_queries = []
         self.scope = "profile judge.link"
         self.fail = False
         self.conflict = None
@@ -39,7 +42,11 @@ class FakePartner:
                 status = 404
             data = {"handle": self.handle}
         elif path == "users/" + self.handle:
-            data = {"handle": self.handle, "id": self.remote_id, "tier": 13, "rating": 1145}
+            data = {"handle": self.handle, "id": self.remote_id, "tier": 13, "rating": 1145, **self.profile_stats}
+        elif path == f"users/{self.handle}/activity/days":
+            assert method == "GET" and "Authorization" not in kwargs["headers"]
+            self.activity_queries.append(kwargs["params"])
+            data = {**kwargs["params"], "days": self.activity_days}
         else:
             assert path.startswith("judges/zoj/")
             resource = path.removeprefix("judges/zoj/")

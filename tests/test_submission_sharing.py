@@ -81,6 +81,67 @@ def test_private_by_default_and_boolean_option_is_explicit(sharing):
     assert public['code_public'] is True and public['submission_number']==2
 
 
+def test_owner_can_change_one_submission_without_changing_the_receipt(sharing):
+    browser, _ = sharing
+    item = create(browser)
+    other = create(browser)
+    finish(item["id"], "wrong_answer", 0)
+    finish(create(browser, "reader")["id"])
+    path = "/api/submissions/" + item["id"]
+
+    def change(public, conditional):
+        response = browser.put(path + "/sharing", headers=headers("author"), json={
+            "code_public": public, "code_public_only_when_accepted": conditional,
+        })
+        assert response.status_code == 200
+        assert response.json() == {
+            "code_public": public or conditional, "code_public_only_when_accepted": conditional,
+        }
+
+    def receipt():
+        with connect() as db:
+            return dict(db.execute("SELECT * FROM submissions WHERE id=?", (item["id"],)).fetchone())
+
+    original = receipt()
+    change(True, False)
+    assert browser.get(path, headers=headers("reader")).status_code == 200
+    assert browser.get(path, headers=headers("other")).status_code == 403
+    assert browser.get("/api/submissions/" + other["id"], headers=headers("reader")).status_code == 403
+    change(False, True)
+    assert receipt() == original
+    assert browser.get(path, headers=headers("reader")).status_code == 403
+    with connect() as db:
+        row = db.execute("SELECT * FROM submission_sharing WHERE submission_id=?", (item["id"],)).fetchone()
+        assert (row["code_public"], row["code_public_only_when_accepted"]) == (0, 1)
+        assert row["submission_number"] == item["submission_number"]
+    finish(item["id"])
+    assert browser.get(path, headers=headers("reader")).status_code == 200
+    assert browser.get(path, headers=headers("other")).status_code == 403
+    change(False, False)
+    change(False, False)
+    assert browser.get(path, headers=headers("reader")).status_code == 403
+    for feed in ("/api/submissions", "/api/problems/1/submissions?scope=mine", "/api/public/submissions"):
+        records = browser.get(feed, headers=headers("author")).json()["items"]
+        saved = next(record for record in records if record["id"] == item["id"])
+        assert saved["is_own"] and not saved["code_public"] and not saved["code_public_only_when_accepted"]
+
+
+def test_sharing_write_requires_owner_and_explicit_booleans(sharing):
+    browser, _ = sharing
+    item = create(browser)
+    path = "/api/submissions/" + item["id"] + "/sharing"
+    body = {"code_public": True, "code_public_only_when_accepted": False}
+    assert browser.put(path, json=body).status_code == 401
+    for who in ("reader", "manager", "content_manager"):
+        assert browser.put(path, headers=headers(who), json=body).status_code == 404
+    assert browser.put("/api/submissions/missing/sharing", headers=headers("author"), json=body).status_code == 404
+    for invalid in ({}, {"code_public": True}, {**body, "code_public": "false"},
+                    {**body, "code_public_only_when_accepted": 1}, {**body, "source_code": "replacement"}):
+        assert browser.put(path, headers=headers("author"), json=invalid).status_code == 422
+    detail = browser.get("/api/submissions/" + item["id"], headers=headers("author")).json()
+    assert not detail["code_public"] and "private-source-marker" in detail["source_code"]
+
+
 def test_public_code_needs_a_solved_requester_and_private_code_remains_private(sharing):
     browser,_ = sharing
     public = create(browser,public=True)

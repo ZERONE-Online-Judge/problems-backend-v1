@@ -115,6 +115,11 @@ python -m uvicorn problems_service.main:app --env-file .env --host 0.0.0.0 --por
   전송과 저장 모두 이전 `code_public` 플래그를 false로 남기므로, 이전 API로
   롤백해도 조건을 모르는 구버전이 해당 코드를 공개하지 않습니다. 새 응답의
   `code_public=true`는 두 종류의 공개 선택을 모두 나타냅니다.
+- `PUT /api/submissions/{submission_id}/sharing`으로 제출자 본인이 제출 한 건의
+  코드 공개 범위를 변경할 수 있습니다. 목록의 내부 `id`를 사용하며 위의 두 boolean을
+  모두 보냅니다. 응답은 변경된 `code_public`과 `code_public_only_when_accepted`입니다.
+  원본 코드, 판정, 제출 번호와 이후 제출의 기본 설정은 바뀌지 않습니다.
+  다른 사람의 제출과 존재하지 않는 제출은 모두 404를 반환합니다.
 - 공개 문제의 전체 제출 메타데이터는 `GET /api/public/submissions`에서 조회합니다.
   `problem_id`, `submission_id`, `submission_number`, `handle`, `language`, `language_family`, `status` 필터와
   `limit`·`offset`을 지원합니다. `submission_id`는 기존 내부 UUID 또는 표시 번호를

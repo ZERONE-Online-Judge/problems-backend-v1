@@ -19,7 +19,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import difficulty, core_judge, judge_batches, judge_status, revisions, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
@@ -65,6 +65,12 @@ for _language in SOURCE_NAMES:
     _family = PROFILES[_language]["monacoLanguage"] if _language in PROFILES else {"python3": "python"}.get(_language)
     if _family:
         LANGUAGE_FAMILIES.setdefault(_family, []).append(_language)
+
+
+class SharingSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    code_public: bool
+    code_public_only_when_accepted: bool
 
 
 class Source(BaseModel):
@@ -259,14 +265,34 @@ def submit(problem_id: ProblemId, body: Source, db: Db, viewer: Member):
         (submission_id, problem_id, viewer.account_id, public_handle(viewer.handle),
          body.language, body.source_code, created, created, len(spec["testcases"]), revision["id"], CATALOG_ID, CATALOG_DIGEST),
     )
-    # Older API versions only understand code_public. Conditional shares keep
-    # that legacy flag private so a deployment rollback cannot publish them.
-    accepted_only = body.code_public_only_when_accepted
-    db.execute("UPDATE submission_sharing SET code_public=?,code_public_only_when_accepted=? WHERE submission_id=?",
-               (int(body.code_public and not accepted_only),int(accepted_only),submission_id))
+    _save_sharing(db, submission_id, viewer.account_id, body)
     db.commit()
     result = db.execute(SELECT + " WHERE submissions.id=?", (submission_id,)).fetchone()
     return view(result, detail=True, viewer=viewer)
+
+
+def _save_sharing(db: Connection, submission_id: str, account_id: str, body: SharingSettings | Source):
+    # Keep the legacy public flag off for conditional shares, including after a rollback.
+    accepted_only = body.code_public_only_when_accepted
+    public = body.code_public and not accepted_only
+    updated = db.execute(
+        """UPDATE submission_sharing SET code_public=?, code_public_only_when_accepted=?
+           WHERE submission_id=? AND EXISTS (
+               SELECT 1 FROM submissions AS s WHERE s.id=submission_sharing.submission_id
+               AND s.problem_id=submission_sharing.problem_id AND s.account_id=?
+           )""",
+        (int(public), int(accepted_only), submission_id, account_id),
+    )
+    if not updated.rowcount:
+        raise HTTPException(404, detail="제출 내역을 찾을 수 없습니다.")
+    return {"code_public": public or accepted_only, "code_public_only_when_accepted": accepted_only}
+
+
+@router.put("/submissions/{submission_id}/sharing")
+def update_sharing(submission_id: str, body: SharingSettings, db: Db, viewer: Member):
+    result = _save_sharing(db, submission_id, viewer.account_id, body)
+    db.commit()
+    return result
 
 
 @router.get("/public/submissions")

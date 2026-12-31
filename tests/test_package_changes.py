@@ -115,6 +115,28 @@ def test_current_export_has_an_unverified_complete_editor_snapshot_without_mutat
         assert saved["document"]["testsets"]["tests"]["tests"]["1"]["command"] == "gen 1"
 
 
+def test_contest_export_preserves_long_sample_explanations_and_tags(context):
+    revision, _ = native(context)
+    document = json.loads(revision["document"])
+    document["algorithm_ids"] = ["math"]
+    note = "가" * 2000
+    document["statement"] = "<!--ZOJ_META:" + json.dumps({
+        "examples": [{"input": "1\n", "output": "2\n", "note": note}]
+    }) + "-->\n본문"
+    revision["document"] = json.dumps(document)
+    path = context / "current.zip"
+    changes.build_candidate_package(path, revision, changes={}, uploaded_files={})
+    _, saved = read(path)
+    doc = saved["source_document"]
+    assert doc == saved["document"]
+    assert doc["info"]["tags"] == ["수학"]
+    assert doc["testsets"]["tests"]["tests"]["1"]["description"] == note
+    document["statement"] = document["statement"].replace(json.dumps(note), json.dumps(note + "나"))
+    revision["document"] = json.dumps(document)
+    with pytest.raises(ValueError, match="예제는 Editor"):
+        changes.build_candidate_package(context / "oversize.zip", revision, changes={}, uploaded_files={})
+
+
 @pytest.mark.parametrize('language',ACTIVE_LANGUAGES)
 def test_editor_snapshot_keeps_explicit_source_profiles_and_python_limits(context,language):
     revision,manifest=native(context)

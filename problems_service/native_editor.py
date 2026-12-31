@@ -13,6 +13,7 @@ RESERVED = {"testlib.h", "editor.json", "problem.xml", "TESTLIB-LICENSE", "progr
             *("std-" + name + ".cpp" for name in ("wcmp", "fcmp", "ncmp", "rcmp4", "rcmp6", "rcmp9"))}
 META = re.compile(r"^\s*<!--ZOJ_META:(.*?)-->\s*", re.S)
 ASSET = re.compile(r"asset://(asset-\d+)")
+MAX_SAMPLE_NOTE_LENGTH = 2000
 
 
 def inferred_source_language(name):
@@ -290,14 +291,15 @@ def editor_snapshot(manifest, old, payloads, number):
         if not isinstance(example, dict) or not all(isinstance(example.get(k, ""), str) for k in ("input", "output", "note")):
             raise ValueError("예제 형식이 올바르지 않습니다.")
         inp, out, note = (example.get(k, "") for k in ("input", "output", "note"))
-        if len(inp) > 65536 or len(out) > 65536 or len(note) > 200:
+        description = ASSET.sub(lambda m: image_names[m[1]], note)
+        if len(inp) > 65536 or len(out) > 65536 or len(description) > MAX_SAMPLE_NOTE_LENGTH:
             raise ValueError("현재 예제는 Editor 문서 길이 한도를 벗어납니다.")
         ih, oh = sample_blob(inp), sample_blob(out)
         candidates = [t for t in prepared[active_name]["tests"].values()
                       if t["input_sha"] == ih and t["answer_sha"] == oh]
         test = candidates[0] if candidates else {"index": ordinal, "input_sha": ih, "answer_sha": oh,
                                                "command": "", "group": "", "points": 0}
-        test.update(sample=True, description=ASSET.sub(lambda m: image_names[m[1]], note),
+        test.update(sample=True, description=description,
                     statement_input=inp, statement_output=out, verify_statement_io=True)
         if not candidates:
             samples[str(ordinal)] = test

@@ -19,7 +19,7 @@ import zipfile
 from fastapi import HTTPException
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError, model_validator
 
-from problems_service import core_judge, publications, sso, workbooks
+from problems_service import attribution, core_judge, publications, sso, workbooks
 from problems_service.auth import ProblemsUser
 from problems_service.config import settings
 from problems_service.db import connect, now
@@ -264,6 +264,7 @@ def prepare_import(path):
                 document["statement"] = citation(document["statement"], group["sources"], contest)
                 for translation in document.get("translations", {}).values():
                     translation["statement"] = citation(translation["statement"], group["sources"], contest)
+                attribution.separate(document)
                 document["contest_import"] = {
                     "contest_id": str(contest.id), "contest_title": contest.title,
                     "package_canonical_sha256": group["canonical"],
@@ -304,6 +305,8 @@ def inspect_existing(db, plan):
                 raise ImportFailure("An existing source has different content, provenance, ownership or review status")
             def stable_document(value):
                 value = deepcopy(value)
+                # Compare the same projection for imports predating the source field.
+                attribution.separate(value)
                 for item in value.get("contest_import", {}).get("sources", []):
                     item.pop("package_sha256", None)
                 return value

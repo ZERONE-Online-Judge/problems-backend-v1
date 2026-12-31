@@ -15,11 +15,12 @@ def community_db(db: Annotated[Connection, Depends(get_db)]):
     return db
 
 
-def problem_contributors(db: Connection, problem_id: int):
+def problem_contributors(db: Connection, problem_id: int, *, include_posts=False):
     # Derive credit from visible questions so hiding or removing a post also
     # removes its attribution. Never expose account identifiers.
-    return [dict(row) for row in db.execute("""
-        SELECT DISTINCT question_credit AS kind, author_handle AS handle
+    extra = ", post_id" if include_posts else ""
+    return [dict(row) for row in db.execute(f"""
+        SELECT DISTINCT question_credit AS kind, author_handle AS handle{extra}
         FROM community_posts WHERE problem_id=? AND question_credit IS NOT NULL
           AND post_id NOT IN (SELECT post_id FROM board.hidden_posts)
         ORDER BY kind, handle

@@ -34,3 +34,14 @@ def test_project_sources_keep_only_verified_event_links(tmp_path):
     assert label("suapc-2026s-normalized-a", {}) == "2026 SUAPC"
     assert label("google-x", {"family": "kickstart", "year": "2019"}) == "2019 Google Kick Start"
     assert label("unlisted", {}) is None
+
+
+def test_notes_keep_explanations_links_and_literal_mentions():
+    from problems_service.attribution import contributors, split_note
+    link = '<a href="https://example.org">원문</a>'
+    assert split_note(f'<p>해설</p>\r\n<p>출처 · {link}</p>') == ("<p>해설</p>", link)
+    assert split_note("출처: [대회](https://contest.zoj.kr/)") == ("", "[대회](https://contest.zoj.kr/)")
+    for note in ("원문에서 출처를 확인한다.", "Source code · foo", "Source: x\nExample", "~~~\nSource: x\n~~~"):
+        assert split_note(note) == (note, "")
+    assert contributors({"credits": [{"kind": "data", "name": "@foo"}]},
+                        [{"kind": "data", "handle": "Foo"}]) == [{"kind": "data", "handle": "foo"}]

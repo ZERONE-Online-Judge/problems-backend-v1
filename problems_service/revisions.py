@@ -10,6 +10,7 @@ import re
 
 from fastapi import HTTPException
 
+from . import attribution
 from .db import now
 
 
@@ -114,8 +115,8 @@ def _publish(db, publication, current, *, title, document, judge_spec, digest, a
 
 
 def update_statement(db, problem_id, *, expected_revision, changes, actor, reason):
-    if not isinstance(changes, dict) or not changes or not set(changes) <= CONTENT_FIELDS:
-        raise HTTPException(422, "제목·지문·지문 언어만 변경할 수 있습니다.")
+    if not isinstance(changes, dict) or not changes or not set(changes) <= CONTENT_FIELDS | {"attribution"}:
+        raise HTTPException(422, "제목·지문·지문 언어·출처 및 기여자만 변경할 수 있습니다.")
     publication, current = _prepare_change(db, problem_id, expected_revision, actor, reason)
     document = json.loads(current["document"])
     if "title" in changes and (not isinstance(changes["title"], str) or not changes["title"].strip() or len(changes["title"]) > 255):
@@ -133,8 +134,15 @@ def update_statement(db, problem_id, *, expected_revision, changes, actor, reaso
                        or len(item.get("title", "")) > 255 or len(item.get("statement", "")) > 4 * 1024**2
                        for language, item in translations.items())):
             raise HTTPException(422, "번역 지문을 확인해 주세요.")
+    # Save the old sources before replacing any language with its clean editor text.
+    info = attribution.separate(document)
+    if "attribution" in changes:
+        changes = {**changes, "attribution": attribution.validate(changes["attribution"])}
+    elif not info["sources"] and not info["credits"] and info["label"] is None:
+        document.pop("attribution")
     document.update(changes)
     texts = [document.get("statement", ""), *(item.get("statement", "") for item in document.get("translations", {}).values())]
+    texts.extend(document.get("attribution", {}).get("sources", {}).values())
     if any(asset not in document.get("assets", {}) for text in texts for asset in ASSET.findall(text)):
         raise HTTPException(422, "등록되지 않은 지문 이미지입니다. 새 이미지는 Editor 패키지로 변경해 주세요.")
     title = changes.get("title", current["title"]).strip()
@@ -157,12 +165,16 @@ def replace_validated_package(db, problem_id, *, expected_revision, validated, d
         raise HTTPException(422, "Core 검증을 마친 문제 패키지가 필요합니다.")
     publication, current = _prepare_change(db, problem_id, expected_revision, actor, reason)
     document = dict(validated["document"])
-    old_tags = json.loads(current["document"]).get("algorithm_ids")
+    previous = json.loads(current["document"])
+    # Editorial credits belong to the publication, not to a replacement archive.
+    document.pop("attribution", None)
+    if "attribution" in previous:
+        document["attribution"] = previous["attribution"]
+    old_tags = previous.get("algorithm_ids")
     if old_tags and (preserve_statement or not document.get("algorithm_ids")):
         document["algorithm_ids"] = old_tags
     asset_digest = digest
     if preserve_statement:
-        previous = json.loads(current["document"])
         for key in CONTENT_FIELDS | {"assets"}:
             if key in previous:
                 document[key] = previous[key]

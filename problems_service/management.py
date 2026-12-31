@@ -24,7 +24,9 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import core_admin, core_judge, difficulty_admin, publications, rejudging, revisions
+from . import attribution, core_admin, core_judge, difficulty_admin, publications, rejudging, revisions
+from .catalog_sources import source_label
+from .community_visibility import community_db, problem_contributors
 from .admin_access import AdminActor, require
 from .config import settings
 from .db import connect, now
@@ -115,10 +117,13 @@ def listing(db: Db, actor: ListView, q: str = Query(default="", max_length=200),
     clause = "status='approved' AND (title LIKE ? ESCAPE '\\' OR CAST(id AS TEXT)=?)"
     if not q:
         clause, values = "status='approved'", ()
+    db.execute("BEGIN")
     rows = db.execute(f"SELECT {publications.SUMMARY_COLUMNS} FROM publications p WHERE {clause} "
                       "ORDER BY id LIMIT ? OFFSET ?", (*values, limit, offset)).fetchall()
     count = db.execute(f"SELECT count(*) FROM publications WHERE {clause}", values).fetchone()[0]
-    return {"data": {"items": [summary(row) for row in rows], "total": count}}
+    fields = publications.summary_fields_for(db, rows)
+    items = [{**summary(row), "source_label": publications.card_label(row, fields[row["id"]])} for row in rows]
+    return {"data": {"items": items, "total": count}}
 
 
 @router.get("/lookup")
@@ -149,13 +154,19 @@ def difficulty_detail(problem_id: Pid, db: Db, actor: Content,
 @router.get("/{problem_id}")
 def detail(problem_id: Pid, db: Db, actor: Content):
     revision = current(db, problem_id)
-    return {"data": {**summary(publications.find_problem(db, problem_id)), "document": json.loads(revision["document"]),
+    row = publications.find_problem(db, problem_id)
+    document = json.loads(revision["document"])
+    attribution.separate(document)
+    return {"data": {**summary(row), "document": document, "original_label": source_label(row, document),
                      "revision_detail": revision_metadata(revision)}}
 
 
 @router.get("/{problem_id}/statement")
 def statement(problem_id: Pid, db: Db, actor: Content):
-    return detail(problem_id, db, actor)
+    result = detail(problem_id, db, actor)
+    community_db(db)
+    result["data"]["reports"] = problem_contributors(db, problem_id, include_posts=True)
+    return result
 
 
 @router.patch("/{problem_id}/statement")

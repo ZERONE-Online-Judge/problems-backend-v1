@@ -25,6 +25,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import core_judge, revisions, sso, statistics, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
+from .attribution import META, contributors, separate, split_note
 from .catalog_sources import source_label
 from . import algorithm_topics, catalog_algorithms, difficulty
 from .community_visibility import community_db, problem_contributors
@@ -37,7 +38,6 @@ Db = Annotated[Connection, Depends(get_db)]
 ProblemId = Annotated[int, RoutePath(ge=1, le=2**63 - 1)]
 Reviewer = Annotated[ProblemsUser, Depends(require_reviewer)]
 SourceId = Annotated[str, Query(pattern=r"^[a-f0-9]{32}$")]
-META = re.compile(r"^\s*<!--ZOJ_META:(.*?)-->\s*", re.S)
 ASSET = re.compile(r"asset://(asset-[0-9]+)")
 MAX_PACKAGE = 2 * 1024**3
 CHUNK = 1024 * 1024
@@ -207,6 +207,8 @@ def prepare_request(path, digest, source_id, revision, author):
     from .catalog_migration import normalize_spec
     spec = normalize_spec(spec)
     spec_document = spec["document"]
+    spec_document.pop("attribution", None)  # Reserved for content managers.
+    separate(spec_document)
     catalog_algorithms.attach_editor_tags(path, spec_document)
     # Initial publications can spend minutes validating the package too. A
     # suspended account must not gain a new pending request from stale identity.
@@ -373,6 +375,7 @@ class SummaryFields:
     public: dict
     contest_title: str | None
     has_judge_inputs: bool
+    label_override: str | None = None
 
 
 def _summary_fields(document, spec) -> SummaryFields:
@@ -402,11 +405,18 @@ def _summary_fields(document, spec) -> SummaryFields:
         **difficulty_fields(document.get("difficulty"), document.get("difficulty_provisional")),
         "max_score": submission_sharing.maximum_score(spec),
         "languages": languages, "statement_languages": statement_languages,
-    }, contest_title if isinstance(contest_title, str) else None, _has_judge_inputs(spec))
+    }, contest_title if isinstance(contest_title, str) else None, _has_judge_inputs(spec),
+        document.get("attribution", {}).get("label"))
+
+
+def card_label(row, fields):
+    if fields.label_override is not None:
+        return fields.label_override or None
+    return source_label(row, {"contest_import": {"contest_title": fields.contest_title}})
 
 
 def _summary(row, fields, *, judging_enabled, review=False, stats=None, progress=None):
-    static, contest_title = fields.public, fields.contest_title
+    static = fields.public
     counts = dict.fromkeys(("submission_count", "accepted_count", "attempted_count", "solved_count"), 0) | (stats or {})
     value = {
         **static,
@@ -415,7 +425,7 @@ def _summary(row, fields, *, judging_enabled, review=False, stats=None, progress
         "revision_id": str(row["current_revision_id"]) if row["current_revision_id"] is not None else None,
         "revision_created_at": row["revision_created_at"] or row["reviewed_at"] or row["requested_at"],
         "author_name": row["author_name"],
-        "source_label": source_label(row, {"contest_import": {"contest_title": contest_title}}),
+        "source_label": card_label(row, fields),
         "source_kind": row["source_kind"] if row["source_kind"] in {"editor", "contest"} else None,
         "published_at": (row["reviewed_at"] or row["requested_at"]) if row["status"] == "approved" else None,
         "my_status": None, "my_score": None, "my_score_max": None, "has_solved": False,
@@ -433,7 +443,7 @@ def _summary(row, fields, *, judging_enabled, review=False, stats=None, progress
     return value
 
 
-def view(row, *, full=False, review=False, stats=None, progress=None):
+def view(row, *, full=False, review=False, stats=None, progress=None, reports=()):
     document = json.loads(row["document"])
     spec = json.loads(row["judge_spec"])
     media = document.get("assets", {})
@@ -446,20 +456,26 @@ def view(row, *, full=False, review=False, stats=None, progress=None):
     value = _summary(row, fields, judging_enabled=can_judge(row, spec, languages),
                      review=review, stats=stats, progress=progress)
     if full:
+        info = document.get("attribution", {})
+        sources = info.get("sources", {})
+        value["contributors"] = contributors(info, reports)
         translations = _translations(document)
         value["algorithms"] = catalog_algorithms.for_problem(row, document)
-        value.update(parse_statement(document.get("statement") or "", rewrite))
         value["default_language"] = document.get("default_language")
-        value["statement_translations"] = {
-            language: {"title": item.get("title") or "", **parse_statement(item.get("statement") or "", rewrite)}
-            for language, item in translations.items()
-        }
+        value.update(parse_statement(document.get("statement") or "", rewrite,
+                                     source=sources.get(value["default_language"] or "ko")))
+        value["statement_translations"] = {}
+        for language, item in translations.items():
+            translated = parse_statement(item.get("statement") or "", rewrite, source=sources.get(language))
+            if language not in sources and not translated["source"]:
+                translated["source"] = value["source"]
+            value["statement_translations"][language] = {"title": item.get("title") or "", **translated}
         value["language_resource_limits"] = language_resource_limits(spec, languages)
         value["effective_language_limits"] = effective_language_limits(spec, languages)
     return value
 
 
-def parse_statement(statement, rewrite):
+def parse_statement(statement, rewrite, *, source=None):
     metadata = {}
     match = META.match(statement)
     if match:
@@ -478,9 +494,11 @@ def parse_statement(statement, rewrite):
         return result
 
     examples = metadata.get("examples")
+    note, original = split_note(str(metadata.get("note") or ""))
     return {
+        "source": rewrite(original if source is None else source),
         "description": rewrite(statement), "input": rewrite(str(metadata.get("inputDescription") or "")),
-        "output": rewrite(str(metadata.get("outputDescription") or "")), "note": rewrite(str(metadata.get("note") or "")),
+        "output": rewrite(str(metadata.get("outputDescription") or "")), "note": rewrite(note),
         "examples": [
             example(item) for item in examples if isinstance(item, dict)
         ] if isinstance(examples, list) else [],
@@ -828,9 +846,8 @@ def detail(problem_id: ProblemId, db: Annotated[Connection, Depends(community_db
     db.execute("BEGIN")
     row = find_problem(db, problem_id)
     counts = statistics.problem_statistics(db, [problem_id])
-    problem = view(row, full=True, stats=counts.get(problem_id),
+    problem = view(row, full=True, stats=counts.get(problem_id), reports=problem_contributors(db, problem_id),
                    progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id))
-    problem["contributors"] = problem_contributors(db, problem_id)
     problem["can_edit_source"] = bool(viewer and owns_source(row, viewer.account_id))
     difficulty.add_detail(db, row, problem, viewer)
     catalog_algorithms.apply_partner_metadata(problem, problem_id)

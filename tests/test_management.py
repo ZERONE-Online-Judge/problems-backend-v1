@@ -315,3 +315,77 @@ def test_management_worker_builds_judge_and_case_candidates_and_exports_current_
     assert exported_manifest["problem"]["time_limit_ms"]==2000
     assert snapshot["verified"] is False
     assert len(candidates)==2
+
+
+def test_attribution_is_revisioned_and_localized_without_rewriting_judge_data(setup):
+    client, access, _, validated, _ = setup
+    path = BASE + "/1/statement"
+    doc = validated["document"]
+    doc["contest_import"] = {"contest_title": "Original Cup"}
+
+    def statement(note):
+        return "<!--ZOJ_META:" + json.dumps({"note": note, "inputDescription": "input"}) + "-->\nBody"
+
+    doc["statement"] = statement("<p>해설</p>\n\n출처 · [원문](https://example.org) · CC-BY")
+    doc["translations"]["en"] = {"title": "English", "statement": statement("Source · Original")}
+    with connect() as db:
+        db.execute("UPDATE publications SET document=? WHERE id=1", (json.dumps(doc),))
+
+    def public():
+        return client.get("/api/problems/1", headers={"Authorization": ""}).json()
+
+    def card():
+        return client.get("/api/problems", headers={"Authorization": ""}).json()["items"][0]
+
+    def save(rev, **changes):
+        return client.patch(path, json={"expected_revision": rev, "reason": "출처 수정", "changes": changes})
+
+    assert card()["source_label"] == "Original Cup"
+    assert public()["note"] == "<p>해설</p>"
+    assert public()["statement_translations"]["en"]["note"] == ""
+    first = client.get(path).json()["data"]
+    assert first["original_label"] == "Original Cup" and first["reports"] == []
+    data = first["document"]["attribution"]
+    assert data["sources"] == {"ko": "[원문](https://example.org) · CC-BY", "en": "Original"}
+    assert "example.org" not in first["document"]["statement"]
+    data.update(label="New Cup", credits=[{"kind": "author", "name": "Jane Doe"},
+                {"kind": "reviewer", "name": "@foo"}, {"kind": "correction", "name": "@bar"}])
+    data["sources"]["en"] = "New source"
+    access["permissions"].remove("problems.content.update")
+    assert save(1, attribution=data).status_code == 403
+    access["permissions"].add("problems.content.update")
+    assert save(1, attribution=dict(data, credits=data["credits"] * 2)).status_code == 422
+    assert save(1, attribution=dict(data, credits=[{"kind": "reviewer", "name": "@"}])).status_code == 422
+    assert save(1, attribution=data).status_code == 200
+    assert save(1, attribution=data).status_code == 409
+    assert save(2, statement="New statement").status_code == 200
+    item = public()
+    assert item["source"] == data["sources"]["ko"] and item["note"] == ""
+    assert item["statement_translations"]["en"]["source"] == "New source"
+    assert item["source_label"] == card()["source_label"] == "New Cup"
+    assert client.get(BASE).json()["data"]["items"][0]["source_label"] == "New Cup"
+    assert item["contributors"] == [{"kind": "author", "name": "Jane Doe"},
+                                    {"kind": "reviewer", "handle": "foo"}, {"kind": "correction", "handle": "bar"}]
+    assert save(3, attribution={"label": "", "credits": [], "sources": {}}).status_code == 200
+    assert not public()["source"] and not public()["contributors"] and card()["source_label"] is None
+    assert save(4, attribution={"label": None, "credits": [], "sources": {}}).status_code == 200
+    assert card()["source_label"] == "Original Cup"
+    with connect() as db:
+        assert db.execute("SELECT count(DISTINCT digest) FROM problem_revisions").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM problem_revision_audit").fetchone()[0] == 4
+
+
+@pytest.mark.parametrize("preserve_statement", [True, False])
+def test_changing_packages_preserves_attribution_override(setup, monkeypatch, preserve_statement):
+    client, *_ = setup
+    fields = {"label": "Spring Cup", "sources": {"ko": "Original event"},
+              "credits": [{"kind": "author", "name": "External"}]}
+    saved = client.patch(BASE + "/1/statement", json={
+        "expected_revision": 1, "reason": "기여자 등록", "changes": {"attribution": fields}})
+    assert saved.status_code == 200
+    proposal = client.post(BASE + "/1/proposals", json={
+        "kind": "package", "expected_revision": 2, "reason": "자료 수정", "preserve_statement": preserve_statement})
+    path = BASE + "/1/proposals/" + proposal.json()["data"]["id"]
+    validate(client, path, monkeypatch)
+    assert client.post(path + "/apply", json={"expected_revision": 2, "reason": "자료 적용"}).status_code == 200
+    assert client.get(BASE + "/1/statement").json()["data"]["document"]["attribution"] == fields

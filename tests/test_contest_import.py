@@ -111,8 +111,9 @@ def test_atomic_apply_preserves_metadata_reviews_source_order_and_is_idempotent(
         displayed = publications.parse_statement(document["statement"], lambda text: text)
         assert displayed["description"] == "원래 본문"
         assert displayed["input"] == "두 수" and displayed["examples"] == [{"input": "1 2\n", "output": "3\n", "note": ""}]
-        assert displayed["note"].startswith("기존 노트\n\n출처: [")
-        assert "https://contest.zoj.kr/contests/" in displayed["note"]
+        assert displayed["note"] == "기존 노트"
+        source = publications.view(row, full=True)["source"]
+        assert source.startswith("[") and "https://contest.zoj.kr/contests/" in source
         assert json.loads(row["judge_spec"])["language_resource_limits"] == {"cpp17": {"time_limit_ms": 1000}}
     sets = rows("workbooks")
     coss = next(row for row in sets if row["title"].endswith("COSS"))
@@ -209,7 +210,7 @@ def test_operator_and_dry_run_hash_are_verified(fixture):
     assert rows("publications") == []
 
 
-def test_only_matching_division_query_is_allowed_and_preserved_in_source_note(fixture):
+def test_only_matching_division_query_is_allowed_and_preserved_in_source(fixture):
     path, value, save, _, _ = fixture
     problem = value["contests"][0]["problems"][0]
     division = str(uuid4())
@@ -217,7 +218,9 @@ def test_only_matching_division_query_is_allowed_and_preserved_in_source_note(fi
     problem.update(division_id=division, division_name="MOSS", source_url=original + "?divisionId=" + division)
     save()
     with tool.prepare_import(path) as plan:
-        assert "?divisionId=" + division in plan["groups"][0]["document"]["statement"]
+        document = plan["groups"][0]["document"]
+        assert "?divisionId=" + division in document["attribution"]["sources"]["ko"]
+        assert "?divisionId=" not in document["statement"]
     for query in ("?divisionId=" + str(uuid4()), "?divisionId=" + division + "&extra=1", "?divisionId=" + division + "&divisionId=" + division):
         problem["source_url"] = original + query
         save()

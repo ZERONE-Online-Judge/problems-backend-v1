@@ -326,8 +326,8 @@ def test_attribution_is_revisioned_and_localized_without_rewriting_judge_data(se
     def statement(note):
         return "<!--ZOJ_META:" + json.dumps({"note": note, "inputDescription": "input"}) + "-->\nBody"
 
-    doc["statement"] = statement("<p>해설</p>\n\n출처 · [원문](https://example.org) · CC-BY")
-    doc["translations"]["en"] = {"title": "English", "statement": statement("Source · Original")}
+    doc["statement"] = statement("<p>해설</p>\n\n출처 · [원문](https://example.org) · CC-BY · 한국어 번역 및 편집 ZOJ")
+    doc["translations"]["en"] = {"title": "English", "statement": statement("Source · Original · Formatting by ZOJ")}
     with connect() as db:
         db.execute("UPDATE publications SET document=? WHERE id=1", (json.dumps(doc),))
 
@@ -347,6 +347,9 @@ def test_attribution_is_revisioned_and_localized_without_rewriting_judge_data(se
     assert first["original_label"] == "Original Cup" and first["reports"] == []
     data = first["document"]["attribution"]
     assert data["sources"] == {"ko": "[원문](https://example.org) · CC-BY", "en": "Original"}
+    assert public()["source"] == data["sources"]["ko"]
+    assert public()["statement_translations"]["en"]["source"] == "Original"
+    assert public()["contributors"] == data["credits"] == [{"kind": "ko_translation_edit", "name": "ZOJ"}]
     assert "example.org" not in first["document"]["statement"]
     data.update(label="New Cup", credits=[{"kind": "author", "name": "Jane Doe"},
                 {"kind": "reviewer", "name": "@foo"}, {"kind": "correction", "name": "@bar"}])

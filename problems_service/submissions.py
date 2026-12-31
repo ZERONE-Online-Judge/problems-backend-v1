@@ -21,7 +21,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import difficulty, core_judge, judge_batches, judge_status, revisions, submission_sharing, upstream
+from . import difficulty, core_judge, judge_batches, judge_status, rejudging, revisions, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
 from .db import connect, get_db, now
 from .publications import SOURCE_NAMES, ProblemId, can_judge, difficulty_fields, find_problem, programming_languages
@@ -301,6 +301,96 @@ def update_sharing(submission_id: str, body: SharingSettings, db: Db, viewer: Me
     return result
 
 
+class RejudgeProblem(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+    expected_revision: int = Field(ge=1)
+    expected_selection: str = Field(pattern=r"^[0-9a-f]{64}$")
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@router.get("/problems/{problem_id}/rejudge-preview")
+def preview_problem_rejudge(problem_id: ProblemId, response: Response, db: Db, viewer: Member):
+    if not can_rejudge(viewer):
+        raise HTTPException(403, "문제집 재채점 권한이 필요합니다.")
+    response.headers["Cache-Control"] = "private, no-store"
+    db.execute("BEGIN")
+    plan, _ = rejudging.plan_all(db, problem_id)
+    return plan
+
+
+@router.post("/problems/{problem_id}/rejudge", status_code=202)
+def rejudge_problem(problem_id: ProblemId, body: RejudgeProblem, db: Db, viewer: Member):
+    if not can_rejudge(viewer):
+        raise HTTPException(403, "문제집 재채점 권한이 필요합니다.")
+    identifier = rejudging.enqueue_all(
+        db, problem_id, actor=viewer.account_id, reason=body.reason,
+        expected_revision=body.expected_revision, expected_selection=body.expected_selection,
+    )
+    result = rejudging.receipt(db, identifier)
+    db.commit()
+    return result
+
+
+class RejudgeSubmission(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+    expected_revision: int = Field(ge=1)
+    expected_updated_at: str = Field(min_length=1, max_length=64)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+def can_rejudge(viewer):
+    return bool(viewer and (viewer.is_service_master or (
+        viewer.can_access_admin and "problems.rejudge" in viewer.permissions)))
+
+
+def add_rejudge_controls(db, items, viewer):
+    if not items or not can_rejudge(viewer):
+        return
+    # Keep the public feed unchanged for everyone else, and do one lookup per page.
+    rows = db.execute(f"""
+        SELECT submissions.id, publications.revision_number, submissions.problem_revision_id, submissions.lease_until,
+               EXISTS(SELECT 1 FROM rejudge_items WHERE submission_id=submissions.id
+                      AND status IN ('waiting','running')) AS pending
+        FROM submissions JOIN publications ON publications.id=submissions.problem_id
+        WHERE submissions.id IN (SELECT value FROM json_each(?))
+          AND publications.status='approved' AND {PUBLIC_AUTHOR_SQL}
+    """, (json.dumps([item["id"] for item in items]),))
+    targets = {row["id"]: row for row in rows}
+    timestamp = time.time()
+    for item in items:
+        row = targets.get(item["id"])
+        if row is not None:
+            item["rejudge"] = {
+                "revision": row["revision_number"] or 1,
+                "pending": bool(row["pending"]),
+                "available": bool(row["problem_revision_id"] and item["rejudge_allowed"]
+                                  and not row["pending"] and item["status"] in FINAL
+                                  and row["lease_until"] <= timestamp and core_judge.enabled()),
+            }
+
+
+@router.post("/submissions/{submission_id}/rejudge", status_code=202)
+def rejudge_submission(submission_id: str, body: RejudgeSubmission, db: Db, viewer: Member):
+    if not can_rejudge(viewer):
+        raise HTTPException(403, "문제집 재채점 권한이 필요합니다.")
+    db.execute("BEGIN IMMEDIATE")
+    sub = db.execute(f"""SELECT id,problem_id,problem_revision_id,status,lease_until,execution_id,
+                         language,language_catalog,language_catalog_digest,updated_at
+                         FROM submissions WHERE id=? AND {PUBLIC_AUTHOR_SQL}""", (submission_id,)).fetchone()
+    if not sub:
+        raise HTTPException(404, "제출을 찾을 수 없습니다.")
+    if sub["updated_at"] != body.expected_updated_at:
+        raise HTTPException(409, "제출 상태가 변경되었습니다. 새로고침 후 다시 시도해 주세요.")
+    batch = db.execute("""SELECT operation_id FROM submission_batch_runs WHERE submission_id=?
+                          ORDER BY batch_index LIMIT 1""", (submission_id,)).fetchone()
+    result = rejudging.enqueue_single(
+        db, sub, operation=batch["operation_id"] if batch else sub["execution_id"] or sub["id"],
+        actor=viewer.account_id, reason=body.reason, expected_revision=body.expected_revision,
+    )
+    db.commit()
+    return result
+
+
 @router.get("/public/submissions")
 def public_submissions(
     db: Db, response: Response,
@@ -390,6 +480,7 @@ def public_submissions(
     difficulty.apply_assignments(items, "problem_id")
     estimate_rows(db,rows,items,queue)
     response.headers["Cache-Control"] = "no-store"
+    add_rejudge_controls(db, items, viewer)
     return {
         "items": items, "total": total,
         "queue": {"waiting_count": max(counts["waiting_count"], queue.waiting_count) if queue else counts["waiting_count"],
@@ -424,6 +515,7 @@ def history(
     ).fetchall()
     items = tiered(rows, lambda row: view(row, viewer=viewer), "account_id")
     estimate_rows(db,rows,items,judge_status.snapshot() if any(row["status"]=="waiting" for row in rows) else None)
+    add_rejudge_controls(db, items, viewer)
     return {"items": items, "total": total}
 
 
@@ -474,7 +566,11 @@ def problem_history(
     solved = viewer is not None and submission_sharing.personal_progress(db,[problem_id],viewer)[problem_id]["has_solved"]
     items = tiered(rows, lambda row: view(row, viewer=viewer, solved=solved), "account_id")
     estimate_rows(db,rows,items,judge_status.snapshot() if any(row["status"]=="waiting" for row in rows) else None)
-    return {"items":items,"total":total}
+    add_rejudge_controls(db, items, viewer)
+    result = {"items": items, "total": total}
+    if scope == "all" and can_rejudge(viewer):
+        result["bulk_rejudge"] = {"latest": rejudging.latest_bulk(db, problem_id)}
+    return result
 
 
 @router.get("/submissions/{submission_id}")

@@ -3,6 +3,7 @@ from .judge_catalog import CATALOG_ID, CATALOG_DIGEST
 """Bounded manual rejudging with immutable previous execution receipts."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -12,6 +13,7 @@ from fastapi import HTTPException
 
 from . import core_judge, revisions
 from .db import connect, now
+from .operator_badges import PUBLIC_AUTHOR_SQL
 
 
 FINAL = {"accepted","wrong_answer","compile_error","runtime_error","time_limit_exceeded",
@@ -19,6 +21,110 @@ FINAL = {"accepted","wrong_answer","compile_error","runtime_error","time_limit_e
 ACTIVE = {"waiting","preparing","judging"}
 MAX_ACTIVE_REJUDGES = 4
 log = logging.getLogger(__name__)
+
+
+def single_blocked(db, sub):
+    if not current_catalog(sub) or sub["problem_revision_id"] is None:
+        return "이전 채점 환경의 제출은 재채점할 수 없습니다."
+    if (
+        sub["status"] not in FINAL
+        or sub["lease_until"] > time.time()
+        or db.execute(
+            "SELECT 1 FROM rejudge_items WHERE submission_id=? AND status IN ('waiting','running')",
+            (sub["id"],),
+        ).fetchone()
+    ):
+        return "이미 채점 또는 재채점 중입니다."
+    if not db.execute(
+        "SELECT 1 FROM publications WHERE id=? AND status='approved'", (sub["problem_id"],)
+    ).fetchone():
+        return "현재 공개된 문제만 재채점할 수 있습니다."
+    if not core_judge.enabled():
+        return "공용 채점 연결을 확인해 주세요."
+    return None
+
+
+def enqueue_single(db, sub, *, operation, actor, reason, expected_revision=None):
+    """Called with the submission selected under BEGIN IMMEDIATE by both entry points."""
+    blocked = single_blocked(db, sub)
+    if blocked:
+        raise HTTPException(409, blocked)
+    target = revisions.ensure_current_revision(db, sub["problem_id"])
+    if expected_revision is not None and target["number"] != expected_revision:
+        raise HTTPException(409, "문제 버전이 변경되었습니다. 새로고침 후 다시 시도해 주세요.")
+    identifier, timestamp = uuid4().hex, now()
+    db.execute(
+        "INSERT INTO rejudge_requests VALUES(?,?,?,?,?,?,?,?)",
+        (identifier, sub["problem_id"], target["id"], actor, reason, "queued", timestamp, timestamp),
+    )
+    db.execute("INSERT INTO submission_rejudges VALUES(?,?)", (identifier, operation))
+    db.execute(
+        """INSERT INTO rejudge_items(request_id,submission_id,execution_id,target_revision_id,status)
+                  VALUES(?,?,?,?,'waiting')""",
+        (identifier, sub["id"], uuid4().hex, target["id"]),
+    )
+    return {"id": identifier, "status": "queued", "submission_id": sub["id"]}
+
+
+def latest_bulk(db, problem_id):
+    # Includes the older-revision-only action in problem management.
+    row = db.execute("""
+        SELECT r.id FROM rejudge_requests r
+        JOIN rejudge_legacy_skips b ON b.request_id=r.id
+        WHERE r.problem_id=?
+        ORDER BY (r.status IN ('queued','running')) DESC, r.created_at DESC LIMIT 1
+    """, (problem_id,)).fetchone()
+    return receipt(db, row["id"]) if row else None
+
+
+def plan_all(db, problem_id):
+    """Snapshot the entire public problem history, independent of list filters."""
+    if not core_judge.enabled():
+        raise HTTPException(503, "공용 채점 연결을 확인해 주세요.")
+    problem = db.execute(
+        "SELECT revision_number FROM publications WHERE id=? AND status='approved'", (problem_id,)
+    ).fetchone()
+    if not problem:
+        raise HTTPException(404, "공개된 문제를 찾을 수 없습니다.")
+    latest = latest_bulk(db, problem_id)
+    if latest and latest["status"] in ("queued", "running"):
+        raise HTTPException(409, "이 문제의 일괄 재채점이 이미 진행 중입니다.")
+    rows = db.execute(f"""
+        SELECT id, problem_revision_id, status, language, language_catalog, language_catalog_digest,
+               lease_until, updated_at, EXISTS(
+                   SELECT 1 FROM rejudge_items WHERE submission_id=submissions.id
+                   AND status IN ('waiting','running')
+               ) AS pending
+        FROM submissions WHERE problem_id=? AND {PUBLIC_AUTHOR_SQL} ORDER BY id
+    """, (problem_id,))
+    eligible = []
+    legacy = busy = 0
+    timestamp = time.time()
+    selection = hashlib.sha256()
+    for row in rows:
+        if not row["problem_revision_id"] or not current_catalog(row):
+            legacy += 1
+        elif row["status"] not in FINAL or row["lease_until"] > timestamp or row["pending"]:
+            busy += 1
+        else:
+            eligible.append(row["id"])
+            selection.update(json.dumps([row["id"], row["updated_at"]]).encode())
+    return {
+        "revision": problem["revision_number"] or 1,
+        "eligible": len(eligible), "busy": busy, "legacy": legacy,
+        "selection": selection.hexdigest(),
+    }, eligible
+
+
+def enqueue_all(db, problem_id, *, expected_revision, expected_selection, actor, reason):
+    db.execute("BEGIN IMMEDIATE")
+    plan, identifiers = plan_all(db, problem_id)
+    if plan["revision"] != expected_revision or plan["selection"] != expected_selection:
+        raise HTTPException(409, "문제 버전이나 대상 제출이 변경되었습니다. 재채점 대상을 다시 확인해 주세요.")
+    if not identifiers:
+        raise HTTPException(409, "재채점할 수 있는 제출이 없습니다.")
+    target = revisions.ensure_current_revision(db, problem_id)
+    return _queue_bulk(db, problem_id, target["id"], actor, reason, identifiers, plan["legacy"])
 
 
 def enqueue(db, problem_id, *, expected_revision, actor, reason):
@@ -49,16 +155,21 @@ def enqueue(db, problem_id, *, expected_revision, actor, reason):
                AND NOT EXISTS(SELECT 1 FROM rejudge_items WHERE submission_id=submissions.id
                               AND target_revision_id=? AND status IN ('waiting','running'))""",
              (problem_id,target["number"],target["id"])).fetchall()
-    identifier,timestamp=uuid4().hex,now()
     skipped_legacy = sum(not current_catalog(row) for row in rows)
     rows = [row for row in rows if current_catalog(row)]
     if not rows and skipped_legacy:
         raise HTTPException(409, detail={"code":"legacy_submission_immutable", "message":"선택한 제출은 이전 채점 환경의 기록으로 보존되며 재채점할 수 없습니다.", "skipped_legacy":skipped_legacy})
+    return _queue_bulk(db, problem_id, target["id"], actor, reason, [row["id"] for row in rows], skipped_legacy)
+
+
+def _queue_bulk(db, problem_id, revision_id, actor, reason, identifiers, skipped_legacy):
+    identifier, timestamp = uuid4().hex, now()
     db.execute("INSERT INTO rejudge_requests VALUES(?,?,?,?,?,?,?,?)",
-               (identifier,problem_id,target["id"],actor,reason.strip(),"queued" if rows else "completed",timestamp,timestamp))
+               (identifier, problem_id, revision_id, actor, reason.strip(),
+                "queued" if identifiers else "completed", timestamp, timestamp))
     db.execute("INSERT INTO rejudge_legacy_skips(request_id,skipped_count) VALUES(?,?)", (identifier,skipped_legacy))
     db.executemany("INSERT INTO rejudge_items(request_id,submission_id,execution_id,target_revision_id,status) VALUES(?,?,?,?,'waiting')",
-                   [(identifier,row["id"],uuid4().hex,target["id"]) for row in rows])
+                   ((identifier, item, uuid4().hex, revision_id) for item in identifiers))
     return identifier
 
 
@@ -96,7 +207,7 @@ def process_one():
         db.execute("BEGIN IMMEDIATE")
         # Complete existing executions before starting new ones. Old in-flight
         # submissions keep their original Core jobs until they are terminal.
-        rows = db.execute("""SELECT item.*,request.target_revision_id,request.actor FROM rejudge_items AS item
+        rows = db.execute("""SELECT item.*,request.target_revision_id,request.actor,request.created_at AS requested_at FROM rejudge_items AS item
               JOIN rejudge_requests AS request ON request.id=item.request_id
               JOIN submissions ON submissions.id=item.submission_id
               WHERE request.status IN ('queued','running') AND (
@@ -123,8 +234,11 @@ def process_one():
             return False
         target = db.execute("SELECT * FROM problem_revisions WHERE id=?", (item["target_revision_id"],)).fetchone()
         previous = db.execute("SELECT number FROM problem_revisions WHERE id=?", (parent["problem_revision_id"],)).fetchone()
-        single = db.execute("SELECT 1 FROM submission_rejudges WHERE request_id=?", (item["request_id"],)).fetchone()
-        if previous["number"] > target["number"] or (previous["number"] == target["number"] and not single):
+        # A single retry or an explicit full run may target the same revision.
+        # Do not replay a verdict already refreshed after the request was queued.
+        if previous["number"] > target["number"] or (
+            previous["number"] == target["number"] and parent["updated_at"] > item["requested_at"]
+        ):
             db.execute("UPDATE rejudge_items SET status='skipped',finished_at=? WHERE request_id=? AND submission_id=?", (now(),item["request_id"],item["submission_id"]))
         else:
             _archive(db,parent,item["request_id"])

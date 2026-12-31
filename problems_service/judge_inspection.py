@@ -2,17 +2,13 @@
 
 import hashlib
 import json
-import time
 import zipfile
-from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import core_judge, publications, rejudging, revisions
-from .db import now
+from . import publications, rejudging
 from .package_reader import open_package
-from .submission_catalog import current
 
 router = APIRouter()
 PREVIEW = 64 * 1024
@@ -52,24 +48,7 @@ def resolve(db, body):
 def disabled(db, sub, batch):
     if batch["archived"]:
         return "이전 채점 기록입니다. 최근 기록에서 재채점해 주세요."
-    if not current(sub) or sub["problem_revision_id"] is None:
-        return "이전 채점 환경의 제출은 재채점할 수 없습니다."
-    if (
-        sub["status"] not in rejudging.FINAL
-        or sub["lease_until"] > time.time()
-        or db.execute(
-            "SELECT 1 FROM rejudge_items WHERE submission_id=? AND status IN ('waiting','running')",
-            (sub["id"],),
-        ).fetchone()
-    ):
-        return "이미 채점 또는 재채점 중입니다."
-    if not db.execute(
-        "SELECT 1 FROM publications WHERE id=? AND status='approved'", (sub["problem_id"],)
-    ).fetchone():
-        return "현재 공개된 문제만 재채점할 수 있습니다."
-    if not core_judge.enabled():
-        return "공용 채점 연결을 확인해 주세요."
-    return None
+    return rejudging.single_blocked(db, sub)
 
 
 def preview(package, path):
@@ -118,29 +97,8 @@ def retry(body: Retry, db: publications.Db):
     # Recheck operation ownership under the same write lock as the queue insert.
     db.execute("BEGIN IMMEDIATE")
     sub, batch = resolve(db, body)
-    blocked = disabled(db, sub, batch)
-    if blocked:
-        raise HTTPException(409, blocked)
-    target = revisions.ensure_current_revision(db, sub["problem_id"])
-    identifier, timestamp = uuid4().hex, now()
-    db.execute(
-        "INSERT INTO rejudge_requests VALUES(?,?,?,?,?,?,?,?)",
-        (
-            identifier,
-            sub["problem_id"],
-            target["id"],
-            body.actor_id,
-            body.reason,
-            "queued",
-            timestamp,
-            timestamp,
-        ),
-    )
-    db.execute("INSERT INTO submission_rejudges VALUES(?,?)", (identifier, body.operation))
-    db.execute(
-        """INSERT INTO rejudge_items(request_id,submission_id,execution_id,target_revision_id,status)
-                  VALUES(?,?,?,?,'waiting')""",
-        (identifier, sub["id"], uuid4().hex, target["id"]),
-    )
+    if batch["archived"]:
+        raise HTTPException(409, disabled(db, sub, batch))
+    result = rejudging.enqueue_single(db, sub, operation=body.operation, actor=body.actor_id, reason=body.reason)
     db.commit()
-    return {"data": {"id": identifier, "status": "queued", "submission_id": sub["id"]}}
+    return {"data": result}

@@ -458,3 +458,123 @@ def test_upgrade_problem_local_numbers_preserves_sources_receipts_and_sharing(sh
         rows = browser.get(path, headers=headers("author")).json()["items"]
         assert [row["submission_number"] for row in rows] == expected
     assert browser.get("/api/submissions/" + first["id"], headers=headers("author")).json()["submission_number"] == 2
+
+
+def test_rejudge_from_status_requires_authority_and_archives_only_selected_receipt(sharing):
+    from problems_service import rejudging
+
+    browser, users = sharing
+    users['staff'] = users['manager'].model_copy(update={
+        'account_id': 'staff', 'permissions': ['problems.rejudge']})
+    first, second = create(browser)['id'], create(browser)['id']
+    finish(first, "wrong_answer", 0)
+    finish(second)
+    path = f'/api/submissions/{first}/rejudge'
+
+    def item(user, feed='/api/public/submissions'):
+        result = browser.get(feed, headers=headers(user) if user else {})
+        assert 'private-source-marker' not in result.text
+        return next(entry for entry in result.json()['items'] if entry['id'] == first)
+
+    for feed in ('/api/public/submissions', '/api/problems/1/submissions'):
+        for user in (None, 'manager', 'author'):
+            assert 'rejudge' not in item(user, feed)
+        row = item('staff', feed)
+        assert row['rejudge'] == {'revision': 1, 'pending': False, 'available': True}
+    body = dict(expected_revision=1, expected_updated_at=row['updated_at'], reason='  테스트 오류 수정  ')
+    assert browser.post(path, json=body).status_code == 401
+    for user in ('manager', 'author', 'reader'):
+        assert browser.post(path, headers=headers(user), json=body).status_code == 403
+
+    def submit(**changes):
+        return browser.post(path, headers=headers('staff'), json=dict(body, **changes))
+
+    assert submit(reason="  ").status_code == 422
+    assert submit(actor='other').status_code == 422
+    assert submit(expected_revision=2).status_code == 409
+    assert submit(expected_updated_at='stale').status_code == 409
+    response = submit()
+    assert response.status_code == 202, response.text
+    assert response.json()['submission_id'] == first
+    assert submit().status_code == 409
+    assert item('staff')['rejudge'] == {'revision': 1, 'pending': True, 'available': False}
+    rejudging.process_one()
+    with connect() as db:
+        assert tuple(db.execute('SELECT actor,reason FROM rejudge_requests').fetchone()) == ('staff', '테스트 오류 수정')
+        assert dict(db.execute('SELECT id,status FROM submissions')) == {first: 'waiting', second: 'accepted'}
+        archived = db.execute('SELECT submission_id,receipt FROM submission_attempts').fetchall()
+        assert len(archived) == 1 and archived[0]['submission_id'] == first
+        assert json.loads(archived[0]['receipt'])['status'] == 'wrong_answer'
+
+
+def test_problem_rejudge_snapshots_all_pages_and_versions_without_rerunning_busy_jobs(sharing, monkeypatch):
+    from problems_service import core_judge, rejudging
+    from test_rejudging import final
+    from test_revisions import change_statement
+
+    browser, users = sharing
+    users['staff'] = users['manager'].model_copy(update={
+        'account_id': 'staff', 'permissions': ['problems.rejudge']})
+    users['other'] = users['other'].model_copy(update={'permissions': ['problems.rejudge']})
+    staff = headers('staff')
+    base = '/api/problems/1'
+    feed = base + '/submissions?scope=all&limit=1&handle=reader'
+    url = base + '/rejudge'
+    first = create(browser)['id']
+    finish(first)
+    change_statement(title='Corrected')
+    second = create(browser, 'reader')['id']
+    finish(second, 'wrong_answer', 0)
+    legacy = create(browser)['id']
+    finish(legacy)
+    hidden = create(browser)['id']
+    finish(hidden)
+    busy = create(browser)['id']
+    another_problem()
+    unrelated = create(browser, problem_id=2)['id']
+    finish(unrelated)
+    with connect() as db:
+        db.execute("UPDATE submissions SET language_catalog='legacy-v1' WHERE id=?", (legacy,))
+        db.execute("UPDATE submissions SET author_handle='admin' WHERE id=?", (hidden,))
+
+    def preview():
+        response = browser.get(url + '-preview', headers=staff)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert browser.get(url + '-preview').status_code == 401
+    plan = preview()
+    assert (plan['revision'], plan['eligible'], plan['busy'], plan['legacy']) == (2, 2, 1, 1)
+    body = dict(expected_revision=2, expected_selection=plan['selection'], reason='전체 재채점 확인')
+    for user in ('manager', 'other', 'author'):
+        assert browser.get(url + '-preview', headers=headers(user)).status_code == 403
+        assert browser.post(url, headers=headers(user), json=body).status_code == 403
+        assert 'bulk_rejudge' not in browser.get(feed, headers=headers(user)).json()
+    assert browser.post(url, headers=staff, json=dict(body, reason=' ')).status_code == 422
+    assert browser.post(url, headers=staff, json=dict(body, expected_revision=1)).status_code == 409
+    finish(second)
+    assert browser.post(url, headers=staff, json=body).status_code == 409
+    body.update(expected_selection=preview()['selection'])
+    response = browser.post(url, headers=staff, json=body)
+    assert response.status_code == 202, response.text
+    assert response.json()['total'] == 2 and response.json()['skipped_legacy'] == 1
+    assert browser.post(url, headers=staff, json=body).status_code == 409
+    page = browser.get(feed, headers=staff).json()
+    assert page['total'] == 1 and page['bulk_rejudge']['latest']['total'] == 2
+    assert page['items'][0]['rejudge']['pending']
+    with connect() as db:
+        assert {r[0] for r in db.execute("SELECT submission_id FROM rejudge_items")} == {first, second}
+        assert db.execute('SELECT count(*) FROM rejudge_requests').fetchone()[0] == 1
+    # Let the existing waiting submission finish independently.
+    finish(busy)
+    monkeypatch.setattr(core_judge, 'submit_snapshot', lambda op, snapshot, **kwargs: final(op))
+    for _ in range(2):
+        assert rejudging.process_one()
+        assert submissions.process_one()
+        assert rejudging.process_one()
+    with connect() as db:
+        assert {r[0] for r in db.execute('SELECT submission_id FROM submission_attempts')} == {first, second}
+    latest = browser.get(feed, headers=staff).json()['bulk_rejudge']['latest']
+    assert latest['status'] == 'completed' and latest['completed'] == 2
+    assert latest['failed'] == latest['skipped'] == 0
+    assert browser.post(url, headers=staff, json=body).status_code == 409

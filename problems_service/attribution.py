@@ -14,7 +14,7 @@ SOURCE = re.compile(
     r"^[ \t]*(?P<p><p>)?(?:출처|source|出典|来源)[ \t]*[·:：][ \t]*"
     r"(?P<text>[^\r\n]+?)(?(p)</p>)[ \t]*$", re.I
 )
-Role = Literal["author", "reviewer", "translator", "correction", "data", "statement",
+Role = Literal["author", "reviewer", "translator", "ko_translation_edit", "editing", "correction", "data", "statement",
                "translation", "judge", "improvement"]
 Language = Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9-]{0,99}$")]
 
@@ -66,6 +66,23 @@ def split_note(note):
     return body.rstrip(), match["text"].strip()
 
 
+def separate_editorial_credit(info):
+    # These two suffixes describe the same ZOJ adaptation in imported archives.
+    # Match complete final fields only. Titles and license links stay intact.
+    notices = {"한국어 번역 및 편집 ZOJ": "ko_translation_edit", "Formatting by ZOJ": "editing"}
+    found = set()
+    for language, source in info["sources"].items():
+        text, _, suffix = source.rpartition(" · ")
+        if text and suffix in notices:
+            info["sources"][language] = text.rstrip()
+            found.add(notices[suffix])
+    if found:
+        kind = "ko_translation_edit" if "ko_translation_edit" in found else "editing"
+        credit = {"kind": kind, "name": "ZOJ"}
+        if credit not in info["credits"]:
+            info["credits"].append(credit)
+
+
 def separate(document):
     """Normalize a freshly deserialized document for management and future edits."""
     info = document.setdefault("attribution", {"label": None, "sources": {}, "credits": []})
@@ -87,6 +104,7 @@ def separate(document):
             metadata["note"] = note
             serialized = json.dumps(metadata, ensure_ascii=False, separators=(",", ":")).replace("-->", r"--\u003e")
             version["statement"] = statement[:match.start(1)] + serialized + statement[match.end(1):]
+    separate_editorial_credit(info)
     return info
 
 

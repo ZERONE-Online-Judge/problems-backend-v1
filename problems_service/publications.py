@@ -456,8 +456,8 @@ def view(row, *, full=False, review=False, stats=None, progress=None, reports=()
     value = _summary(row, fields, judging_enabled=can_judge(row, spec, languages),
                      review=review, stats=stats, progress=progress)
     if full:
-        info = document.get("attribution", {})
-        sources = info.get("sources", {})
+        info = separate(document)
+        sources = info["sources"]
         value["contributors"] = contributors(info, reports)
         translations = _translations(document)
         value["algorithms"] = catalog_algorithms.for_problem(row, document)

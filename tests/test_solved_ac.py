@@ -970,3 +970,56 @@ def test_contest_qualifications_use_only_visible_cached_stats(enabled):
     with links.store() as db:
         db.execute("UPDATE links SET checked=0")
     assert snapshot() == {}
+
+
+def test_sso_image_offer_is_once_even_after_relink(enabled):
+    client, fake = enabled
+    def complete():
+        return links.sso_operation("complete", "author", {**begin(client), "zoj_handle": "author"})
+
+    assert complete()["offer_images"] is True
+    assert "offer_images" not in links.sso_operation("status", "author", {})
+    links.withdraw("author")
+    links.forget("author")
+    fake.keys.clear()
+    assert "offer_images" not in complete()
+
+
+def test_image_offer_survives_checking_and_is_private_to_sso(enabled):
+    client, fake = enabled
+    fake.profile_stats = {"profileImageUrl": "private-photo", "background": {
+        "backgroundImageUrl": "banner", "fallbackBackgroundImageUrl": "fallback",
+        "backgroundVideoUrl": "video"}}
+    result = finish(client)
+    assert result.json()["phase"] == "active"
+    assert "private-photo" not in result.text and "offer_images" not in result.json()
+    assert "offer_images" not in links.sso_link_status("author", {"phase": "checking"})
+    assert links.sso_operation("status", "author", {})["offer_images"] is True
+    assert "offer_images" not in links.sso_operation("status", "author", {})
+    assert links.sso_operation("profile-image", "author", {"kind": "avatar"}) == {"urls": ["private-photo"]}
+    assert links.sso_operation("profile-image", "author", {"kind": "banner"}) == {"urls": ["banner", "fallback"]}
+    fake.profile_stats = {"profileImageUrl": 42, "background": False}
+    for kind in ("avatar", "banner"):
+        assert links.sso_operation("profile-image", "author", {"kind": kind}) == {"urls": []}
+
+
+def test_images_require_current_verified_owner_and_consent(enabled):
+    from fastapi import HTTPException
+
+    client, fake = enabled
+    assert finish(client).json()["phase"] == "active"
+
+    def denied(owner):
+        with pytest.raises(HTTPException) as exc:
+            links.sso_operation("profile-image", owner, {"kind": "avatar"})
+        assert exc.value.status_code == 409
+
+    denied("other")
+    fake.remote_id += 1
+    denied("author")
+    fake.remote_id -= 1
+    with links.store() as db:
+        db.execute("UPDATE links SET consent=0")
+    denied("author")
+    links.withdraw("author")
+    denied("author")

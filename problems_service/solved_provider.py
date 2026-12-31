@@ -47,6 +47,8 @@ class Profile(User):
     rating: int = Field(ge=0)
     tier: int | None = Field(ge=0, le=31)
     affiliations: list | None = None
+    profile_image_url: str | None = Field(None, alias="profileImageUrl", max_length=2048)
+    background: dict | None = None
     class_level: int | None = Field(None, alias="class", ge=0)
     class_plus: bool | None = Field(None, alias="classPlus")
     class_star: bool | None = Field(None, alias="classStar")
@@ -56,10 +58,10 @@ class Profile(User):
     max_streak: int | None = Field(None, alias="maxStreak", ge=0)
 
     @field_validator("class_level", "class_plus", "class_star", "class_stars", "solved_count",
-                     "current_streak", "max_streak", mode="wrap")
+                     "current_streak", "max_streak", "profile_image_url", "background", mode="wrap")
     @classmethod
-    def optional_stat(cls, value, validate):
-        # A bad optional statistic must not break identity checks or judge sync.
+    def optional_field(cls, value, validate):
+        # A bad optional field must not break identity checks or judge sync.
         try:
             return validate(value)
         except ValidationError:

@@ -50,6 +50,7 @@ def initialize():
         CREATE TABLE IF NOT EXISTS identities (
             owner TEXT PRIMARY KEY, account_key TEXT NOT NULL UNIQUE
         );
+        CREATE TABLE IF NOT EXISTS pending_image_offers (owner TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS grants (
             owner TEXT PRIMARY KEY, state TEXT NOT NULL, proof TEXT NOT NULL, expires INTEGER NOT NULL
         );
@@ -385,6 +386,10 @@ def bind(owner, user, token, zoj_handle):
             key += "-" + secrets.token_hex(4)
         db.execute("""INSERT INTO identities(owner,account_key) VALUES(?,?)
                       ON CONFLICT(owner) DO UPDATE SET account_key=excluded.account_key""", (owner, key))
+        # Identities survive unlinking. Only new users get the first-link prompt,
+        # and a failed approval must not consume it.
+        if identity is None:
+            db.execute("INSERT OR IGNORE INTO pending_image_offers(owner) VALUES(?)", (owner,))
         inserted = db.execute("""INSERT OR IGNORE INTO links
             (owner, account_key, remote_id, phase, consent, linked)
             VALUES(?,?,?,'checking',?,?)""", (owner, key, user.id, CONSENT, int(time.time())))
@@ -507,6 +512,32 @@ def login_owner(remote_id):
         return row["owner"]
 
 
+def sso_link_status(owner, result):
+    # Only the SSO linking screen consumes the offer, including delayed approval.
+    if result["phase"] == "active":
+        with store() as db:
+            if db.execute("DELETE FROM pending_image_offers WHERE owner=?", (owner,)).rowcount:
+                return {**result, "offer_images": True}
+    return result
+
+
+def profile_image_sources(owner, kind):
+    """Resolve only the signed-in owner's current link. Never expose URLs in public stats."""
+    if kind not in ("avatar", "banner"):
+        raise HTTPException(400, "이미지 종류를 확인해 주세요.")
+    with locked(owner):
+        with store() as db:
+            row = db.execute("""SELECT account_key, remote_id FROM links
+                                WHERE owner=? AND phase='active' AND consent=?""", (owner, CONSENT)).fetchone()
+        profile = row and provider.verified(row["account_key"], row["remote_id"])
+        if not profile:
+            raise HTTPException(409, "solved.ac 계정 연동을 먼저 확인해 주세요.")
+        background = profile.background or {}
+        urls = [profile.profile_image_url] if kind == "avatar" else [
+            background.get("backgroundImageUrl"), background.get("fallbackBackgroundImageUrl")]
+        return {"urls": [url for url in urls if isinstance(url, str) and 0 < len(url) <= 2048]}
+
+
 def sso_operation(action, owner, data):
     require_ready()
     try:
@@ -534,7 +565,9 @@ def sso_operation(action, owner, data):
             raise HTTPException(401)
         viewer = ProblemsUser(account_id=owner)
         if action == "status":
-            return summary(viewer)
+            return sso_link_status(owner, summary(viewer))
+        if action == "profile-image":
+            return profile_image_sources(owner, data["kind"])
         if action == "affiliation-sync":
             return set_affiliation_sync(owner, data["enabled"])
         if action == "unlink":
@@ -542,8 +575,9 @@ def sso_operation(action, owner, data):
         if action == "start":
             return start(Consent.model_validate(data), viewer)
         if action == "complete":
-            return complete_for(Callback.model_validate(data), owner, data.get("expected_id"),
-                                zoj_handle=data.get("zoj_handle"))
+            result = complete_for(Callback.model_validate(data), owner, data.get("expected_id"),
+                                  zoj_handle=data.get("zoj_handle"))
+            return sso_link_status(owner, result)
     except provider.Unavailable:
         raise HTTPException(502, "solved.ac 인증을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요.") from None
     except (KeyError, ValueError, TypeError):

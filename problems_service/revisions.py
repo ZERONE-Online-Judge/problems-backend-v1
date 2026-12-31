@@ -45,6 +45,19 @@ def _insert(db, publication, *, number, digest, asset_digest, title, document, j
     return dict(db.execute("SELECT * FROM problem_revisions WHERE id=?", (cursor.lastrowid,)).fetchone())
 
 
+def current_editor_document(publication, revision):
+    """Include backfilled Editor tags without changing the immutable judging revision."""
+    current = dict(revision)
+    if current["document"] != publication["document"]:
+        tags = json.loads(publication["document"]).get("algorithm_ids")
+        doc = json.loads(current["document"])
+        if isinstance(tags, list) and "algorithm_ids" not in doc:
+            doc["algorithm_ids"] = tags
+            current["document"] = canonical(doc)
+            current["document_digest"] = document_digest(doc)
+    return current
+
+
 def ensure_current_revision(db, problem_id):
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
@@ -56,7 +69,7 @@ def ensure_current_revision(db, problem_id):
                               (publication["current_revision_id"], problem_id)).fetchone()
         if not revision:
             raise ValueError("Invalid current problem revision")
-        return dict(revision)
+        return current_editor_document(publication, revision)
     revision = _insert(
         db, publication, number=1, digest=publication["digest"], asset_digest=publication["digest"],
         title=publication["title"], document=json.loads(publication["document"]),

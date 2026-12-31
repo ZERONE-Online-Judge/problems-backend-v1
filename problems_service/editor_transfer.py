@@ -129,7 +129,7 @@ def redeem(email, digest):
         except FileNotFoundError:
             raise denied
     if revision:
-        response = management.current_package(revision, row)
+        response = management.current_package(revision, ref)
         if kind == "published":
             response.headers["X-ZOJ-Workspace"] = "managed"
         kind = "published"

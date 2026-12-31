@@ -169,7 +169,7 @@ def _published_target(db, target, author, access, source_id):
 def prepare_update(path, digest, source_id, source_revision, author, target, expected_revision):
     access = author_access(author)
     with connect() as db:
-        problem = _published_target(db, target, author, access, source_id)
+        _published_target(db, target, author, access, source_id)
         previous = db.execute(
             """SELECT * FROM problem_update_requests
                WHERE problem_id=? AND base_revision=? AND source_problem_id=? AND source_revision=? AND digest=? AND author_id=?""",
@@ -188,9 +188,6 @@ def prepare_update(path, digest, source_id, source_revision, author, target, exp
     previous_tags = json.loads(current["document"]).get("algorithm_ids")
     if isinstance(previous_tags, list):
         validated["document"].setdefault("algorithm_ids", previous_tags)
-    elif validated["document"].get("algorithm_ids") == catalog_algorithms.editor_algorithm_ids(problem):
-        # Round-tripping the legacy classification isn't an author edit.
-        validated["document"].pop("algorithm_ids", None)
     # Uploading and validation can take minutes. Do not retain an operator's
     # old grants or suspension state from before the upload.
     access = author_access(author)
@@ -354,6 +351,8 @@ def detail(db, row, *, permissions=None):
                          (problem["current_revision_id"], problem["id"])).fetchone()
     if current is None:
         current = revisions.ensure_current_revision(db, row["problem_id"])
+    else:
+        current = revisions.current_editor_document(problem, current)
     document, judge = json.loads(row["document"]), json.loads(row["judge_spec"])
     base = current if current["id"] == row["base_revision_id"] else db.execute(
         "SELECT * FROM problem_revisions WHERE problem_id=? AND id=?",

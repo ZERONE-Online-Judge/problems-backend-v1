@@ -32,10 +32,11 @@ def test_public_algorithm_filters_and_spoilers(monkeypatch, tmp_path):
               for i, kind, key, state in [(1, "editor", "one", "approved"), (2, "contest", "two", "approved"),
                                           (3, "editor", "three", "pending"), (4, "editor", "two", "approved")]])
     client = TestClient(app)
-    path = tmp_path / "catalog-algorithms.json"
     assert client.get("/api/problems/1").json()["algorithms"] == []
-    path.write_text(json.dumps({"editor:one": ["strings", "dp", "dp", "bad"],
-                                "contest:two": ["dp"], "editor:three": ["dp", "strings"]}))
+    with connect() as db:
+        db.executemany("UPDATE publications SET document=json_set(document,'$.algorithm_ids',json(?)) WHERE id=?",
+                       [(json.dumps(tags), pid) for pid, tags in [(1, ["strings", "dp", "dp", "bad"]),
+                                                                  (2, ["dp"]), (3, ["dp", "strings"])]])
     assert {"id": "dp", "label": "다이나믹 프로그래밍"} in client.get("/api/problem-algorithms").json()
     assert [t["id"] for t in client.get("/api/problems/1").json()["algorithms"]] == ["strings", "dp"]
     base = "/api/problems?algorithm=dp,strings"
@@ -48,7 +49,7 @@ def test_public_algorithm_filters_and_spoilers(monkeypatch, tmp_path):
     assert client.get(base + "&state=solved").status_code == 401
     assert client.get("/api/problems?algorithm=not_a_tag").status_code == 422
     assert client.get("/api/problems/random?algorithm=dp,strings").json()["id"] == "1"
-    # The legacy release catalog and solved.ac may each supply part of an all-match.
+    # Editor and solved.ac may each supply part of an all-match.
     feed = [(1, 6, ["string", "impl", "implementation"]), (2, 0, ["string"]), (3, 6, ["impl"])]
     monkeypatch.setattr(solved_metadata, "rows", lambda numbers=None: [
         solved_metadata.ProblemMetadata(pid, 320000 + pid, level, tags)
@@ -62,7 +63,14 @@ def test_public_algorithm_filters_and_spoilers(monkeypatch, tmp_path):
     assert client.get("/api/problems/random?algorithm=implementation,dp").json()["id"] == "1"
     counts = {item["id"]: item["problem_count"] for item in client.get("/api/algorithm-topics").json()["items"]}
     assert counts == {"strings": 2, "dp": 2, "implementation": 1}
-    path.write_text('{"editor:one":["geometry"]}')
+    feed[:] = [(2, 0, ["string", "new-remote-name"])]
+    assert [t["id"] for t in client.get("/api/problems/1").json()["algorithms"]] == ["strings", "dp"]
+    assert client.get("/api/problems/2").json()["solved_tags"] == ["new-remote-name"]
+    assert client.get("/api/problems?algorithm=implementation").json()["total"] == 0
+    feed.clear()
+    assert client.get(base).json()["total"] == 1
+    with connect() as db:
+        db.execute("UPDATE publications SET document=json_set(document,'$.algorithm_ids',json_array('geometry')) WHERE id=1")
     assert client.get(base).json()["total"] == 0
 
 
@@ -120,13 +128,10 @@ def test_topic_totals_follow_the_catalog_with_duplicate_tags_overrides_and_priva
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     monkeypatch.setattr(settings, "core_judge_api_url", None)
     init_db()
-    (tmp_path / 'catalog-algorithms.json').write_text(json.dumps({
-        'editor:1': ['shortest_path', 'dijkstra', 'graph'], 'editor:2': ['strings'],
-        'editor:3': ['shortest_path'], 'editor:4': ['graph'], 'editor:5': ['graph'],
-    }))
     with connect() as db:
-        for pid, status, tags in [(1, 'approved', None), (2, 'approved', ['dijkstra', 'bellman_ford']),
-                                  (3, 'pending', None), (4, 'approved', []), (5, 'rejected', None)]:
+        for pid, status, tags in [(1, 'approved', ['shortest_path', 'dijkstra', 'graph']),
+                                  (2, 'approved', ['dijkstra', 'bellman_ford']),
+                                  (3, 'pending', ['shortest_path']), (4, 'approved', []), (5, 'rejected', ['graph'])]:
             doc = {'time_limit_ms': 1000, 'memory_limit_mb': 128}
             if tags is not None:
                 doc['algorithm_ids'] = tags

@@ -1,17 +1,14 @@
-"""Spoiler-safe catalog tags, keyed by origin so title changes keep their tags."""
+"""Approved Editor classifications and live solved.ac metadata."""
 
 import json
-import logging
 import re
 import unicodedata
 import zipfile
-from functools import lru_cache
 from pathlib import Path
 
 from fastapi import HTTPException
 
 from . import solved_metadata
-from .config import settings
 from .package_reader import open_package
 
 
@@ -81,49 +78,20 @@ def display(ids):
     return [{"id": key, "label": LABELS[key]} for key in ids if key in LABELS]
 
 
-@lru_cache(maxsize=2)
-def _load(path: Path, version: int) -> dict[str, tuple[str, ...]]:
-    try:
-        data = json.loads(path.read_bytes())
-        if isinstance(data, dict):
-            order = {key: i for i, key in enumerate(LABELS)}
-            return {
-                key: tuple(sorted({tag for tag in tags if isinstance(tag, str) and tag in order}, key=order.get))
-                for key, tags in data.items() if isinstance(tags, list)
-            }
-    except (OSError, ValueError):
-        logging.getLogger(__name__).warning("Could not load catalog algorithms")
-    return {}
-
-
-def _index():
-    path = settings.data_dir / "catalog-algorithms.json"
-    try:
-        return _load(path, path.stat().st_mtime_ns)
-    except OSError:
-        return {}
-
-
-def _local_ids(tags, origin, fallback):
-    # An approved author selection (even an empty one) replaces the legacy catalog.
-    if isinstance(tags, list):
-        return tuple(dict.fromkeys(key for key in tags if isinstance(key, str) and key in LABELS))
-    return fallback.get(origin, ())
+def local_ids(tags):
+    if not isinstance(tags, list):
+        return ()
+    return tuple(dict.fromkeys(key for key in tags if isinstance(key, str) and key in LABELS))
 
 
 def for_problem(row, document):
-    origin = f"{row['source_kind']}:{row['source_id']}"
-    return display(_local_ids(document.get("algorithm_ids"), origin, _index()))
+    return display(local_ids(document.get("algorithm_ids")))
 
 
 def editor_algorithm_ids(row):
-    """Prefer the author's selection or legacy catalog. Only inherit recognized IDs."""
-    local = for_problem(row, json.loads(row["document"]))
-    if local:
-        return [tag["id"] for tag in local]
-    metadata = {}
-    apply_partner_metadata(metadata, row["id"])
-    return [tag["id"] for tag in metadata.get("algorithms", ())]
+    # Partner classifications are dynamic. Only the approved Editor selection
+    # may become a default when opening a new copy or resuming an old one.
+    return list(local_ids(json.loads(row["document"]).get("algorithm_ids")))
 
 
 def partner_tags(numbers=None):
@@ -177,14 +145,13 @@ def predicate(db, algorithm: str, match: str, topic_tags=(), exclude=""):
 
 def approved_tags(db):
     """The public catalog and topic counts use the same tags as problem details."""
-    fallback = _index()
     remote = partner_tags()
     rows = db.execute("""
-        SELECT id, source_kind, source_id,
+        SELECT id,
                CASE WHEN json_type(document, '$.algorithm_ids') = 'array'
                     THEN json_extract(document, '$.algorithm_ids') END
         FROM publications WHERE status='approved'
     """)
-    for pid, kind, source, tags in rows:
-        local = _local_ids(json.loads(tags) if tags is not None else None, f"{kind}:{source}", fallback)
+    for pid, tags in rows:
+        local = local_ids(json.loads(tags)) if tags is not None else ()
         yield pid, _merge(local, remote[pid])[0] if pid in remote else local

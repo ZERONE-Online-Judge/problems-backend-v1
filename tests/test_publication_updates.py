@@ -104,8 +104,8 @@ def test_pinned_target_resolves_only_its_own_known_algorithms(fixture, monkeypat
             updates.target_rows(db, {"account_id": "other"}, access, other_project, 1)
         assert denied.value.status_code == 403
         monkeypatch.setattr(solved_metadata, "rows", lambda numbers: [solved_metadata.ProblemMetadata(1, 5, 1, ["bfs", "unknown"])])
-        assert pinned()["algorithm_ids"] == ["bfs"]
-        (settings.data_dir / "catalog-algorithms.json").write_text(json.dumps({"editor:" + PROJECT: ["implementation"]}))
+        assert pinned()["algorithm_ids"] == []
+        db.execute("UPDATE publications SET document=json_set(document, '$.algorithm_ids', json_array('implementation')) WHERE id=1")
         assert pinned()["algorithm_ids"] == ["implementation"]
         db.execute("UPDATE publications SET document=json_set(document, '$.algorithm_ids', json_array('dp', 'private')) WHERE id=1")
         assert pinned()["algorithm_ids"] == ["dp"]
@@ -113,9 +113,10 @@ def test_pinned_target_resolves_only_its_own_known_algorithms(fixture, monkeypat
 
 
 @pytest.mark.parametrize("verified_tags", [[], ["implementation"], ["dp"]])
-def test_imported_catalog_tags_only_count_as_an_edit_when_changed(fixture, monkeypatch, verified_tags):
+def test_backfilled_tags_only_count_as_an_edit_when_changed(fixture, monkeypatch, verified_tags):
     _, prepare, _ = fixture
-    (settings.data_dir / "catalog-algorithms.json").write_text(json.dumps({"editor:" + PROJECT: ["implementation"]}))
+    with connect() as db:
+        db.execute("UPDATE publications SET document=json_set(document, '$.algorithm_ids', json_array('implementation')) WHERE id=1")
     if verified_tags:
         monkeypatch.setattr(updates.catalog_algorithms, "attach_editor_tags",
                             lambda path, doc: doc.update(algorithm_ids=verified_tags))
@@ -124,7 +125,11 @@ def test_imported_catalog_tags_only_count_as_an_edit_when_changed(fixture, monke
         row = db.execute("SELECT * FROM problem_update_requests WHERE id=?", (request["id"],)).fetchone()
         proposal = updates.detail(db, row)
         assert ("알고리즘 분류" in proposal["diff"]["sections"]) == (verified_tags == ["dp"])
-        assert json.loads(row["document"]).get("algorithm_ids") == (["dp"] if verified_tags == ["dp"] else None)
+        expected = verified_tags or ["implementation"]
+        assert json.loads(row["document"])["algorithm_ids"] == expected
+        updates.decide(db, request["id"], updates.Decision(decision="approve", expected_revision=1),
+                       SimpleNamespace(account_id="operator", permissions=ALL))
+        assert json.loads(db.execute("SELECT document FROM publications WHERE id=1").fetchone()[0])["algorithm_ids"] == expected
 
 
 def test_granted_manager_can_propose_imported_problem_and_revoke_during_validation(fixture, monkeypatch):
@@ -340,7 +345,6 @@ def test_author_algorithm_selection_follows_approval_not_upload(fixture, monkeyp
     def count(algorithm):
         return client.get("/api/problems", params={"algorithm": algorithm}).json()["total"]
 
-    (settings.data_dir / "catalog-algorithms.json").write_text(json.dumps({"editor:" + "b"*32: ["math"]}))
     tagged(["동적계획법", "Dynamic Programming", "DP", "B.F.S.", "비공개 메모"], 1)
     with connect() as db:
         item = db.execute("SELECT * FROM publications WHERE status='pending'").fetchone()

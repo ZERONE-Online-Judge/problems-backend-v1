@@ -76,8 +76,7 @@ class Native:
         return {**item, "source": self, "member": name}
 
 
-def _build_candidate_package(destination: Path, revision: dict, *, changes: dict, uploaded_files: dict[str, Path],
-                             algorithm_ids=()) -> None:
+def _build_candidate_package(destination: Path, revision: dict, *, changes: dict, uploaded_files: dict[str, Path]) -> None:
     if not isinstance(changes, dict) or set(changes) - FIELDS or not isinstance(uploaded_files, dict):
         raise ValueError("지원하지 않는 채점 변경 항목입니다.")
     source_path = archive_path(revision["digest"])
@@ -209,13 +208,17 @@ def _build_candidate_package(destination: Path, revision: dict, *, changes: dict
         active["subtasks"] = subtasks(changes.get("subtasks", active.get("subtasks", [])), list(cases))
 
         snapshot = editor_snapshot(manifest, old, payloads, revision.get("number", 0))
-        if algorithm_ids:
+        # The approved selection can be newer than the immutable uploaded ZIP.
+        # Keep private Editor notes, never copy tags from the solved.ac feed.
+        approved = catalog_algorithms.local_ids(document.get("algorithm_ids"))
+        if approved:
             info = snapshot["document"]["info"]
             tags = info.get("tags", [])
-            # Retain private notes and any existing Editor selection. Never truncate
-            # notes to fit Editor's limit; the pinned target also supplies the IDs.
-            if not catalog_algorithms.canonical_ids(tags) and len(tags) + len(algorithm_ids) <= 30:
-                info["tags"] = [*tags, *algorithm_ids]
+            notes = [t for t in tags if not catalog_algorithms.canonical_ids([t])]
+            if set(catalog_algorithms.canonical_ids(tags)) != set(approved):
+                if len(notes) + len(approved) > 30:
+                    raise ValueError("기존 메모와 알고리즘 분류가 에디터의 태그 30개 제한을 초과합니다.")
+                info["tags"] = [*notes, *(catalog_algorithms.LABELS[key] for key in approved)]
                 snapshot["source_document"]["info"]["tags"] = info["tags"].copy()
                 snapshot["document_hash"] = hashlib.sha256(encoded(snapshot["document"])).hexdigest()
         # Every retained payload must remain explicitly referenced in native
@@ -268,9 +271,8 @@ def _build_candidate_package(destination: Path, revision: dict, *, changes: dict
         os.replace(temporary.name, destination)
 
 
-def build_candidate_package(destination: Path, revision: dict, *, changes: dict, uploaded_files: dict[str, Path],
-                            algorithm_ids=()) -> None:
+def build_candidate_package(destination: Path, revision: dict, *, changes: dict, uploaded_files: dict[str, Path]) -> None:
     try:
-        _build_candidate_package(destination, revision, changes=changes, uploaded_files=uploaded_files, algorithm_ids=algorithm_ids)
+        _build_candidate_package(destination, revision, changes=changes, uploaded_files=uploaded_files)
     except (KeyError, TypeError, IndexError, UnicodeError, zipfile.BadZipFile) as error:
         raise ValueError("문제 패키지 또는 변경 자료의 구조를 확인해 주세요.") from error

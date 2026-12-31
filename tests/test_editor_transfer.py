@@ -83,7 +83,7 @@ def test_pending_review_needs_both_permissions_and_uses_candidate(bridge):
     assert hashlib.sha256(response.content).hexdigest() == expected
 
 
-def test_editor_export_tracks_catalog_even_when_document_revision_does_not_change(bridge):
+def test_editor_export_tracks_backfilled_tags_without_rewriting_the_judging_revision(bridge):
     from problems_service.native_editor import encoded
     client, _ = bridge
 
@@ -98,9 +98,12 @@ def test_editor_export_tracks_catalog_even_when_document_revision_does_not_chang
             return snapshot["document"]["info"].get("tags", [])
 
     assert export() == []
-    (settings.data_dir / "catalog-algorithms.json").write_text(
-        json.dumps({"editor:contest/source": ["implementation", "invalid"]}))
-    assert export() == ["implementation"]
+    with connect() as db:
+        db.execute("UPDATE publications SET document=json_set(document,'$.algorithm_ids',json_array('implementation'))")
+    assert export() == ["구현"]
+    with connect() as db:
+        assert db.execute("SELECT count(*) FROM problem_revisions").fetchone()[0] == 1
+        assert "algorithm_ids" not in json.loads(db.execute("SELECT document FROM problem_revisions").fetchone()[0])
 
 
 def test_author_can_only_import_own_published_problem(bridge):

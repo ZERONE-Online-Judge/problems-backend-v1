@@ -83,6 +83,26 @@ def test_pending_review_needs_both_permissions_and_uses_candidate(bridge):
     assert hashlib.sha256(response.content).hexdigest() == expected
 
 
+def test_editor_export_tracks_catalog_even_when_document_revision_does_not_change(bridge):
+    from problems_service.native_editor import encoded
+    client, _ = bridge
+
+    def export():
+        token = client.post(BASE + "/editor-transfer", json={"kind": "published", "reference": "1"}).json()["data"]["token"]
+        with ZipFile(BytesIO(fetch(client, token).content)) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+            asset = next(a for a in manifest["assets"] if a["original_filename"] == "editor-project.json")
+            snapshot = json.loads(archive.read(asset["file"]))
+            assert snapshot["document"] == snapshot["source_document"]
+            assert snapshot["document_hash"] == hashlib.sha256(encoded(snapshot["document"])).hexdigest()
+            return snapshot["document"]["info"].get("tags", [])
+
+    assert export() == []
+    (settings.data_dir / "catalog-algorithms.json").write_text(
+        json.dumps({"editor:contest/source": ["implementation", "invalid"]}))
+    assert export() == ["implementation"]
+
+
 def test_author_can_only_import_own_published_problem(bridge):
     client, _ = bridge
     url = "/api/problems/1/editor-transfer"

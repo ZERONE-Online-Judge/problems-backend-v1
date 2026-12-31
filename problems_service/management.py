@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import attribution, core_admin, core_judge, difficulty_admin, publications, rejudging, revisions
+from . import attribution, catalog_algorithms, core_admin, core_judge, difficulty_admin, publications, rejudging, revisions
 from .catalog_sources import source_label
 from .operator_badges import change_actor
 from .revision_history import compare
@@ -286,24 +286,27 @@ def history(problem_id: Pid, db: Db, actor: Annotated[AdminActor, Depends(requir
 
 @router.get("/{problem_id}/package")
 def download_package(problem_id: Pid, db: Db, actor: Judge, original: bool = False):
-    revision = current(db, problem_id)
+    problem = publications.find_problem(db, problem_id)
+    revision = revisions.ensure_current_revision(db, problem_id)
     if original:
         return FileResponse(publications.archive_path(revision["digest"]), media_type="application/zip",
                             filename=f"problem-{problem_id}-r{revision['number']}-original.zoj.zip")
-    return current_package(revision, problem_id)
+    return current_package(revision, problem)
 
 
-def current_package(revision, problem_id):
+def current_package(revision, problem):
     from .package_changes import build_candidate_package
-    # Export is cached by the immutable document hash, not a mutable problem ID.
+    problem_id = problem["id"]
+    algorithm_ids = catalog_algorithms.editor_algorithm_ids(problem)
+    # Legacy catalog changes need not create a new document revision.
+    tag_digest = hashlib.sha256(json.dumps(algorithm_ids).encode()).hexdigest()
     directory = settings.data_dir / "exports"
     directory.mkdir(mode=0o700, exist_ok=True)
-    # Old exports could duplicate Editor auxiliary files under imported names.
-    target = directory / f"v2-{revision['id']}-{revision['document_digest']}.zip"
+    target = directory / f"v3-{revision['id']}-{revision['document_digest']}-{tag_digest}.zip"
     if not target.exists():
         with temporary_directory() as work:
             temporary = work/"export.zip"
-            build_candidate_package(temporary, dict(revision), changes={}, uploaded_files={})
+            build_candidate_package(temporary, dict(revision), changes={}, uploaded_files={}, algorithm_ids=algorithm_ids)
             os.replace(temporary, target)
     return FileResponse(target, media_type="application/zip", filename=f"problem-{problem_id}-r{revision['number']}.zoj.zip")
 

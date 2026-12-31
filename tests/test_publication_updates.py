@@ -91,6 +91,42 @@ def test_foreign_author_cannot_update_but_signed_project_collaborator_can(fixtur
         assert updates.target_rows(db, outsider, access, 'b' * 32) == []
 
 
+def test_pinned_target_resolves_only_its_own_known_algorithms(fixture, monkeypatch):
+    from problems_service import solved_metadata
+    _, _, access = fixture
+    other_project = 'b' * 32
+    with connect() as db:
+        def pinned():
+            return updates.target_rows(db, OWNER, access, other_project, 1)[0]
+        assert pinned()["algorithm_ids"] == []
+        assert "algorithm_ids" not in updates.target_rows(db, OWNER, access, other_project)[0]
+        with pytest.raises(HTTPException) as denied:
+            updates.target_rows(db, {"account_id": "other"}, access, other_project, 1)
+        assert denied.value.status_code == 403
+        monkeypatch.setattr(solved_metadata, "rows", lambda numbers: [solved_metadata.ProblemMetadata(1, 5, 1, ["bfs", "unknown"])])
+        assert pinned()["algorithm_ids"] == ["bfs"]
+        (settings.data_dir / "catalog-algorithms.json").write_text(json.dumps({"editor:" + PROJECT: ["implementation"]}))
+        assert pinned()["algorithm_ids"] == ["implementation"]
+        db.execute("UPDATE publications SET document=json_set(document, '$.algorithm_ids', json_array('dp', 'private')) WHERE id=1")
+        assert pinned()["algorithm_ids"] == ["dp"]
+        assert "document" not in pinned()
+
+
+@pytest.mark.parametrize("verified_tags", [[], ["implementation"], ["dp"]])
+def test_imported_catalog_tags_only_count_as_an_edit_when_changed(fixture, monkeypatch, verified_tags):
+    _, prepare, _ = fixture
+    (settings.data_dir / "catalog-algorithms.json").write_text(json.dumps({"editor:" + PROJECT: ["implementation"]}))
+    if verified_tags:
+        monkeypatch.setattr(updates.catalog_algorithms, "attach_editor_tags",
+                            lambda path, doc: doc.update(algorithm_ids=verified_tags))
+    request = prepare(project='b' * 32)
+    with connect() as db:
+        row = db.execute("SELECT * FROM problem_update_requests WHERE id=?", (request["id"],)).fetchone()
+        proposal = updates.detail(db, row)
+        assert ("알고리즘 분류" in proposal["diff"]["sections"]) == (verified_tags == ["dp"])
+        assert json.loads(row["document"]).get("algorithm_ids") == (["dp"] if verified_tags == ["dp"] else None)
+
+
 def test_granted_manager_can_propose_imported_problem_and_revoke_during_validation(fixture, monkeypatch):
     package, _, access = fixture
     operator = {'account_id': 'operator', 'handle': 'operator'}

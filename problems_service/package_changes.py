@@ -17,6 +17,7 @@ import tempfile
 import zipfile
 from .package_reader import open_package
 
+from . import catalog_algorithms
 from .publications import archive_path
 
 MAX_ARCHIVE = MAX_UNPACKED = 2 * 1024**3
@@ -75,7 +76,8 @@ class Native:
         return {**item, "source": self, "member": name}
 
 
-def _build_candidate_package(destination: Path, revision: dict, *, changes: dict, uploaded_files: dict[str, Path]) -> None:
+def _build_candidate_package(destination: Path, revision: dict, *, changes: dict, uploaded_files: dict[str, Path],
+                             algorithm_ids=()) -> None:
     if not isinstance(changes, dict) or set(changes) - FIELDS or not isinstance(uploaded_files, dict):
         raise ValueError("지원하지 않는 채점 변경 항목입니다.")
     source_path = archive_path(revision["digest"])
@@ -207,6 +209,15 @@ def _build_candidate_package(destination: Path, revision: dict, *, changes: dict
         active["subtasks"] = subtasks(changes.get("subtasks", active.get("subtasks", [])), list(cases))
 
         snapshot = editor_snapshot(manifest, old, payloads, revision.get("number", 0))
+        if algorithm_ids:
+            info = snapshot["document"]["info"]
+            tags = info.get("tags", [])
+            # Retain private notes and any existing Editor selection. Never truncate
+            # notes to fit Editor's limit; the pinned target also supplies the IDs.
+            if not catalog_algorithms.canonical_ids(tags) and len(tags) + len(algorithm_ids) <= 30:
+                info["tags"] = [*tags, *algorithm_ids]
+                snapshot["source_document"]["info"]["tags"] = info["tags"].copy()
+                snapshot["document_hash"] = hashlib.sha256(encoded(snapshot["document"])).hexdigest()
         # Every retained payload must remain explicitly referenced in native
         # metadata, including blobs used only by private Editor component tests.
         needed = {a["file"] for a in manifest["assets"]}
@@ -257,8 +268,9 @@ def _build_candidate_package(destination: Path, revision: dict, *, changes: dict
         os.replace(temporary.name, destination)
 
 
-def build_candidate_package(destination: Path, revision: dict, *, changes: dict, uploaded_files: dict[str, Path]) -> None:
+def build_candidate_package(destination: Path, revision: dict, *, changes: dict, uploaded_files: dict[str, Path],
+                            algorithm_ids=()) -> None:
     try:
-        _build_candidate_package(destination, revision, changes=changes, uploaded_files=uploaded_files)
+        _build_candidate_package(destination, revision, changes=changes, uploaded_files=uploaded_files, algorithm_ids=algorithm_ids)
     except (KeyError, TypeError, IndexError, UnicodeError, zipfile.BadZipFile) as error:
         raise ValueError("문제 패키지 또는 변경 자료의 구조를 확인해 주세요.") from error

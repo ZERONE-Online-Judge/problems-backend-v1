@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path as ApiPath, Query, R
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import core_admin, core_judge, publications, revisions, sso
+from . import catalog_algorithms, core_admin, core_judge, publications, revisions, sso
 from .auth import ProblemsUser, require_problems_user
 from .db import connect, get_db, now
 from .operator_badges import change_actor
@@ -129,6 +129,7 @@ def target_rows(db, author, access, source_id, target=None):
     # to the original package, hidden tests, administrator history or actions.
     return [{"id": str(row["id"]), "title": row["title"], "revision": row["revision_number"],
              "source_kind": row["source_kind"],
+             **({"algorithm_ids": catalog_algorithms.editor_algorithm_ids(row)} if target is not None else {}),
              "editor_project_id": source_id if row["id"] in linked else (
                  row["source_id"] if row["source_kind"] == "editor" else None)}
             for row in rows]
@@ -168,7 +169,7 @@ def _published_target(db, target, author, access, source_id):
 def prepare_update(path, digest, source_id, source_revision, author, target, expected_revision):
     access = author_access(author)
     with connect() as db:
-        _published_target(db, target, author, access, source_id)
+        problem = _published_target(db, target, author, access, source_id)
         previous = db.execute(
             """SELECT * FROM problem_update_requests
                WHERE problem_id=? AND base_revision=? AND source_problem_id=? AND source_revision=? AND digest=? AND author_id=?""",
@@ -183,11 +184,13 @@ def prepare_update(path, digest, source_id, source_revision, author, target, exp
         validated = core_judge.validate_package(package)
         from .catalog_migration import normalize_spec
         validated = normalize_spec(validated)
-    from . import catalog_algorithms
     catalog_algorithms.attach_editor_tags(path, validated["document"])
     previous_tags = json.loads(current["document"]).get("algorithm_ids")
-    if previous_tags:
+    if isinstance(previous_tags, list):
         validated["document"].setdefault("algorithm_ids", previous_tags)
+    elif validated["document"].get("algorithm_ids") == catalog_algorithms.editor_algorithm_ids(problem):
+        # Round-tripping the legacy classification isn't an author edit.
+        validated["document"].pop("algorithm_ids", None)
     # Uploading and validation can take minutes. Do not retain an operator's
     # old grants or suspension state from before the upload.
     access = author_access(author)
@@ -362,7 +365,6 @@ def detail(db, row, *, permissions=None):
     def rewrite(text):
         return publications.ASSET.sub(lambda match: f"/api/admin/problems/revision-requests/{row['id']}/assets/{match[1]}"
                                       if match[1] in media else match[0], text)
-    from . import catalog_algorithms
     preview = {
         "algorithms": catalog_algorithms.for_problem(problem, document),
         "id": str(problem["id"]), "title": document["title"],

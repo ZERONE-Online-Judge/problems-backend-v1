@@ -116,6 +116,16 @@ def for_problem(row, document):
     return display(_local_ids(document.get("algorithm_ids"), origin, _index()))
 
 
+def editor_algorithm_ids(row):
+    """Prefer the author's selection or legacy catalog. Only inherit recognized IDs."""
+    local = for_problem(row, json.loads(row["document"]))
+    if local:
+        return [tag["id"] for tag in local]
+    metadata = {}
+    apply_partner_metadata(metadata, row["id"])
+    return [tag["id"] for tag in metadata.get("algorithms", ())]
+
+
 def partner_tags(numbers=None):
     return {row.number: row.tags for row in solved_metadata.rows(numbers) if row.tags}
 

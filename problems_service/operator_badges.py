@@ -38,6 +38,15 @@ def _operators() -> dict[str, str]:
         return _snapshot[1]
 
 
+def change_actor(account_id, handle=None):
+    if not account_id:
+        return None
+    if account_id.startswith("system:"):
+        return {"account_id": account_id, "display_name": account_id}
+    username = handle or _operators().get(account_id)
+    return {"account_id": account_id, "username": username, "display_name": username or account_id}
+
+
 def badge(account_id, handle) -> dict:
     # A historical handle may since have been claimed by a different user.
     if account_id and handle and _operators().get(account_id) == handle:

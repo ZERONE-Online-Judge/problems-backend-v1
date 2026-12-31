@@ -381,6 +381,10 @@ def test_attribution_is_revisioned_and_localized_without_rewriting_judge_data(se
 @pytest.mark.parametrize("preserve_statement", [True, False])
 def test_changing_packages_preserves_attribution_override(setup, monkeypatch, preserve_statement):
     client, *_ = setup
+    with connect() as db:
+        doc = json.loads(db.execute("SELECT document FROM publications WHERE id=1").fetchone()[0])
+        doc["contest_import"] = {"contest_title": "Original Cup"}
+        db.execute("UPDATE publications SET document=? WHERE id=1", (json.dumps(doc),))
     fields = {"label": "Spring Cup", "sources": {"ko": "Original event"},
               "credits": [{"kind": "author", "name": "External"}]}
     saved = client.patch(BASE + "/1/statement", json={
@@ -391,4 +395,5 @@ def test_changing_packages_preserves_attribution_override(setup, monkeypatch, pr
     path = BASE + "/1/proposals/" + proposal.json()["data"]["id"]
     validate(client, path, monkeypatch)
     assert client.post(path + "/apply", json={"expected_revision": 2, "reason": "자료 적용"}).status_code == 200
+    assert client.get(BASE + "/1/statement").json()["data"]["original_label"] == "Original Cup"
     assert client.get(BASE + "/1/statement").json()["data"]["document"]["attribution"] == fields

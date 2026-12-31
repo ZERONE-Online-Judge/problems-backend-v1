@@ -335,3 +335,51 @@ def test_unregistered_author_has_empty_update_history_but_cannot_submit(fixture,
         publications.publishing_account(identity[0])
     assert failure.value.status_code == 409
     assert failure.value.detail["code"] == "problems_handle_required"
+
+
+def test_resubmission_history_is_scoped_and_keeps_both_actors(fixture, monkeypatch):
+    from problems_service import management, operator_badges
+    monkeypatch.setattr(operator_badges, "_operators", lambda: {"manager": "reviewer"})
+    _, prepare, _ = fixture
+    first = prepare("First")
+    manager = SimpleNamespace(account_id="manager", permissions=ALL | {"problems.content.view", "problems.judge.view"})
+    with connect() as db:
+        updates.decide(db, first["id"], updates.Decision(decision="request_changes", expected_revision=1, note="제목 확인"), manager)
+    second = prepare("Corrected", output=b"9\n")
+    with connect() as db:
+        updates.decide(db, second["id"], updates.Decision(decision="approve", expected_revision=1, note="확인"), manager)
+    with connect() as db:
+        revisions.update_statement(db, 1, expected_revision=2, changes={"title":"Later"}, actor="other", reason="정정")
+    with connect() as db:
+        assert updates.review_list(db,manager,status="all",problem_id=2)["data"]["total"] == 0
+        assert updates.review_list(db,manager,status="all",target_problem_id=1)["data"]["total"] == 2
+        view = updates.review_detail(second["id"],db,manager)["data"]
+        assert view["current_revision"] == 3 and view["applied_revision"] == 2
+        assert view["decisions"][0]["actor"]["username"] == "reviewer"
+        assert view["diff"]["content_changed"] and view["diff"]["judge_changed"]
+        assert {"field":"제목","before":"Original","after":"Corrected"} in view["changes"]
+        assert {"field":"테스트 수정","indices":[1],"count":1} in view["changes"]
+        row = management.history(1,db,manager)["data"]["items"][1]
+        assert row["number"] == 2 and row["request_id"] == second["id"]
+        assert row["submitted_by"]["username"] == "creator" and row["actor"]["username"] == "reviewer"
+        assert management.history(1,db,manager,2)["data"]["changes"] == view["changes"]
+        manager.permissions = {"problems.content.view"}
+        assert "request_id" not in management.history(1,db,manager)["data"]["items"][1]
+        assert "테스트" not in str(management.history(1,db,manager,2))
+        manager.permissions = {"problems.judge.view"}
+        assert "Original" not in str(management.history(1,db,manager,2))
+
+
+def test_all_decisions_are_kept_on_the_same_request(fixture, monkeypatch):
+    from problems_service import operator_badges
+    monkeypatch.setattr(operator_badges, "_operators", lambda: {})
+    _, prepare, _ = fixture
+    proposal = prepare("Renamed")
+    for decision, name in [("request_changes","a"), ("reject","b")]:
+        with connect() as db:
+            actor = SimpleNamespace(account_id=name, permissions=ALL)
+            updates.decide(db, proposal["id"], updates.Decision(decision=decision, expected_revision=1, note=name), actor)
+    with connect() as db:
+        view = updates.review_detail(proposal["id"],db,actor)["data"]
+        assert [(event["actor"]["account_id"],event["note"]) for event in view["decisions"]] == [("a","a"),("b","b")]
+        assert view["changes"] == []

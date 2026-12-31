@@ -26,6 +26,8 @@ from starlette.concurrency import run_in_threadpool
 
 from . import attribution, core_admin, core_judge, difficulty_admin, publications, rejudging, revisions
 from .catalog_sources import source_label
+from .operator_badges import change_actor
+from .revision_history import compare
 from .community_visibility import community_db, problem_contributors
 from .admin_access import AdminActor, require
 from .config import settings
@@ -115,7 +117,9 @@ def listing(db: Db, actor: ListView, q: str = Query(default="", max_length=200),
             limit: int = Query(default=30, ge=1, le=100), offset: int = Query(default=0, ge=0)):
     values = ("%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%", q)
     clause = "status='approved' AND (title LIKE ? ESCAPE '\\' OR CAST(id AS TEXT)=?)"
-    if not q:
+    if q.startswith("@"):
+        clause, values = "status='approved' AND author_name = ? COLLATE NOCASE", (q[1:].strip(),)
+    elif not q:
         clause, values = "status='approved'", ()
     db.execute("BEGIN")
     rows = db.execute(f"SELECT {publications.SUMMARY_COLUMNS} FROM publications p WHERE {clause} "
@@ -248,11 +252,36 @@ def file(problem_id: Pid, file_id: str, db: Db, actor: Judge, preview: bool = Fa
 
 
 @router.get("/{problem_id}/revisions")
-def history(problem_id: Pid, db: Db, actor: Annotated[AdminActor, Depends(require("problems.content.view", "problems.judge.view", any_of=True))]):
+def history(problem_id: Pid, db: Db, actor: Annotated[AdminActor, Depends(require("problems.content.view", "problems.judge.view", any_of=True))],
+            number: Annotated[int | None, Query(ge=2, le=2**31 - 1)] = None):
     current(db, problem_id)
+    if number is not None:
+        rows = db.execute("""SELECT document,judge_spec FROM problem_revisions
+                              WHERE problem_id=? AND number IN (?,?) ORDER BY number""",
+                          (problem_id, number - 1, number)).fetchall()
+        if len(rows) != 2:
+            raise HTTPException(404, "비교할 문제 버전이 없습니다.")
+        return {"data": {"changes": compare(*rows, actor.permissions)}}
+    original = db.execute("SELECT author_id,author_name FROM publications WHERE id=?", (problem_id,)).fetchone()
+    requests = {row["applied_revision_id"]: row for row in db.execute(
+        """SELECT id,author_id,author_name,applied_revision_id,source_revision FROM problem_update_requests
+           WHERE problem_id=? AND status='approved' AND applied_revision_id != base_revision_id""", (problem_id,))}
     rows = db.execute("SELECT id,number,created_at,actor,reason,source FROM problem_revisions "
                       "WHERE problem_id=? ORDER BY number DESC", (problem_id,)).fetchall()
-    return {"data": {"items": [revision_metadata(row) for row in rows]}}
+    items = []
+    for row in rows:
+        item = revision_metadata(row)
+        item["actor"] = change_actor(row["actor"])
+        request = requests.get(row["id"])
+        if request:
+            item["submitted_by"] = change_actor(request["author_id"], request["author_name"])
+            item["source_revision"] = request["source_revision"]
+            if "problems.review.view" in actor.permissions:
+                item["request_id"] = request["id"]
+        elif row["number"] == 1:
+            item["registered_by"] = change_actor(original["author_id"], original["author_name"])
+        items.append(item)
+    return {"data": {"items": items}}
 
 
 @router.get("/{problem_id}/package")
@@ -269,7 +298,8 @@ def current_package(revision, problem_id):
     # Export is cached by the immutable document hash, not a mutable problem ID.
     directory = settings.data_dir / "exports"
     directory.mkdir(mode=0o700, exist_ok=True)
-    target = directory / f"{revision['id']}-{revision['document_digest']}.zip"
+    # Old exports could duplicate Editor auxiliary files under imported names.
+    target = directory / f"v2-{revision['id']}-{revision['document_digest']}.zip"
     if not target.exists():
         with temporary_directory() as work:
             temporary = work/"export.zip"

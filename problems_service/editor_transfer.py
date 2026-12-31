@@ -27,6 +27,7 @@ TTL = 300
 class Source(BaseModel):
     kind: Literal["published", "review", "revision"]
     reference: str = Field(max_length=32, pattern=r"^[0-9a-f]+$")
+    expected_revision: int | None = Field(default=None, ge=1, strict=True)
 
 
 def source(db, kind, reference):
@@ -81,6 +82,9 @@ def operator_transfer(body: Source, db: publications.Db,
     if not allowed(body.kind, actor.permissions):
         raise HTTPException(403, "에디터로 가져올 권한이 없습니다.")
     row = source(db, body.kind, body.reference)
+    if (body.kind == "published" and body.expected_revision is not None
+            and body.expected_revision != (row["revision_number"] or 1)):
+        raise HTTPException(409, "문제가 변경되었습니다. 목록을 새로고침한 후 다시 열어 주세요.")
     return {"data": issue(actor.account_id, body.kind, body.reference, row)}
 
 
@@ -126,6 +130,8 @@ def redeem(email, digest):
             raise denied
     if revision:
         response = management.current_package(revision, ref)
+        if kind == "published":
+            response.headers["X-ZOJ-Workspace"] = "managed"
         kind = "published"
     else:
         response = FileResponse(publications.archive_path(row["digest"]), media_type="application/zip")

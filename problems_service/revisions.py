@@ -166,10 +166,11 @@ def replace_validated_package(db, problem_id, *, expected_revision, validated, d
     publication, current = _prepare_change(db, problem_id, expected_revision, actor, reason)
     document = dict(validated["document"])
     previous = json.loads(current["document"])
-    # Editorial credits belong to the publication, not to a replacement archive.
-    document.pop("attribution", None)
-    if "attribution" in previous:
-        document["attribution"] = previous["attribution"]
+    # Core packages do not carry the publication's original contest or credits.
+    for key in ("attribution", "contest_import"):
+        document.pop(key, None)
+        if key in previous:
+            document[key] = previous[key]
     old_tags = previous.get("algorithm_ids")
     if old_tags and (preserve_statement or not document.get("algorithm_ids")):
         document["algorithm_ids"] = old_tags

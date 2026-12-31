@@ -128,6 +128,12 @@ def editor_snapshot(manifest, old, payloads, number):
         matching = [name for name,item in target.items() if item["sha256"] == payload["sha256"]
                     and (solution or item["kind"] == kind)]
         original_name = asset["original_filename"]
+        # Editor exports auxiliary files as native package resources. Keep their
+        # original names and build flags when the very same file is re-exported.
+        original = target.get(original_name)
+        if (kind == "resource" and original and original["kind"] == "aux"
+                and original["sha256"] == payload["sha256"] and original["size"] == payload["size"]):
+            return original_name
         known = original_name if original_name in matching else next((name for name in matching
                     if not language or target[name]["language"] == language), None)
         if known:

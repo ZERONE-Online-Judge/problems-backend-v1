@@ -15,7 +15,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def native(tmp_path, *, snapshot=False, label="Original", image=b"image", interactive=False):
+def native(tmp_path, *, snapshot=False, label="Original", image=b"image", interactive=False, auxiliary=False):
     files = {"checker.cpp": b'#include "testlib.h"\nint main(){return 0;}',
              "testlib.h": b"// vendor", "main.cpp": b"int main(){}", "gen.cpp": b"// generator",
              "diagram.png": image, "1.in": b"1\n", "1.out": b"2\n", "2.in": b"3\n", "2.out": b"4\n"}
@@ -44,6 +44,12 @@ def native(tmp_path, *, snapshot=False, label="Original", image=b"image", intera
                "files": {"gen.cpp": {"name": "gen.cpp", "kind": "source", "language": "cpp17", "sha256": sha(files["gen.cpp"]), "size": len(files["gen.cpp"])}},
                "solutions": {}, "statements": {}, "checker": "std::wcmp", "validator": "", "interactor": "",
                "testsets": {"tests": {"script": "gen > $", "tests": {str(i): {"index": i, "input_sha": sha(files[f"{i}.in"]), "answer_sha": sha(files[f"{i}.out"]), "command": f"gen {i}", "sample": i==1} for i in (1,2)}}}}
+        if auxiliary:
+            for name, attach in (("sample-001.in", True), ("notes.txt", False)):
+                files[name] = b"1\n"
+                asset(name, "package-files/package-resource")
+                doc["files"][name] = dict(name=name, kind="aux", language="text", attach_to_build=attach,
+                                          sha256=sha(files[name]), size=len(files[name]))
         files["snapshot.json"] = json.dumps({"format": "zoj-editor-source-v1", "verified": True, "document": doc, "source_document": doc, "blobs": {}}).encode()
         ident = asset("snapshot.json", "package-files/package-resource")
         assets[-1]["original_filename"] = "editor-project.json"
@@ -339,3 +345,22 @@ def test_interactive_revision_keeps_actor_on_editor_export(context, snapshot):
     actor, = [a for a in manifest["assets"] if a["category"] == "package-files/interactor"]
     assert actor["original_filename"] == name
     assert actor["runtime_profile_id"] == CATALOG_ID + ":cpp20"
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_auxiliary_resources_keep_editor_names_and_build_flags(context, replace):
+    revision, _ = native(context, snapshot=True, auxiliary=True)
+    output = context / "edited.zip"
+    inp = context / "input"
+    inp.write_bytes(b"9\n")
+    patch = {"testcases": {"replace": [{"index": 2, "input_slot": "replacement"}]}}
+    changes.build_candidate_package(output, revision, changes=patch if replace else {},
+                                    uploaded_files={"replacement": inp} if replace else {})
+    manifest, saved = read(output)
+    for name, attach in (("sample-001.in", True), ("notes.txt", False)):
+        matching = [a for a in manifest["assets"] if a["original_filename"] == name]
+        assert len(matching) == 1 and matching[0]["file"] == name
+        source = saved["document"]["files"][name]
+        assert source["kind"] == "aux" and source["attach_to_build"] is attach
+        assert not any(item["kind"] == "resource" and item["sha256"] == source["sha256"]
+                       for item in saved["document"]["files"].values())

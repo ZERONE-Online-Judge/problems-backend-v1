@@ -59,6 +59,7 @@ def test_operator_transfer_is_single_use_owner_bound_and_rechecked(bridge):
     response = fetch(client, token)
     assert response.status_code == 200
     assert response.headers["X-ZOJ-Source"] == "published" and response.headers["X-ZOJ-Revision"] == "1"
+    assert response.headers["X-ZOJ-Workspace"] == "managed"
     with ZipFile(BytesIO(response.content)) as archive:
         assert json.loads(archive.read("manifest.json"))["problem"]["title"] == "Editor"
     assert fetch(client, token).status_code == 403
@@ -91,7 +92,8 @@ def test_author_can_only_import_own_published_problem(bridge):
         assert client.post(url).status_code == 403
         user.account_id = "author"
         token = client.post(url).json()["token"]
-        assert fetch(client, token, "author").status_code == 200
+        result = fetch(client, token, "author")
+        assert result.status_code == 200 and "X-ZOJ-Workspace" not in result.headers
         with connect() as db:
             db.execute("UPDATE publications SET source_kind='contest'")
         assert client.post(url).status_code == 403
@@ -126,3 +128,23 @@ def test_parallel_redemption_only_streams_once(bridge):
     with ThreadPoolExecutor(max_workers=2) as pool:
         statuses = list(pool.map(lambda _: fetch(client, token).status_code, range(2)))
     assert sorted(statuses) == [200,403]
+
+
+@pytest.mark.parametrize("source_kind, handle", [("editor", "admin"), ("editor", "user"), ("contest", "user")])
+def test_manage_published_problem_from_list(bridge, source_kind, handle):
+    client, actor = bridge
+    with connect() as db:
+        db.execute("UPDATE publications SET source_kind=?, author_name=?", (source_kind, handle))
+    def search(query):
+        return client.get(BASE, params={"q": query, "limit": 20}).json()["data"]
+    assert search("")["total"] == search("@" + handle.upper())["total"] == 1
+    assert search("@unknown")["total"] == search("@%")["total"] == 0
+    row = search("1")["items"][0]
+    assert row["author_name"] == handle
+    payload = {"kind": "published", "reference": row["id"], "expected_revision": row["revision"]}
+    url = BASE + "/editor-transfer"
+    assert client.post(url, json={**payload, "expected_revision": 2}).status_code == 409
+    token = client.post(url, json=payload).json()["data"]["token"]
+    assert fetch(client, token).headers["X-ZOJ-Workspace"] == "managed"
+    actor["permissions"] = {"problems.content.view", "problems.judge.view"}
+    assert client.post(url, json=payload).status_code == 403

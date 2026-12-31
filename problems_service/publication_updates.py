@@ -18,6 +18,8 @@ from starlette.concurrency import run_in_threadpool
 from . import core_admin, core_judge, publications, revisions, sso
 from .auth import ProblemsUser, require_problems_user
 from .db import connect, get_db, now
+from .operator_badges import change_actor
+from .revision_history import compare
 
 
 EDITOR_PATH = "/editor/problems/publication-updates"
@@ -52,6 +54,16 @@ CREATE TABLE IF NOT EXISTS problem_update_requests (
 );
 CREATE INDEX IF NOT EXISTS problem_updates_status ON problem_update_requests(status,created_at DESC);
 CREATE INDEX IF NOT EXISTS problem_updates_author ON problem_update_requests(author_id,created_at DESC);
+CREATE INDEX IF NOT EXISTS problem_updates_history ON problem_update_requests(problem_id,created_at DESC);
+CREATE TABLE IF NOT EXISTS problem_update_decisions (
+    id INTEGER PRIMARY KEY,
+    request_id TEXT NOT NULL REFERENCES problem_update_requests(id) ON DELETE CASCADE,
+    status TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS problem_decisions_request ON problem_update_decisions(request_id,id);
 """
 
 
@@ -333,14 +345,17 @@ def change_diff(current, document, judge, candidate_digest=None, *, candidate_pa
     return {"content_changed": content_changed, "judge_changed": judge_changed, "sections": sections}
 
 
-def detail(db, row):
+def detail(db, row, *, permissions=None):
     problem = db.execute("SELECT * FROM publications WHERE id=?", (row["problem_id"],)).fetchone()
     current = db.execute("SELECT * FROM problem_revisions WHERE id=? AND problem_id=?",
                          (problem["current_revision_id"], problem["id"])).fetchone()
     if current is None:
         current = revisions.ensure_current_revision(db, row["problem_id"])
     document, judge = json.loads(row["document"]), json.loads(row["judge_spec"])
-    diff = change_diff(current, document, judge, row["digest"])
+    base = current if current["id"] == row["base_revision_id"] else db.execute(
+        "SELECT * FROM problem_revisions WHERE problem_id=? AND id=?",
+        (row["problem_id"], row["base_revision_id"])).fetchone()
+    diff = change_diff(base, document, judge, row["digest"])
     required = (["problems.content.update"] if diff["content_changed"] else []) + (
         ["problems.judge.update"] if diff["judge_changed"] else [])
     media = document.get("assets", {})
@@ -359,7 +374,20 @@ def detail(db, row):
             for code, item in document.get("translations", {}).items()
         },
     }
-    return {**request_view(row), "current_revision": current["number"], "problem": preview,
+    history = {}
+    if permissions is not None:
+        decisions = db.execute("""SELECT status,actor,note,created_at FROM problem_update_decisions
+                                  WHERE request_id=? ORDER BY id""", (row["id"],)).fetchall()
+        history["decisions"] = [{**dict(event), "actor": change_actor(event["actor"])} for event in decisions]
+        if not decisions and row["reviewed_at"]:
+            history["decisions"].append({"actor": change_actor(row["reviewer_id"]), "status": row["status"],
+                                         "note": row["review_note"], "created_at": row["reviewed_at"]})
+        history["changes"] = compare(base, row, permissions, review=True)
+        if row["applied_revision_id"]:
+            history["applied_revision"] = db.execute(
+                "SELECT number FROM problem_revisions WHERE problem_id=? AND id=?",
+                (row["problem_id"], row["applied_revision_id"])).fetchone()[0]
+    return {**request_view(row), **history, "current_revision": current["number"], "problem": preview,
             "document": {key: document.get(key) for key in ("title", "statement", "default_language", "translations")},
             "diff": diff, "required_permissions": required,
             "source_origin": {"kind": "editor", "editor_project_id": row["source_problem_id"]}}
@@ -367,11 +395,15 @@ def detail(db, row):
 
 @admin_router.get("")
 def review_list(
-    db: Db, actor=Depends(review_reader), status: Literal["pending", "changes_requested", "approved", "rejected"] = "pending",
+    db: Db, actor=Depends(review_reader), status: Literal["pending", "changes_requested", "approved", "rejected", "all"] = "pending",
     problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    target_problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20, offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
 ):
-    condition, values = "status=?", [status]
+    if problem_id and target_problem_id and target_problem_id != problem_id:
+        raise HTTPException(422, "문제 번호가 일치하지 않습니다.")
+    problem_id = problem_id or target_problem_id
+    condition, values = ("1=1", []) if status == "all" else ("status=?", [status])
     if problem_id is not None:
         condition += " AND problem_id=?"
         values.append(problem_id)
@@ -398,7 +430,7 @@ def review_lookup(db: Db, actor=Depends(review_decider), q: str = "", limit: Ann
 
 @admin_router.get("/{request_id}")
 def review_detail(request_id: RequestId, db: Db, actor=Depends(review_reader)):
-    return {"data": detail(db, _find(db, request_id))}
+    return {"data": detail(db, _find(db, request_id), permissions=actor.permissions)}
 
 
 class Decision(BaseModel):
@@ -425,15 +457,24 @@ def decide(db, identifier, body, actor):
         applied = revisions.replace_validated_package(
             db, row["problem_id"], expected_revision=current["number"],
             validated={"document": json.loads(row["document"]), "judge": json.loads(row["judge_spec"])},
-            digest=row["digest"], actor=actor.account_id, reason=body.note.strip() or "출제자의 수정본 승인",
+            digest=row["digest"], actor=actor.account_id, reason=body.note.strip() or "에디터 수정본 승인",
             source={"kind": "editor", "project_id": row["source_problem_id"], "revision": row["source_revision"]},
         )
         status, applied_id = "approved", applied["id"]
     else:
         status, applied_id = ("rejected" if body.decision == "reject" else "changes_requested"), None
+    reviewed_at = now()
+    # Retain the last decision of a legacy request before changing its status.
+    if row["reviewed_at"] and row["reviewer_id"]:
+        db.execute("""INSERT INTO problem_update_decisions(request_id,status,actor,note,created_at)
+                      SELECT ?,?,?,?,? WHERE NOT EXISTS
+                      (SELECT 1 FROM problem_update_decisions WHERE request_id=?)""",
+                   (identifier, row["status"], row["reviewer_id"], row["review_note"] or "", row["reviewed_at"], identifier))
+    db.execute("""INSERT INTO problem_update_decisions(request_id,status,actor,note,created_at)
+                  VALUES(?,?,?,?,?)""", (identifier, status, actor.account_id, body.note.strip(), reviewed_at))
     db.execute(
         """UPDATE problem_update_requests SET status=?,reviewed_at=?,reviewer_id=?,review_note=?,applied_revision_id=?
-           WHERE id=?""", (status, now(), actor.account_id, body.note.strip(), applied_id, identifier),
+           WHERE id=?""", (status, reviewed_at, actor.account_id, body.note.strip(), applied_id, identifier),
     )
     return request_view(_find(db, identifier))
 

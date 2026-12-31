@@ -191,7 +191,7 @@ def ranking_profiles():
 
 
 def account_profile(owner):
-    """Only the signed-in owner's practice summary includes the link state."""
+    """Include link state and cached statistics only for the signed-in owner."""
     rows = _profiles([owner])
     if rows is None:
         return {}
@@ -199,7 +199,9 @@ def account_profile(owner):
     if row is None:
         return {"solved_phase": "local"}
     if row["visible"]:
-        return {"solved_phase": "active", "solved_ac": _rating(row)}
+        stats = json.loads(row["profile_stats"] or "{}")
+        details = {key: stats.get(key) for key in ("class_level", "solved_count", "streak")}
+        return {"solved_phase": "active", "solved_ac": _rating(row) | details}
     return {"solved_phase": "checking" if row["phase"] == "active" else row["phase"]}
 
 

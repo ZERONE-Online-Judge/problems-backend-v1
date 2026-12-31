@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from .config import settings
 from .community_visibility import PUBLIC_COMMENTS
-from .solved_ac import account_profile, public_profile
+from .solved_ac import account_profile
 from .db import get_db
 from .inbox_protocol import InboxRequest
 from .profile_stats import profile_stats
@@ -152,16 +152,18 @@ VISIBLE = f""" FROM inbox_events AS e
 def practice_records(db, owner, limit, offset, *, by_tier=False):
     # Only the initial request needs the aggregate statistics.
     pages_only = offset > 0 or by_tier
-    partner = {} if pages_only else public_profile(owner)
+    partner = None if pages_only else account_profile(owner).get("solved_ac")
     stats = profile_stats(db, owner, limit, offset, offset, problems_only=pages_only,
-                          by_tier=by_tier, linked=bool(partner))
+                          by_tier=by_tier, linked=partner is not None)
     if pages_only:
         return stats
     records = {key: stats[key] for key in ("problems", "unsolved_problems", "solved_count", "unsolved_count",
                                           "submission_count", "verdict_counts", "languages", "rank",
                                           "zoj_rank", "solved_ac_rank")}
     records["rating"] = {key: stats["rating"][key] for key in ("tier", "score", "base", "bonus", "top_problems")}
-    return records | partner
+    if partner is not None:
+        records["solved_ac"] = partner
+    return records
 
 
 @router.post("/services/inbox", include_in_schema=False)

@@ -269,10 +269,10 @@ def test_daily_and_weekly_follow_kst_midnight_and_monday(sharing, monkeypatch):
     assert client.get(week + "&q=anna").json()["items"][0]["rank"] == 2
 
 
-def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(sharing, monkeypatch):
+def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(enabled, monkeypatch):
     from problems_service.inbox import practice_records
 
-    client, _ = sharing
+    client, _ = enabled
     another_problem(2)
     another_problem(3)
     with connect() as db:
@@ -287,6 +287,8 @@ def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(sharing, mon
                                      "avatar_emoji": "🍎"} if owner == "anna" else {})}
 
     def lookup(action, data):
+        if action == "operator-badges":
+            return {"badges": {}}
         if action == "public-profiles/by-handle":
             return {"account_id": data["handle"], **public_info(data["handle"])}
         if action == "ranking-profiles":
@@ -299,10 +301,12 @@ def test_profile_ranks_match_visible_leaderboards_and_preserve_ties(sharing, mon
 
     monkeypatch.setattr(sso, "enabled", lambda: True)
     monkeypatch.setattr(sso, "call", lookup)
-    partners = {owner: {"tier": "실버 I", "score": score}
-                for owner, score in (("anna", 750), ("brad", 800), ("idle", 750), ("hidden", 900), ("admin", 1000))}
-    monkeypatch.setattr(solved_ac, "ranking_profiles", lambda: partners)
-    monkeypatch.setattr(solved_ac, "public_ratings", lambda owners: {k: partners[k] for k in owners if k in partners})
+    # Public profiles and private records read different views of the same links.
+    with solved_ac.store() as db:
+        for owner, score in (("anna", 750), ("brad", 800), ("idle", 750), ("hidden", 900), ("admin", 1000)):
+            db.execute("""INSERT INTO links (owner, account_key, handle, phase, consent, linked, checked, tier, score)
+                          VALUES (?, ?, ?, 'active', ?, unixepoch(), unixepoch(), '실버 I', ?)""",
+                       (owner, owner, owner, solved_ac.CONSENT, score))
     for order, field in (("overall", "zoj_rank"), ("solved", "rank"), ("solved_ac", "solved_ac_rank")):
         rows = client.get("/api/rankings?order=" + order).json()["items"]
         places = {r["handle"]: r["rank"] for r in rows}

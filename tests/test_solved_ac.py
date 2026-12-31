@@ -381,6 +381,29 @@ def test_refusal_does_not_ack_or_starve_other_items(enabled):
     assert links.status("author")["refused"] == 0
 
 
+@pytest.mark.parametrize("values,expected", [
+    ({"class": 4, "solvedCount": 2077, "currentStreak": 8, "maxStreak": 73},
+     {"class_level": 4, "solved_count": 2077, "streak": {"current": 8, "longest": 73}}),
+    ({"class": 0, "solvedCount": 0, "currentStreak": 0, "maxStreak": 0},
+     {"class_level": 0, "solved_count": 0, "streak": {"current": 0, "longest": 0}}),
+    ({}, {"class_level": None, "solved_count": None, "streak": None}),
+])
+def test_private_practice_returns_cached_solved_stats(enabled, monkeypatch, values, expected):
+    from test_inbox import call
+
+    client, fake = enabled
+    monkeypatch.setattr(settings, "sso_client_secret", SecretStr("p" * 40))
+    fake.profile_stats = values
+    assert finish(client).status_code == 200
+    calls = len(fake.calls)
+    public = links.public_profile("author")["solved_ac"]
+    assert not public.keys() & expected.keys()
+    for action in ("stats", "records"):
+        result = call(client, action=action).json()
+        assert result["solved_ac"] == public | expected
+    assert len(fake.calls) == calls
+
+
 def test_private_practice_summary_tracks_link_and_hides_stale_details(enabled, monkeypatch):
     from test_inbox import call
 

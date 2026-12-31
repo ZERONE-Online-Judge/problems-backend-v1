@@ -155,6 +155,12 @@ python -m uvicorn problems_service.main:app --env-file .env --host 0.0.0.0 --por
   `question_type=question|statement_error|judge_error|translation_error|other`를
   지정할 수 있으며 생략한 질문과 기존 질문은 `question` 유형으로 읽습니다.
   질문 유형은 목록 필터에도 사용할 수 있고 일반 글에서는 지정할 수 없습니다.
+- 커뮤니티 관리자는 `PUT /api/community/posts/{post_id}/question-status`로 문제 질문의
+  `question_status`를 `in_progress`(해결중), `resolved`(해결 완료), `null`(표시 없음)로 설정합니다.
+  연결된 문제에 질문 작성자를 기여자로 표시하려면 `question_credit`에 `data`, `statement`,
+  `translation`, `judge`, `improvement` 중 하나를 함께 보냅니다. 생략하면 기존 기여를 유지하고
+  `null`이면 해제합니다. 공개 문제 상세의 `contributors`에는 공개된 질문의 기여만
+  `kind`와 `handle` 조합별로 한 번씩 표시됩니다.
 - `GET /api/problems/{id}/records`는 실행 시간·메모리·코드 길이별로 계정당 최고 제출을 조회합니다. 점수제 문제는 점수를 우선 비교합니다.
 - `GET /api/discovery`는 지정 기간의 제출 수와 정답 외 제출 수로 문제를 찾습니다. 인기 문제셋은 즐겨찾기 수와 최근 수록 문제 제출을 반영합니다.
 - 그룹 초대는 SSO 아이디나 이메일로 찾은 계정의 그룹 초대함에 등록합니다. 그룹별 문제셋·진행 현황·게시판은 그룹 공개 설정과 멤버 권한에 따라 제공됩니다.

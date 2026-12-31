@@ -444,6 +444,38 @@ STAFF = {"Authorization": "Bearer staff"}
 RESTRICTIONS = "/api/community/posting-restrictions"
 
 
+def test_question_status_is_moderated_and_visible_on_the_list_and_thread(community):
+    question = {"category": "question", "question_type": "judge_error", "title": "채점", "body": "내용"}
+    assert community.post(POSTS, headers=ALICE, json={**question, "question_status": "resolved"}).status_code == 422
+    post = community.post(POSTS, headers=ALICE, json=question).json()
+    assert post["question_status"] is None
+    url = POSTS + "/" + post["post_id"]
+    endpoint = url + "/question-status"
+    update = {"question_status": "in_progress"}
+    assert community.put(endpoint, json=update).status_code == 401
+    for viewer in (ALICE, BOB, {"Authorization": "Bearer quota"}):
+        assert community.put(endpoint, headers=viewer, json=update).status_code == 403
+    for invalid in ({}, {"question_status": "other"}, {**update, "hidden": True}):
+        assert community.put(endpoint, headers=STAFF, json=invalid).status_code == 422
+    assert community.put(POSTS + "/" + "f" * 32 + "/question-status", headers=STAFF, json=update).status_code == 404
+    assert community.put(endpoint, headers=STAFF, json={**update, "question_credit": "data"}).status_code == 422
+    assert community.get(url).json()["post"]["question_status"] is None
+    for operator, status in ((STAFF, "in_progress"), (MASTER, "resolved"), (STAFF, "in_progress"), (STAFF, None)):
+        payload = {"question_status": status}
+        result = community.put(endpoint, headers=operator, json=payload)
+        assert result.status_code == 200 and result.json() == payload
+        listing = community.get(POSTS, params={"category": "question"}).json()["items"]
+        assert listing[0]["question_status"] == status
+        detail = community.get(url).json()["post"]
+        assert detail["question_status"] == status
+        assert detail["question_type"] == "judge_error" and detail["edited_at"] is None
+        assert not detail.get("can_moderate")
+
+    general = community.post(POSTS, headers=ALICE, json={"category": "general", "title": "글", "body": "글"}).json()
+    general_url = POSTS + "/" + general["post_id"] + "/question-status"
+    assert community.put(general_url, headers=MASTER, json=update).status_code == 422
+
+
 def test_staff_only_hidden_posts_and_attachments(community):
     import json
 

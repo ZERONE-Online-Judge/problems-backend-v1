@@ -182,6 +182,46 @@ def test_accepted_only_sharing_checks_this_result_and_requester_permission(shari
         assert bad.status_code==422
 
 
+def test_credits_only_show_visible_questions_once_per_problem_and_role(sharing):
+    browser, users = sharing
+    users["staff"] = users["manager"].model_copy(update={"permissions": ["problems.community.manage"]})
+    staff = headers("staff")
+    author = headers("author")
+    another_problem()
+    accepted = browser.put("/api/community/guide", headers=author, json={"version": 1, "accepted": True})
+    assert accepted.status_code == 200
+
+    def credits(problem_id=1):
+        return browser.get(f"/api/problems/{problem_id}").json()["contributors"]
+
+    def question():
+        post = browser.post(POSTS, headers=author, json={"category": "question", "title": "오류",
+                            "body": "내용", "question_type": "judge_error", "problem_id": "1"})
+        assert post.status_code == 201, post.text
+        return POSTS + "/" + post.json()["post_id"]
+
+    first, second = question(), question()
+    endpoint = first + "/question-status"
+    payload = {"question_status": "in_progress", "question_credit": "data"}
+    assert browser.put(endpoint, headers=author, json=payload).status_code == 403
+    assert browser.put(endpoint, headers=staff, json={**payload, "question_credit": "other"}).status_code == 422
+    assert credits() == []
+    assert browser.put(endpoint, headers=staff, json=payload).status_code == 200
+    assert browser.put(endpoint, headers=staff, json={"question_status": "resolved"}).status_code == 200
+    assert browser.get(first, headers=staff).json()["post"]["question_credit"] == "data"
+    assert browser.put(second + "/question-status", headers=staff, json=payload).status_code == 200
+    credit = [{"kind": "data", "handle": "author"}]
+    assert credits() == credit and credits(2) == []
+    assert browser.delete(second, headers=author).is_success
+    assert credits() == credit
+    assert browser.put(first + "/visibility", headers=staff, json={"hidden": True, "reason": "spam"}).is_success
+    assert credits() == []
+    assert browser.put(first + "/visibility", headers=staff, json={"hidden": False}).is_success
+    assert credits() == credit
+    assert browser.put(endpoint, headers=staff, json={**payload, "question_credit": None}).is_success
+    assert credits() == []
+
+
 def test_question_types_keep_existing_categories_and_problem_links(community):
     with connect()as db:
         db.execute("""INSERT INTO publications(id,source_kind,source_id,source_revision,digest,author_id,author_name,
@@ -238,6 +278,8 @@ def test_additive_policy_migration_does_not_rewrite_existing_records(sharing):
     original=create(browser,public=True)
     with connect()as db:
         db.execute('ALTER TABLE submission_sharing DROP COLUMN code_public_only_when_accepted')
+        db.execute('ALTER TABLE community_posts DROP COLUMN question_credit')
+        db.execute('ALTER TABLE community_posts DROP COLUMN question_status')
         db.execute('ALTER TABLE community_posts DROP COLUMN question_type')
         db.execute('ALTER TABLE community_posts DROP COLUMN edited_at')
         db.execute("""INSERT INTO community_posts(post_id,author_account_id,author_handle,title,body,category,created_at)
@@ -255,7 +297,8 @@ def test_additive_policy_migration_does_not_rewrite_existing_records(sharing):
         assert db.execute("SELECT edited_at FROM community_posts WHERE post_id='legacy'").fetchone()[0] is None
         assert [tuple(row)for row in db.execute('SELECT post_id,author_account_id,author_handle,title,body,category,problem_id,created_at FROM community_posts')]==before['community_posts']
     assert browser.get('/api/submissions/'+original['id'],headers=headers('author')).json()['code_public']is True
-    assert browser.get('/api/community/posts/legacy').json()['post']['question_type']=='question'
+    legacy = browser.get('/api/community/posts/legacy').json()['post']
+    assert legacy['question_type'] == 'question' and legacy['question_status'] is None
 
 
 def test_admin_submissions_are_excluded_before_public_pagination(sharing):

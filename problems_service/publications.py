@@ -27,6 +27,7 @@ from . import core_judge, revisions, sso, statistics, submission_sharing, upstre
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
 from .catalog_sources import source_label
 from . import algorithm_topics, catalog_algorithms, difficulty
+from .community_visibility import community_db, problem_contributors
 from .config import settings
 from .db import connect, get_db, now
 
@@ -822,13 +823,14 @@ def owns_source(row, account_id):
 
 
 @router.get("/problems/{problem_id}")
-def detail(problem_id: ProblemId, db: Db,
+def detail(problem_id: ProblemId, db: Annotated[Connection, Depends(community_db)],
            viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None):
     db.execute("BEGIN")
     row = find_problem(db, problem_id)
     counts = statistics.problem_statistics(db, [problem_id])
     problem = view(row, full=True, stats=counts.get(problem_id),
                    progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id))
+    problem["contributors"] = problem_contributors(db, problem_id)
     problem["can_edit_source"] = bool(viewer and owns_source(row, viewer.account_id))
     difficulty.add_detail(db, row, problem, viewer)
     catalog_algorithms.apply_partner_metadata(problem, problem_id)

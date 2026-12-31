@@ -9,12 +9,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from . import inbox, protection
-from .community_visibility import PUBLIC_COMMENTS
+from .community_visibility import PUBLIC_COMMENTS, community_db
 from . import community_files as files, sso
 from .user_rating import account_badges, tiered, with_tier
 from .operator_badges import badge
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
-from .db import get_db, now
+from .db import now
 from .config import settings
 
 router = APIRouter(prefix="/community", tags=["community"])
@@ -66,12 +66,6 @@ CREATE TABLE IF NOT EXISTS community_comment_likes (
 """
 
 GUIDE_VERSION = 1
-
-
-def community_db(db: Annotated[Connection, Depends(get_db)]):
-    # Like the difficulty store, keep board settings across blue/green releases.
-    db.execute("ATTACH DATABASE ? AS board", (str(settings.data_dir / "community.sqlite3"),))
-    return db
 
 
 def init_board(db):
@@ -281,6 +275,14 @@ def init_community(connection: Connection) -> None:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(community_posts)")}
         if "question_type" not in columns:
             connection.execute("ALTER TABLE community_posts ADD COLUMN " + QUESTION_TYPE_COLUMN)
+        if "question_status" not in columns:
+            connection.execute("""ALTER TABLE community_posts ADD COLUMN question_status TEXT
+                CHECK(question_status IS NULL OR
+                      (category = 'question' AND question_status IN ('in_progress', 'resolved')))""")
+        if "question_credit" not in columns:
+            connection.execute("""ALTER TABLE community_posts ADD COLUMN question_credit TEXT
+                CHECK(question_credit IS NULL OR (category='question' AND problem_id IS NOT NULL AND
+                      question_credit IN ('data', 'statement', 'translation', 'judge', 'improvement')))""")
         if "edited_at" not in columns:
             connection.execute("ALTER TABLE community_posts ADD COLUMN edited_at TEXT")
         columns = {row[1] for row in connection.execute("PRAGMA table_info(community_comments)")}
@@ -321,6 +323,8 @@ def _post(row, account, attachments=()):
         "body": row["body"],
         "has_reported": bool(row["has_reported"]),
         "category": row["category"],
+        "question_status": row["question_status"],
+        **({"question_credit": row["question_credit"]} if _operator(account) else {}),
         "question_type": (row["question_type"] or "question") if row["category"] == "question" else None,
         "problem_id": str(row["problem_id"]) if row["problem_id"] is not None else None,
         "problem_title": row["problem_title"],
@@ -505,6 +509,28 @@ def _create_post(payload, db, account, uploads=()):
     files.attach(db, uploads, account.account_id, post_id)
     return with_tier(_post(_require_post(db, post_id, account), account,
                            files.by_entry(db, post_id).get(None, [])), account.account_id)
+
+
+class QuestionStatusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question_status: Literal["in_progress", "resolved"] | None
+    question_credit: Literal["data", "statement", "translation", "judge", "improvement"] | None = None
+
+
+@router.put("/posts/{post_id}/question-status")
+def change_question_status(post_id: EntryId, payload: QuestionStatusUpdate, db: Db, account: Operator):
+    db.execute("BEGIN IMMEDIATE")
+    post = _require_post(db, post_id, account)
+    if post["category"] != "question":
+        raise HTTPException(422, "문제 질문에만 처리 상태를 표시할 수 있습니다.")
+    if "question_credit" in payload.model_fields_set:
+        if payload.question_credit and post["problem_id"] is None:
+            raise HTTPException(422, "문제에 연결된 질문에만 기여자를 표시할 수 있습니다.")
+        db.execute("UPDATE community_posts SET question_credit=? WHERE post_id=?",
+                   (payload.question_credit, post_id))
+    db.execute("UPDATE community_posts SET question_status=? WHERE post_id=?",
+               (payload.question_status, post_id))
+    return payload.model_dump(exclude_unset=True)
 
 
 class PinAction(BaseModel):

@@ -19,7 +19,7 @@ import zipfile
 from fastapi import HTTPException
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError, model_validator
 
-from problems_service import attribution, core_judge, publications, source_registry, sso, workbooks
+from problems_service import attribution, core_judge, publications, source_catalog, source_registry, sso, workbooks
 from problems_service.auth import ProblemsUser
 from problems_service.config import settings
 from problems_service.db import connect, now
@@ -410,6 +410,7 @@ def apply_import(plan, expected_plan):
                 (source_identity(contest, source), source.source_revision, group["sha256"], reviewer.account_id,
                  contest.title, group["spec"]["document"]["title"], encoded(document), encoded(group["spec"]["judge"]), now()))
             problem_id = result.lastrowid
+            source_catalog.add_contest(db, problem_id, document)
             publications.review_decision(problem_id, publications.Decision(decision="approve",
                 note="사용자가 승인한 대회 문제 이전 · " + contest.title + " · 계획 " + plan["plan_sha256"]), AtomicReview(db), reviewer)
             group["existing_id"] = problem_id

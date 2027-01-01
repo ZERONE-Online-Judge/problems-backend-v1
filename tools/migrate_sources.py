@@ -68,7 +68,8 @@ def snapshot(target):
             raise ValueError("Invalid backup")
 
 
-TABLES = ("problem_sources", "problem_attributions", "problem_credit_accounts", "problem_credits")
+TABLES = ("problem_sources", "problem_attributions", "problem_credit_accounts", "problem_credits",
+          "source_series", "source_editions")
 
 
 def install(db, original, trial):

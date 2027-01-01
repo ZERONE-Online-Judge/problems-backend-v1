@@ -64,3 +64,51 @@ python -m tools.migrate_sources --backup-dir "$BASE/step2" --apply compact --exp
 2. `stage`는 호환용 원문을 보존한 상태로 참조를 추가한다. 표준 스키마 변경 절차에 따라 실제로 추가된 테이블 4개와 외부 출처 색인 1개만 확인하여 배포 기록의 스키마 검증값을 갱신한다. 새 버전을 배포한 뒤 목록, 상세, 관리자 검토와 에디터 내보내기를 확인한다.
 3. 현재 및 직전 배포 버전에서 모두 출처 참조를 읽을 수 있는지 확인한 뒤 `compact`를 실행한다. 원래 공개 문서와 참조를 통한 결과가 같은 경우에만 본문 속 중복 출처를 정리한다. 준비 중 원문·리비전이 바뀌면 중단하고 새 기준본으로 재검토한다.
 4. 검증을 마친 기존 목록 파일은 비공개 백업 경로에 보관한다. 평상시 읽기 경로는 DB만 사용한다. 과거 리비전과 원본 ZIP은 변경하지 않는다. 문제가 발생하면 참조를 읽을 수 있는 직전 버전으로 전환하고 백업과 대조한다. 운영 중인 DB를 오래된 복사본으로 교체하면 이후 제출을 잃을 수 있다.
+
+## 출처별 문제 분류
+
+공개 카드와 지문은 기존 출처 및 기여자 원장을 계속 사용합니다. 관리용 문제 상세 응답의
+`source_catalog.entries`에는 현재 승인본의 출처에 연결된 부문별 정보가 들어갑니다.
+`source_catalog.evidence`에서 `archive`는 다른 문제집 수록, `reuse`는 다른 대회 사용,
+`candidate`는 추가 확인이 필요한 단서입니다. 이 기록으로 원 출제 대회를 확정하지 않습니다.
+
+- `source_series`와 `source_editions`에서 같은 대회의 연도와 연속된 두 해에 걸친 시즌을 묶습니다.
+  연도가 없으면 빈 값으로 둡니다. 신규 출처를 등록할 때도 출처명에서 명확한 연도를 구분합니다.
+- `source_sections`에는 시즌, 라운드, 부문, 대회 측 부문 ID, 유형과 근거 링크를 둡니다.
+  `source_entries`에는 해당 부문의 문제 번호를 둡니다. ZOJ 대회 가져오기는 원본 부문을 모두 기록합니다.
+- `source_ratings`의 수치는 수집 시점의 원 사이트 기준입니다. 단일 값이면 하한과 상한이 같습니다.
+  ZOJ 및 solved.ac의 등급, 알고리즘 태그는 각 서비스의 기존 경로에서 조회합니다.
+- `problem_source_catalog`는 현재 승인본과 같은 출처의 데이터만 결합합니다.
+  전체 문제 수는 여러 부문에서 쓰인 한 문제를 한 번만 세도록 집계합니다.
+
+```sql
+SELECT series_id, series, year, end_year, COUNT(DISTINCT problem_id) AS problems
+FROM problem_source_catalog
+WHERE series_id IS NOT NULL
+GROUP BY series_id, year, end_year ORDER BY series, year DESC;
+
+SELECT DISTINCT problem_id, problem_title, problem_code
+FROM problem_source_catalog
+WHERE series_id = ? AND year = ? AND division = ?
+ORDER BY problem_code, problem_id;
+```
+
+### 기존 자료 보강
+
+운영자 전용 경로에서 실행합니다. 수집 자료와 공개 지문의 링크가 일치하는지 검증합니다.
+같은 PDF를 여러 문제가 공유할 때는 에디터 원본 ID로 가져오기 기록을 대조합니다.
+선택 입력인 ICPC 자료는 [대회 아카이브의 Kattis 연결 목록](https://icpc-contest-archive.github.io/contests/judge/kattis.html)입니다.
+공식 [한국정보올림피아드 기출 자료](https://koi.or.kr/koi/), [CCC 자료](https://cemc.uwaterloo.ca/contests/past-contests),
+[NCNA 자료](https://icpc-contest-archive.github.io/contests/contest/ncna-2025.html) 등으로 부문과 번호를 대조했습니다.
+
+```sh
+python -m tools.index_sources > publications.json
+python -m tools.source_catalog_plan publications.json inventory.jsonl tasks.jsonl plu/source.json --icpc kattis.html > plan.json
+python -m tools.index_sources --plan plan.json
+# 계획과 시험 실행 결과를 검토한 뒤 동일한 파일과 출력된 해시를 사용합니다.
+python -m tools.index_sources --plan plan.json --apply "$REVIEWED_SHA256" --backup "$NEW_PRIVATE_BACKUP_PATH"
+```
+
+시험 실행은 DB 사본에서 같은 계획을 두 번 적용해 중복 여부를 확인합니다.
+적용 시 새 백업을 검증한 후 출처와 지문에 표시되는 출처 정보가 계획 당시와 일치할 때만
+분류를 추가합니다. 기존 지문, 기여자, 판정과 문제 번호는 유지됩니다.

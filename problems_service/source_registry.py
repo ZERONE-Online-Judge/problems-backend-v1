@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
-from . import attribution, sso
+from . import attribution, source_catalog, sso
 
 
 SCHEMA = """
@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS problem_credits (
     UNIQUE(attribution_id, role, account_id),
     UNIQUE(attribution_id, role, external_name)
 );
-"""
+""" + source_catalog.SCHEMA
 
 
 def register(db, title, *, contest_id=None, url=None):
@@ -63,9 +63,12 @@ def register(db, title, *, contest_id=None, url=None):
     db.execute("INSERT INTO problem_sources(contest_id,title,url) VALUES(?,?,?) ON CONFLICT DO NOTHING",
                (contest_id, title, url or ""))
     if contest_id:
-        return db.execute("SELECT id FROM problem_sources WHERE contest_id=?", (contest_id,)).fetchone()[0]
-    return db.execute("SELECT id FROM problem_sources WHERE contest_id IS NULL AND title=? AND url=?",
-                      (title, url or "")).fetchone()[0]
+        row = db.execute("SELECT id,title FROM problem_sources WHERE contest_id=?", (contest_id,)).fetchone()
+    else:
+        row = db.execute("SELECT id,title FROM problem_sources WHERE contest_id IS NULL AND title=? AND url=?",
+                         (title, url or "")).fetchone()
+    source_catalog.ensure_edition(db, row[0], row[1])
+    return row[0]
 
 
 def reference(db, document):

@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import core_admin, core_judge, difficulty_admin, publications, rejudging, revisions
-from . import source_registry
+from . import source_catalog, source_registry
 from .operator_badges import change_actor
 from .revision_history import compare
 from .community_visibility import community_db, problem_contributors
@@ -169,6 +169,7 @@ def detail(problem_id: Pid, db: Db, actor: Content):
     document["attribution"] = source_registry.load(db, document)
     fallback = (document.get("contest_import") or {}).get("contest_title") if row["source_kind"] == "contest" else None
     return {"data": {**summary(row), "document": document, "original_label": ref["title"] if ref else fallback,
+                     "source_catalog": source_catalog.details(db, problem_id),
                      "source_reference": ref, "source_citation": source_registry.citation(ref),
                      "revision_detail": revision_metadata(revision)}}
 

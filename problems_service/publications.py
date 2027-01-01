@@ -26,7 +26,7 @@ from starlette.concurrency import run_in_threadpool
 from . import core_judge, revisions, sso, statistics, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
 from .attribution import META, contributors, initial_attribution, split_note
-from . import source_registry
+from . import source_browse, source_registry
 from . import algorithm_topics, catalog_algorithms, difficulty
 from .community_visibility import community_db, problem_contributors
 from .config import settings
@@ -475,6 +475,8 @@ def view(row, *, db=None, full=False, review=False, stats=None, progress=None, r
     value = _summary(row, fields, judging_enabled=can_judge(row, spec, languages),
                      review=review, stats=stats, progress=progress)
     if full:
+        if not review:
+            source_browse.attach_paths(db, [value])
         sources = info["sources"]
         value["contributors"] = contributors(info, reports)
         translations = _translations(document)
@@ -624,6 +626,18 @@ def topic_overview(db: Db, response: Response,
     return algorithm_topics.summary(db, solved)
 
 
+@router.get("/problem-sources")
+def source_overview(db: Db, response: Response,
+                    viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None):
+    response.headers["Cache-Control"] = "private, no-store"
+    db.execute("BEGIN")
+    solved = _solved(db, viewer, _attempted(db, viewer)) if viewer and viewer.handle else None
+    return source_browse.overview(db, solved)
+
+
+SourceFilters = Annotated[dict, Depends(source_browse.filters)]
+
+
 def _catalog_state(db, viewer, state):
     if viewer is None:
         raise HTTPException(401, detail="로그인이 필요합니다.")
@@ -651,15 +665,14 @@ CatalogState = Literal["", "solved", "attempted", "unsolved", "unsubmitted", "ma
 
 
 def catalog_scope(db, viewer, state, q, algorithm, algorithm_match, min_level, max_level,
-                  sort="number", topic="", *, exclude=""):
+                  sort="number", topic="", *, exclude="", sources=None):
     topic_tags = algorithm_topics.get(topic)["tags"] if topic else ()
     db.execute("BEGIN")
     where, arguments = catalog_algorithms.predicate(db, algorithm, algorithm_match, topic_tags, exclude)
-    # Leave the status index covering the unfiltered count.
-    if q.strip():
-        term = "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        where += " AND (p.title LIKE ? ESCAPE '\\' OR CAST(p.id AS TEXT)=?)"
-        arguments += (term, q.strip())
+    if q.strip() or sources:
+        clause, params = source_browse.predicate(db, q, sources)
+        where += clause
+        arguments += params
     if state:
         clause, params = _catalog_state(db, viewer, state)
         where += clause
@@ -688,11 +701,12 @@ def catalog(
     state: CatalogState = "",
     exclude_algorithm: Annotated[str, Query(max_length=800)] = "",
     sort: CatalogSort = "number", days: Annotated[int, Query(ge=1, le=365)] = 30,
-    min_level: Level = None, max_level: Level = None, topic: Topic = "",
+    min_level: Level = None, max_level: Level = None, topic: Topic = "", sources: SourceFilters = None,
     viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None,
 ):
     scope = catalog_scope(
-        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort, topic, exclude=exclude_algorithm)
+        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, sort, topic,
+        exclude=exclude_algorithm, sources=sources)
     result = catalog_page(db, scope, sort, days, limit, offset, viewer)
     if topic:
         result["topic_title"] = algorithm_topics.get(topic)["title"]
@@ -830,7 +844,9 @@ def summaries(db, rows, *, viewer=None):
     ids = [row["id"] for row in rows]
     counts = statistics.problem_statistics(db, ids)
     progress = submission_sharing.personal_progress(db, ids, viewer)
-    return difficulty.apply_assignments(page_views(db, rows, stats=counts, progress=progress))
+    items = difficulty.apply_assignments(page_views(db, rows, stats=counts, progress=progress))
+    source_browse.attach_paths(db, items)
+    return items
 
 
 def find_problem(db, problem_id, *, reviewed=False):
@@ -844,10 +860,10 @@ def find_problem(db, problem_id, *, reviewed=False):
 def random_problem(db: Db, algorithm: Annotated[str, Query(max_length=800)] = "",
                    algorithm_match: Literal["all", "any"] = "all",
                    q: Annotated[str, Query(max_length=120)] = "", state: CatalogState = "",
-                   min_level: Level = None, max_level: Level = None, topic: Topic = "",
+                   min_level: Level = None, max_level: Level = None, topic: Topic = "", sources: SourceFilters = None,
                    viewer: Annotated[ProblemsUser | None, Depends(optional_problems_user)] = None):
     where, params, tier_join, _ = catalog_scope(
-        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, topic=topic)
+        db, viewer, state, q, algorithm, algorithm_match, min_level, max_level, topic=topic, sources=sources)
     row = db.execute(
         "SELECT p.id FROM publications AS p" + tier_join +
         " WHERE p.status = 'approved'" + where + " ORDER BY RANDOM() LIMIT 1", params

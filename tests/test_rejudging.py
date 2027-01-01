@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 import pytest
 
-from problems_service import core_judge, rejudging, revisions, submissions
+from problems_service import admin_history, core_judge, rejudging, revisions, submissions
 from problems_service.config import settings
 from problems_service.db import connect, init_db, now
 from problems_service.main import app
@@ -41,6 +41,41 @@ def completed(problem,monkeypatch):
 def enqueue(expected=2,actor="manager"):
     with connect() as db:
         return rejudging.enqueue(db,1,expected_revision=expected,actor=actor,reason="테스트 보완 후 재채점")
+
+
+def test_admin_submission_history_preserves_each_verdict_change(completed, monkeypatch):
+    identifier, old, _, _ = completed
+
+    def history(view, **params):
+        body = admin_history.LogRequest(kind="execution", submission_filter=view, **params)
+        with connect() as db:
+            return admin_history.activity(body, db)["data"]
+
+    original, = history("all")["items"]
+    assert original["problem_title"] and original["problem_id"] == original["submission_number"] == 1
+    assert original["verdict"] == "wrong_answer" and original["actor"] == old["account_id"]
+    assert not history("rejudged")["items"]
+    enqueue()
+    assert history("active")["items"][0]["rejudge_status"] == "waiting"
+    monkeypatch.setattr(core_judge, "submit_snapshot", lambda op, snapshot, **kwargs: final(op))
+    assert rejudging.process_one() and submissions.process_one() and rejudging.process_one()
+    monkeypatch.setattr(core_judge, "enabled", lambda: True)
+    with connect() as db:
+        sub = db.execute("SELECT * FROM submissions WHERE id=?", (identifier,)).fetchone()
+        rejudging.enqueue_single(db, sub, operation=uuid4().hex, actor="manager", reason="확인")
+    assert rejudging.process_one()
+    assert history("active")["items"][0]["rejudge_scope"] == "single"
+    assert rejudging.process_one() is False
+    assert submissions.process_one() and rejudging.process_one()
+    changed, = history("changed", problem_id=1)["items"]
+    assert (changed["rejudge_scope"], changed["previous_status"], changed["verdict"]) == (
+        "bulk", "wrong_answer", "accepted")
+    assert not ({"receipt", "reason", "source_code", "execution_id"} & changed.keys())
+    assert history("all")["items"] == [{**original, "verdict": "accepted"}]
+    assert history("rejudged", limit=1)["more"]
+    assert not history("rejudged", limit=1, offset=1)["more"]
+    assert not history("active")["items"] and not history("issues")["items"]
+    assert not history("changed", problem_id=2)["items"]
 
 
 def test_rejudge_uses_new_core_ids_and_preserves_original_result_batches_and_owner(completed,monkeypatch):

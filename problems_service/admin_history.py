@@ -72,10 +72,55 @@ class LogRequest(BaseModel):
     kind: Literal["operation", "execution", "all"] = "all"
     offset: int = Field(default=0, ge=0, le=1000000)
     limit: int = Field(default=25, ge=1, le=100)
+    submission_filter: Literal["all", "rejudged", "active", "changed", "issues"] | None = None
+    problem_id: int | None = Field(default=None, ge=1, le=2147483647)
+
+
+def submission_history(body, db):
+    """One row per original submission or per individual rejudge execution."""
+    params = {"size": body.limit + 1, "start": body.offset, "problem": body.problem_id}
+    where = "WHERE s.problem_id=:problem" if body.problem_id is not None else ""
+    fields = """s.account_id actor, s.problem_id, p.title problem_title, s.language,
+                x.submission_number, 'execution' kind"""
+    joins = """JOIN publications p ON p.id=s.problem_id
+               LEFT JOIN submission_sharing x ON x.submission_id=s.id"""
+    if body.submission_filter == "all":
+        sql = f"""SELECT {fields}, 'submitted-'||s.id id, 'submitted' action,
+                         s.created_at occurred_at, s.status verdict
+                  FROM submissions s {joins} {where}
+                  ORDER BY s.created_at DESC,s.id DESC"""
+    else:
+        # A subsequent rejudge moves the prior result to an immutable receipt.
+        # Look it up by execution, so later runs cannot rewrite earlier transitions.
+        condition = {
+            "rejudged": "1",
+            "active": "rejudge_status IN ('waiting','running')",
+            "issues": "rejudge_status IN ('failed','skipped')",
+            "changed": "rejudge_status='completed' AND previous_status<>verdict",
+        }[body.submission_filter]
+        sql = f"""WITH events AS (
+                SELECT {fields}, 'rejudged-'||i.execution_id id, 'rejudged' action,
+                       r.created_at occurred_at, i.status rejudge_status, v.number target_revision,
+                       CASE WHEN single.request_id IS NULL THEN 'bulk' ELSE 'single' END rejudge_scope,
+                       json_extract(prev.receipt,'$.status') previous_status,
+                       CASE WHEN s.execution_id=i.execution_id THEN s.status
+                            ELSE json_extract(saved.receipt,'$.status') END verdict
+                FROM rejudge_items i JOIN rejudge_requests r ON r.id=i.request_id
+                JOIN submissions s ON s.id=i.submission_id {joins}
+                JOIN problem_revisions v ON v.id=i.target_revision_id
+                LEFT JOIN submission_rejudges single ON single.request_id=r.id
+                LEFT JOIN submission_attempts prev ON prev.submission_id=s.id AND prev.rejudge_request_id=r.id
+                LEFT JOIN submission_attempts saved ON saved.submission_id=s.id AND saved.execution_id=i.execution_id
+                {where})
+            SELECT * FROM events WHERE {condition} ORDER BY occurred_at DESC,submission_number DESC,id DESC"""
+    rows = db.execute(sql + " LIMIT :size OFFSET :start", params).fetchall()
+    return {"data": {"more": len(rows) > body.limit, "items": [dict(r) for r in rows[:body.limit]]}}
 
 
 @router.post("/activity")
 def activity(body: LogRequest, db: publications.Db):
+    if body.kind == "execution" and body.account is None and body.submission_filter is not None:
+        return submission_history(body, db)
     owner = str(body.account.account_id) if body.account else None
     queries = []
     if body.kind != "operation":

@@ -29,9 +29,6 @@ CREATE TABLE IF NOT EXISTS publications (
     UNIQUE(source_kind, source_id, source_revision, digest)
 );
 CREATE INDEX IF NOT EXISTS publications_status ON publications(status, id);
--- Cover approved source scans without reading the statement JSON per problem.
-CREATE INDEX IF NOT EXISTS publications_approved_attribution
-    ON publications(status, json_extract(document,'$.attribution_id')) WHERE status='approved';
 CREATE TABLE IF NOT EXISTS submissions (
     id TEXT PRIMARY KEY,
     problem_id INTEGER NOT NULL REFERENCES publications(id),

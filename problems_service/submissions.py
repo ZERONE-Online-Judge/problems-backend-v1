@@ -21,7 +21,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import difficulty, core_judge, judge_batches, judge_status, rejudging, revisions, submission_sharing, upstream
+from . import difficulty, core_judge, judge_batches, judge_status, rejudge_history, rejudging, revisions, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user
 from .db import connect, get_db, now
 from .publications import SOURCE_NAMES, ProblemId, can_judge, difficulty_fields, find_problem, programming_languages
@@ -389,6 +389,31 @@ def rejudge_submission(submission_id: str, body: RejudgeSubmission, db: Db, view
     )
     db.commit()
     return result
+
+
+@router.get("/public/rejudges")
+def public_rejudges(
+    response: Response, db: Db,
+    problem_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    limit: Annotated[int, Query(ge=1, le=30)] = 10,
+    offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+):
+    response.headers["Cache-Control"] = "no-store"
+    return rejudge_history.requests(db, problem_id, limit, offset)
+
+
+@router.get("/public/rejudges/{request_id}")
+def public_rejudge_results(
+    request_id: str, response: Response, db: Db, changed_only: bool = False,
+    limit: Annotated[int, Query(ge=1, le=50)] = 25,
+    offset: Annotated[int, Query(ge=0, le=2**31 - 1)] = 0,
+):
+    response.headers["Cache-Control"] = "no-store"
+    data = rejudge_history.results(db, request_id, changed_only, limit, offset)
+    for item in data["items"]:
+        item["author_handle"] = public_handle(item["author_handle"])
+        item["changed"] = bool(item["changed"])
+    return data
 
 
 @router.get("/public/submissions")

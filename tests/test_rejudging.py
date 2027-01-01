@@ -76,6 +76,52 @@ def test_admin_submission_history_preserves_each_verdict_change(completed, monke
     assert not history("rejudged", limit=1, offset=1)["more"]
     assert not history("active")["items"] and not history("issues")["items"]
     assert not history("changed", problem_id=2)["items"]
+    public = TestClient(app)
+    first = public.get("/api/public/rejudges").json()["items"]
+    assert len(first) == 2
+    bulk = next(row for row in first if row["rejudge_scope"] == "bulk")
+    assert bulk["changed"] == 1 and sum(r["changed"] for r in first) == 1
+    result, = public.get("/api/public/rejudges/" + bulk["request_id"]).json()["items"]
+    assert (result["previous_status"], result["verdict"]) == ("wrong_answer", "accepted")
+
+
+def test_public_rejudge_history_only_includes_public_submissions(completed, monkeypatch):
+    identifier, old, _, _ = completed
+    path = "/api/public/rejudges"
+    client = TestClient(app)
+    batch = enqueue()
+    detail = f"{path}/{batch}"
+    group, = client.get(path).json()["items"]
+    assert group["pending"] == group["total"] == 1
+    assert group["reason"] == "테스트 보완 후 재채점" and group["target_revision"] == 2
+    assert client.get(path + "?problem_id=2").json()["total"] == 0
+    assert client.get(path + "?limit=999").status_code == 422
+    assert client.get(detail + "?changed_only=true").json()["items"] == []
+    assert rejudging.process_one()
+    monkeypatch.setattr(core_judge, "submit_snapshot", lambda op, snapshot, **kwargs: final(op))
+    assert submissions.process_one() and rejudging.process_one()
+    assert client.get(path).json()["items"][0]["changed"] == 1
+    response = client.get(detail + "?changed_only=true")
+    assert response.headers["cache-control"] == "no-store"
+    item, = response.json()["items"]
+    assert (item["previous_status"], item["verdict"]) == ("wrong_answer", "accepted")
+    assert (item["previous_score"], item["score"]) == (0, 100)
+    assert (item["previous_revision"], item["submission_number"], item["author_handle"]) == (1, 1, "member")
+    assert not ({"account_id", "actor", "execution_id", "receipt", "message", "source_code"} & item.keys())
+    assert old["account_id"] not in response.text and identifier not in response.text
+    with connect() as db:
+        db.execute("UPDATE submissions SET status='wrong_answer', score=50")
+    assert client.get(detail + "?changed_only=true").json()["items"][0]["score"] == 50
+    with connect() as db:
+        db.execute("UPDATE submissions SET score=0")
+    assert client.get(detail + "?changed_only=true").json()["total"] == 0
+    with connect() as db:
+        db.execute("UPDATE submissions SET author_handle='ADMIN'")
+    assert client.get(path).json() == client.get(detail).json() == {"items": [], "total": 0}
+    with connect() as db:
+        db.execute("UPDATE submissions SET author_handle='member'")
+        db.execute("UPDATE publications SET status='rejected'")
+    assert client.get(path).json() == client.get(detail).json() == {"items": [], "total": 0}
 
 
 def test_rejudge_uses_new_core_ids_and_preserves_original_result_batches_and_owner(completed,monkeypatch):

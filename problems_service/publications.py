@@ -14,7 +14,7 @@ import time
 import zipfile
 from uuid import uuid4
 from .package_reader import open_package
-from os import replace
+from .archive_storage import archive_path, store_archive
 from pathlib import Path
 from sqlite3 import Connection
 from typing import Annotated, Literal
@@ -65,10 +65,6 @@ COUNT_METRICS = {"submissions": "submissions", "accepted": "accepted",
 class Decision(BaseModel):
     decision: Literal["approve", "reject"]
     note: str = Field(default="", max_length=2000)
-
-
-def archive_path(digest):
-    return settings.data_dir / "packages" / (digest + ".zip")
 
 
 def signed_editor(request: Request):
@@ -210,6 +206,7 @@ def prepare_request(path, digest, source_id, revision, author):
     spec_document.pop("attribution", None)  # Reserved for content managers.
     separate(spec_document)
     catalog_algorithms.attach_editor_tags(path, spec_document)
+    store_archive(path, digest)
     # Initial publications can spend minutes validating the package too. A
     # suspended account must not gain a new pending request from stale identity.
     author_access(author)
@@ -225,7 +222,6 @@ def prepare_request(path, digest, source_id, revision, author):
             return publish_response(previous)
         if published_editor_source(db, source_id):
             raise HTTPException(409, detail="검증 중 원본 문제가 공개되었습니다. 다시 수정 요청을 보내 주세요.")
-        replace(path, archive_path(digest))
         cursor = db.execute(
             """INSERT INTO publications
                (source_kind,source_id,source_revision,digest,author_id,author_name,title,document,judge_spec,requested_at)

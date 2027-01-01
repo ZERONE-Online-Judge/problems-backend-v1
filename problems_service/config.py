@@ -49,6 +49,7 @@ class Config(BaseSettings):
     release_sha: str = Field(default="development", pattern=r"^(?:development|[0-9a-f]{40})$")
     process_role: Literal["all", "api"] = "all"
     schema_signature: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    archive_uuid: str | None = Field(default=None, pattern=r"^[0-9a-f-]{36}$")
     data_dir: Path = Path("./problems-data")
     sso_api_url: AnyHttpUrl | None = None
     sso_client_secret: SecretStr | None = None

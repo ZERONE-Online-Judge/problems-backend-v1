@@ -1,6 +1,7 @@
 """Problems operations routed through the Core service master console."""
 
 import hmac
+import shutil
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
@@ -9,6 +10,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import admin_history, community_reports, judge_inspection, publications
+from .archive_storage import archive_directory
 from .auth import ProblemsUser
 from .config import settings
 
@@ -73,6 +75,20 @@ def activity(db, table, timestamp, start, days):
     return [{"date": date, "count": counts.get(date, 0)} for date in dates]
 
 
+def storage():
+    result = {}
+    for key, directory in (("data_disk", lambda: settings.data_dir), ("archive_disk", archive_directory)):
+        try:
+            path = directory()
+            if key == "archive_disk" and path.stat().st_dev == settings.data_dir.stat().st_dev:
+                continue
+            usage = shutil.disk_usage(path)
+            result[key] = {"total": usage.total, "used": usage.used, "free": usage.free}
+        except (OSError, RuntimeError):
+            continue
+    return result
+
+
 @router.get("/overview")
 def overview(db: publications.Db, days: Annotated[int, Query(ge=1, le=31)] = 14):
     now = datetime.now(timezone.utc)
@@ -115,7 +131,7 @@ def overview(db: publications.Db, days: Annotated[int, Query(ge=1, le=31)] = 14)
             )
         ],
     }
-    return {"data": {"service": "problems", "generated_at": now.isoformat(), "window_days": days,
+    return {"data": {"service": "problems", "storage": storage(), "generated_at": now.isoformat(), "window_days": days,
                      "summary": summary, "breakdowns": breakdowns, "series": series, "recent": recent}}
 
 

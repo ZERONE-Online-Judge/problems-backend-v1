@@ -298,6 +298,10 @@ class Controller:
                    "color": "green" if old.get("color") == "blue" else "blue",
                    "api_name": old["api_name"], "web_name": old["web_name"],
                    "worker_name": old.get("worker_name"), "api_image": old.get("api_image"), "web_image": old.get("web_image")}
+        if old.get("archive_uuid"):
+            release["archive_uuid"] = old["archive_uuid"]
+            require((directory / "api/problems_service/archive_storage.py").is_file(),
+                    "API revision predates dedicated archive storage")
         if api != old["api"] or state.get("bootstrapping"):
             release["api_name"] = "zoj-problems-api-" + nonce
             release["worker_name"] = "zoj-problems-worker-" + nonce
@@ -338,6 +342,18 @@ class Controller:
                 "--env", "PROBLEMS_PROCESS_ROLE=api", "--env", "PROBLEMS_SCHEMA_SIGNATURE=" + state["schema_signature"],
                 "--mount", "type=volume,src=" + state["data_volume"] + ",dst=/data",
                 "--mount", "type=bind,src=" + state["ca_source"] + ",dst=/etc/zoj-judge-tls/ca.crt,readonly"]
+        marker = self.directory / "archive-uuid"
+        expected = state["active"].get("archive_uuid")
+        if marker.exists() or expected:
+            archive_uuid = marker.read_text().strip()
+            require(str(uuid.UUID(archive_uuid)) == archive_uuid and expected in (None, archive_uuid),
+                    "Unexpected archive filesystem")
+            volume = self.docker.inspect("zoj-problems-archives")
+            require(volume.get("Driver") == "local" and (volume.get("Options") or {}).get("type") == "ext4",
+                    "Missing archive device volume")
+            release["archive_uuid"] = archive_uuid
+            args += ["--mount", "type=volume,src=zoj-problems-archives,dst=/data/packages,volume-nocopy",
+                     "--env", "PROBLEMS_ARCHIVE_UUID=" + archive_uuid]
         for key, flag in (("Memory", "--memory"), ("MemorySwap", "--memory-swap"),
                           ("MemoryReservation", "--memory-reservation"), ("CpuPeriod", "--cpu-period"),
                           ("CpuQuota", "--cpu-quota"), ("CpuShares", "--cpu-shares"), ("ShmSize", "--shm-size"),
@@ -496,6 +512,8 @@ class Controller:
         target = state.get("previous")
         require(target and target.get("worker_name"), "No qualified previous release is retained")
         old = state["active"]
+        require(target.get("archive_uuid") == old.get("archive_uuid"),
+                "Cannot roll back to a different archive filesystem")
         self.docker.healthy_api(target["api_name"], target["api"])
         self.probe_web(state, target)
         write_json(self.directory / "pending.json", {"old": old, "new": target, "phase": "rollback", "previous": state.get("previous")})

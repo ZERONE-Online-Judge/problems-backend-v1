@@ -3,7 +3,6 @@ from .temporary_workspaces import directory as temporary_directory
 
 import hashlib
 import json
-import os
 from pathlib import Path
 import tempfile
 from typing import Annotated, Any, Literal
@@ -191,13 +190,7 @@ def prepare_update(path, digest, source_id, source_revision, author, target, exp
     # Uploading and validation can take minutes. Do not retain an operator's
     # old grants or suspension state from before the upload.
     access = author_access(author)
-    destination = publications.archive_path(digest)
-    try:
-        os.link(path, destination)
-    except FileExistsError:
-        with destination.open("rb") as existing:
-            if hashlib.file_digest(existing, "sha256").hexdigest() != digest:
-                raise HTTPException(409, "저장된 패키지의 무결성을 확인해 주세요.")
+    publications.store_archive(path, digest)
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
         _published_target(db, target, author, access, source_id)

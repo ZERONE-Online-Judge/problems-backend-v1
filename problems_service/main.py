@@ -9,12 +9,14 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import inbox, editor_transfer, community, core_admin, discovery, groups, identity_routes, language_service, management, publication_updates, publications, rejudging, submissions, workbooks, workspace
 from .config import settings
+from .archive_storage import archive_directory
 from . import solved_ac, rankings
 from .background import background, verify_database
 
 
 @asynccontextmanager
 async def lifespan(app):
+    archive_directory()
     if settings.process_role == "api":
         # A staged HTTP process must not migrate, recover workspaces or claim jobs.
         await asyncio.to_thread(verify_database, settings.schema_signature)

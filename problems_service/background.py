@@ -7,6 +7,7 @@ import json
 import sqlite3
 
 from .config import settings
+from .archive_storage import archive_directory
 
 
 def database_signature(connection):
@@ -31,6 +32,7 @@ def verify_database(expected=None):
 
 @asynccontextmanager
 async def background():
+    archive_directory()
     from . import management, rejudging, solved_ac, solved_provider, solved_sync, submissions
     from .db import init_db
     from .workspace import init_workspace

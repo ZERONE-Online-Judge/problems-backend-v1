@@ -512,3 +512,24 @@ def test_retirement_refuses_pending_rollout(deployment):
     with pytest.raises(bg.DeploymentError, match='interrupted'):
         controller.park_retired()
     assert not docker.calls
+
+
+def test_dedicated_archive_mount_requires_device_and_pins_rollback(deployment):
+    controller, docker, state, monkeypatch = deployment
+    state.update(resources={}, schema_signature='test', data_volume='test', ca_source='/test.crt')
+    identifier = str(bg.uuid.uuid4())
+    (controller.directory / 'archive-uuid').write_text(identifier)
+    release = dict(state['active'])
+    with pytest.raises(bg.DeploymentError, match="archive"):
+        controller.api_args(state, release)
+    monkeypatch.setattr(docker, 'inspect', lambda n: {'Driver': 'local', 'Options': {'type': 'ext4'}})
+    args = controller.api_args(state, release)
+    assert 'type=volume,src=zoj-problems-archives,dst=/data/packages,volume-nocopy' in args
+    assert 'PROBLEMS_ARCHIVE_UUID=' + identifier in args
+    assert release["archive_uuid"] == identifier
+    state["active"] = release
+    state["previous"] = {"worker_name": "old"}
+    monkeypatch.setattr(controller, "state", lambda: state)
+    monkeypatch.setattr(controller, "attest_anchor", lambda _: None)
+    with pytest.raises(bg.DeploymentError, match="archive"):
+        controller.rollback()

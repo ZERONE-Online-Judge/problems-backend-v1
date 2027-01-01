@@ -517,24 +517,7 @@ def process_validation():
                 any(before.get(key)!=after.get(key) for key in ("time_limit_ms","memory_limit_mb","languages")),
                 "testcases_before":len(json.loads(revision["judge_spec"])["testcases"]),
                 "testcases_after":len(validated["judge"]["testcases"])}
-        destination = publications.archive_path(digest)
-        if not destination.exists():
-            temporary = None
-            try:
-                with tempfile.NamedTemporaryFile(dir=work,delete=False) as source:
-                    temporary = Path(source.name)
-                    with candidate.open("rb") as inbound:
-                        shutil.copyfileobj(inbound,source,1024**2)
-                try:
-                    os.link(temporary,destination)
-                except FileExistsError:
-                    pass
-            finally:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
-        with destination.open("rb") as source:
-            if hashlib.file_digest(source,"sha256").hexdigest() != digest:
-                raise ValueError("저장한 ZIP의 무결성을 확인할 수 없습니다.")
+        publications.store_archive(candidate, digest)
         with connect() as db:
             db.execute("UPDATE problem_change_proposals SET status='validated',digest=?,validated=?,error=NULL,lease_until=0,updated_at=? WHERE id=? AND lease_until=?",
                        (digest,json.dumps({"package":validated,"diff":diff}),now(),row["id"],lease))

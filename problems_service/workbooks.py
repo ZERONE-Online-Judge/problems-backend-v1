@@ -115,6 +115,14 @@ PUBLIC_VISIBILITY = """workbooks.visibility = 'public' AND (
         SELECT 1 FROM study_groups WHERE id = workbooks.group_id AND visibility = 'public'
     )
 )"""
+# Learning steps have a dedicated list. Keep their public detail and explicit favorites accessible.
+NOT_STEP = "NOT EXISTS (SELECT 1 FROM workbook_steps WHERE workbook_id = workbooks.id)"
+PUBLIC_LISTING = f"{PUBLIC_VISIBILITY} AND {NOT_STEP}"
+MINE_LISTING = f"""{NOT_STEP} AND author_account_id = ? AND (
+    group_id IS NULL OR EXISTS (
+        SELECT 1 FROM study_group_members WHERE group_id = workbooks.group_id AND account_id = ?
+    )
+)"""
 SELECTION = f"""
 SELECT workbooks.*,
     {PUBLIC_VISIBILITY} AS is_public,
@@ -160,7 +168,7 @@ def popular_public(db: Connection, period: tuple[str, str], limit: int) -> list[
             GROUP BY member.workbook_id
         )
         SELECT visible.*, COALESCE(workbook_activity.recent_submission_count, 0) AS recent_submission_count
-        FROM (""" + SELECTION + " WHERE " + PUBLIC_VISIBILITY + """) AS visible
+        FROM (""" + SELECTION + " WHERE " + PUBLIC_LISTING + """) AS visible
         LEFT JOIN workbook_activity ON workbook_activity.workbook_id = visible.id
         WHERE visible.favorite_count > 0 OR workbook_activity.recent_submission_count > 0
         ORDER BY visible.favorite_count DESC, recent_submission_count DESC, visible.updated_at DESC, visible.id DESC
@@ -346,25 +354,18 @@ def overview(db: Db):
     counts = db.execute(
         """
         SELECT (SELECT count(*) FROM publications WHERE status = 'approved') AS problem_count,
-               (SELECT count(*) FROM workbooks WHERE """ + PUBLIC_VISIBILITY + ") AS workbook_count"
+               (SELECT count(*) FROM workbooks WHERE """ + PUBLIC_LISTING + ") AS workbook_count"
     ).fetchone()
     return dict(counts)
-
-
-MINE_VISIBILITY = """author_account_id = ? AND (
-    group_id IS NULL OR EXISTS (
-        SELECT 1 FROM study_group_members WHERE group_id = workbooks.group_id AND account_id = ?
-    )
-)"""
 
 
 @router.get("/workbook-count")
 def workbook_count(db: Db, viewer: Viewer, response: Response):
     # Match the two list scopes, counting a public workbook by its owner once.
-    where = PUBLIC_VISIBILITY
+    where = PUBLIC_LISTING
     parameters = ()
     if viewer and viewer.handle:
-        where = f"({PUBLIC_VISIBILITY}) OR ({MINE_VISIBILITY})"
+        where = f"({PUBLIC_LISTING}) OR ({MINE_LISTING})"
         parameters = (viewer.account_id, viewer.account_id)
     response.headers["Cache-Control"] = "private, no-store"
     total = db.execute("SELECT count(*) FROM workbooks WHERE " + where, parameters).fetchone()[0]
@@ -388,7 +389,7 @@ def list_workbooks(
             raise HTTPException(401, detail="ZOJ에 로그인해 주세요.")
         member = require_problems_user(viewer)
         if scope == "mine":
-            where = " WHERE " + MINE_VISIBILITY
+            where = " WHERE " + MINE_LISTING
             parameters.extend((member.account_id, member.account_id))
         else:
             where = " WHERE " + PUBLIC_VISIBILITY + """ AND EXISTS (
@@ -396,7 +397,7 @@ def list_workbooks(
             )"""
             parameters.append(member.account_id)
     else:
-        where = " WHERE " + PUBLIC_VISIBILITY
+        where = " WHERE " + PUBLIC_LISTING
     if query := q.strip():
         term = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         where += " AND (title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')"

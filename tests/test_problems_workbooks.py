@@ -219,8 +219,18 @@ def test_learning_steps_are_ordered_public_and_personalized(client, monkeypatch)
     assert client.get(WORKBOOKS).json()["total"] == 0
     assert seed(records, owner, True)["new"] == 2
     assert seed(records, owner, True)["new"] == 0
-    assert client.get(WORKBOOKS).json()["total"] == 2
-    client.post(WORKBOOKS, headers=OTHER, json=payload(title="01단계 · 연습 2", visibility="public"))
+    assert client.get(WORKBOOKS).json() == {"items": [], "total": 0}
+    assert client.get(WORKBOOKS, headers=OWNER, params={"scope": "mine"}).json()["total"] == 0
+    assert client.get("/api/workbook-count", headers=OWNER).json()["total"] == 0
+    assert client.get("/api/overview").json()["workbook_count"] == 0
+    # A normal workbook with the very same title must still be listed.
+    regular = client.post(WORKBOOKS, headers=OTHER, json=payload(title="01단계 · 연습 2", visibility="public")).json()
+    for sort in ("recent", "popular"):
+        result = client.get(WORKBOOKS, params={"q": "연습", "sort": sort, "limit": 1}).json()
+        assert result["total"] == 1 and result["items"][0]["id"] == regular["id"]
+    assert client.get("/api/workbook-count").json()["total"] == 1
+    assert client.get("/api/workbook-count", headers=OWNER).json()["total"] == 1
+    assert client.get("/api/overview").json()["workbook_count"] == 1
     init_db()
     guest = client.get(steps)
     assert "no-store" in guest.headers["Cache-Control"]
@@ -230,6 +240,10 @@ def test_learning_steps_are_ordered_public_and_personalized(client, monkeypatch)
     first, last = (WORKBOOKS + "/" + x["id"] for x in (one, two))
     assert client.get(first).json()["next_step"] == two["id"]
     assert client.get(last).json()["previous_step"] == one["id"]
+    assert client.put(first + "/favorite", headers=OTHER).json()["is_favorite"]
+    favorites = client.get(WORKBOOKS, headers=OTHER, params={"scope": "favorites"}).json()
+    assert [item["id"] for item in favorites["items"]] == [one["id"]]
+    assert client.get("/api/discovery").json()["popular_workbooks"] == []
     with connect() as db:
         for i in range(2):
             db.execute("""INSERT INTO submissions(id,problem_id,account_id,language,source_code,status,created_at,updated_at)
@@ -263,6 +277,6 @@ def test_step_counts_full_scores_against_the_submitted_revision(client):
                           updated_at,score,problem_revision_id)
                           VALUES(?,?,'other-internal-account-id','cpp17','','wrong_answer','now','now',?,?)""",
                        (str(pid), pid, score, revision))
-    for path in ('/api/workbook-steps', WORKBOOKS):
-        assert client.get(path, headers=OTHER).json()['items'][0]['my_progress']['solved_count'] == 1
+    assert client.get('/api/workbook-steps', headers=OTHER).json()['items'][0]['my_progress']['solved_count'] == 1
+    assert client.get(WORKBOOKS, headers=OTHER).json()["items"] == []
     assert client.get(WORKBOOKS + '/' + book['id'], headers=OTHER).json()['my_progress']['problem_ids_solved'] == ['1']

@@ -30,7 +30,7 @@ def seed(records, owner, apply=False):
                 row = db.execute("SELECT * FROM publications WHERE id=? AND status='approved'",
                                  (problem["id"],)).fetchone()
                 if (not row or row["title"] != problem["title"]
-                        or (row["revision_number"] or 1) != problem["revision"] or not view(row)["judging_enabled"]):
+                        or (row["revision_number"] or 1) != problem["revision"] or not view(row, db=db)["judging_enabled"]):
                     raise ValueError(f"Changed or unavailable problem {problem['id']}")
             row = db.execute("""SELECT w.*, st.chapter FROM workbook_steps st
                                 JOIN workbooks w ON w.id=st.workbook_id WHERE st.step=?""", (step,)).fetchone()

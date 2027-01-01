@@ -25,8 +25,8 @@ from starlette.concurrency import run_in_threadpool
 
 from . import core_judge, revisions, sso, statistics, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
-from .attribution import META, contributors, separate, split_note
-from .catalog_sources import source_label
+from .attribution import META, contributors, initial_attribution, split_note
+from . import source_registry
 from . import algorithm_topics, catalog_algorithms, difficulty
 from .community_visibility import community_db, problem_contributors
 from .config import settings
@@ -163,7 +163,7 @@ def author_requests(source_problem_id: SourceId, auth=Depends(signed_editor)):
             """SELECT * FROM publications WHERE source_kind='editor' AND source_id=? AND author_id=?
                ORDER BY id DESC LIMIT 100""", (source_problem_id, author["account_id"]),
         ).fetchall()
-    return {"data": {"requests": [publish_response(row) for row in rows]}}
+    return {"data": {"requests": [publish_response(row) for row in rows], "author_handle": author["handle"]}}
 
 
 def published_editor_source(db, source_id, *, exclude=-1):
@@ -177,7 +177,8 @@ def published_editor_source(db, source_id, *, exclude=-1):
     ).fetchone() is not None
 
 
-def prepare_request(path, digest, source_id, revision, author):
+def prepare_request(path, digest, source_id, revision, author, contest_title=None, contest_id=None, source_url=None,
+                    credit_author=None):
     from .publication_updates import author_access
     author_access(author)
     with connect() as db:
@@ -204,8 +205,9 @@ def prepare_request(path, digest, source_id, revision, author):
     from .catalog_migration import normalize_spec
     spec = normalize_spec(spec)
     spec_document = spec["document"]
-    spec_document.pop("attribution", None)  # Reserved for content managers.
-    separate(spec_document)
+    info = initial_attribution(spec_document, author["handle"], contest_title, credit_author=credit_author)
+    if ((contest_id or source_url) and not contest_title) or (contest_id and source_url):
+        raise HTTPException(422, "대회 출처를 확인해 주세요.")
     catalog_algorithms.attach_editor_tags(path, spec_document)
     store_archive(path, digest)
     # Initial publications can spend minutes validating the package too. A
@@ -223,6 +225,9 @@ def prepare_request(path, digest, source_id, revision, author):
             return publish_response(previous)
         if published_editor_source(db, source_id):
             raise HTTPException(409, detail="검증 중 원본 문제가 공개되었습니다. 다시 수정 요청을 보내 주세요.")
+        ref = source_registry.register(db, contest_title, contest_id=contest_id, url=source_url) if contest_title else None
+        source_registry.save(db, spec_document, info, ref, identities={
+            author["handle"].casefold(): (author["account_id"], author["handle"])})
         cursor = db.execute(
             """INSERT INTO publications
                (source_kind,source_id,source_revision,digest,author_id,author_name,title,document,judge_spec,requested_at)
@@ -239,6 +244,10 @@ def prepare_request(path, digest, source_id, revision, author):
 async def request_publication(
     request: Request, source_problem_id: SourceId,
     source_revision: Annotated[int, Query(ge=0, le=2**31 - 1)], auth=Depends(signed_editor),
+    contest_title: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+    contest_id: Annotated[str | None, Query(pattern=r"^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$")] = None,
+    source_url: Annotated[str | None, Query(min_length=1, max_length=1000)] = None,
+    credit_author: bool | None = None,
 ):
     email, expected = auth
     if request.headers.get("content-type", "").split(";")[0] != "application/zip":
@@ -261,7 +270,8 @@ async def request_publication(
             if not hmac.compare_digest(digest.hexdigest(), expected):
                 raise HTTPException(401, detail="ZIP이 서명한 내용과 일치하지 않습니다.")
             result = await run_in_threadpool(
-                prepare_request, path, expected, source_problem_id, source_revision, author,
+                prepare_request, path, expected, source_problem_id, source_revision, author, contest_title, contest_id,
+                source_url, credit_author,
             )
             return {"data": result}
     finally:
@@ -375,7 +385,7 @@ class SummaryFields:
     label_override: str | None = None
 
 
-def _summary_fields(document, spec) -> SummaryFields:
+def _summary_fields(document, spec, label=None) -> SummaryFields:
     """Only revision-owned metadata. Never retain statements, tests, scores or user data."""
     languages = programming_languages(document)
     default_language = document.get("default_language")
@@ -403,13 +413,13 @@ def _summary_fields(document, spec) -> SummaryFields:
         "max_score": submission_sharing.maximum_score(spec),
         "languages": languages, "statement_languages": statement_languages,
     }, contest_title if isinstance(contest_title, str) else None, _has_judge_inputs(spec),
-        document.get("attribution", {}).get("label"))
+        label if document.get("attribution_id") else document.get("attribution", {}).get("label", label))
 
 
 def card_label(row, fields):
     if fields.label_override is not None:
         return fields.label_override or None
-    return source_label(row, {"contest_import": {"contest_title": fields.contest_title}})
+    return fields.contest_title if row["source_kind"] == "contest" else None
 
 
 def _summary(row, fields, *, judging_enabled, review=False, stats=None, progress=None):
@@ -440,7 +450,10 @@ def _summary(row, fields, *, judging_enabled, review=False, stats=None, progress
     return value
 
 
-def view(row, *, full=False, review=False, stats=None, progress=None, reports=()):
+def view(row, *, db=None, full=False, review=False, stats=None, progress=None, reports=()):
+    if db is None:
+        with connect() as connection:
+            return view(row, db=connection, full=full, review=review, stats=stats, progress=progress, reports=reports)
     document = json.loads(row["document"])
     spec = json.loads(row["judge_spec"])
     media = document.get("assets", {})
@@ -448,19 +461,21 @@ def view(row, *, full=False, review=False, stats=None, progress=None, reports=()
     def rewrite(text):
         return ASSET.sub(lambda m: asset_url(row, m[1], review) if m[1] in media else m[0], text)
 
-    fields = _summary_fields(document, spec)
+    info = source_registry.load(db, document)
+    ref = source_registry.reference(db, document)
+    label = info["label"] if info["label"] is not None else (ref and ref["title"])
+    fields = _summary_fields(document, spec, label)
     languages = fields.public["languages"]
     value = _summary(row, fields, judging_enabled=can_judge(row, spec, languages),
                      review=review, stats=stats, progress=progress)
     if full:
-        info = separate(document)
         sources = info["sources"]
         value["contributors"] = contributors(info, reports)
         translations = _translations(document)
         value["algorithms"] = catalog_algorithms.for_problem(row, document)
         value["default_language"] = document.get("default_language")
         value.update(parse_statement(document.get("statement") or "", rewrite,
-                                     source=sources.get(value["default_language"] or "ko")))
+                                     source=source_registry.default_source(info, document, ref)))
         value["statement_translations"] = {}
         for language, item in translations.items():
             translated = parse_statement(item.get("statement") or "", rewrite, source=sources.get(language))
@@ -776,11 +791,14 @@ def summary_fields_for(db, rows):
                 missing[pid] = key
     if missing:
         # Stream large rows individually, without keeping the full page in memory.
-        for row in db.execute("SELECT id,document,judge_spec FROM publications WHERE id IN "
-                              "(SELECT value FROM json_each(?))", (json.dumps(list(missing)),)):
+        for row in db.execute("""SELECT p.id,document,judge_spec,coalesce(a.label,s.title) AS label
+                              FROM publications p
+                              LEFT JOIN problem_attributions a ON a.id=json_extract(p.document,'$.attribution_id')
+                              LEFT JOIN problem_sources s ON s.id=a.source_id
+                              WHERE p.id IN (SELECT value FROM json_each(?))""", (json.dumps(list(missing)),)):
             pid = row["id"]
             spec = json.loads(row["judge_spec"])
-            result[pid] = _summary_fields(json.loads(row["document"]), spec)
+            result[pid] = _summary_fields(json.loads(row["document"]), spec, row["label"])
         with _field_lock:
             for pid, key in missing.items():
                 if key[2] is not None:
@@ -843,7 +861,7 @@ def detail(problem_id: ProblemId, db: Annotated[Connection, Depends(community_db
     db.execute("BEGIN")
     row = find_problem(db, problem_id)
     counts = statistics.problem_statistics(db, [problem_id])
-    problem = view(row, full=True, stats=counts.get(problem_id), reports=problem_contributors(db, problem_id),
+    problem = view(row, db=db, full=True, stats=counts.get(problem_id), reports=problem_contributors(db, problem_id),
                    progress=submission_sharing.personal_progress(db, [problem_id], viewer).get(problem_id))
     problem["can_edit_source"] = bool(viewer and owns_source(row, viewer.account_id))
     difficulty.add_detail(db, row, problem, viewer)
@@ -958,12 +976,12 @@ def reviews(
     rows = db.execute(
         "SELECT * FROM publications WHERE status=? ORDER BY id DESC LIMIT ? OFFSET ?", (status, limit, offset),
     ).fetchall()
-    return {"items": [view(row, full=True, review=True) for row in rows]}
+    return {"items": [view(row, db=db, full=True, review=True) for row in rows]}
 
 
 @router.get("/reviews/{problem_id}")
 def review_detail(problem_id: ProblemId, db: Db, reviewer: Reviewer):
-    return view(find_problem(db, problem_id, reviewed=True), full=True, review=True)
+    return view(find_problem(db, problem_id, reviewed=True), db=db, full=True, review=True)
 
 
 @router.post("/reviews/{problem_id}")
@@ -985,4 +1003,4 @@ def review_decision(problem_id: ProblemId, body: Decision, db: Db, reviewer: Rev
         raise HTTPException(409, detail="이미 검토를 마쳤거나 존재하지 않는 공개 요청입니다.")
     revisions.ensure_current_revision(db, problem_id)
     db.commit()
-    return view(find_problem(db, problem_id, reviewed=True), full=True, review=True)
+    return view(find_problem(db, problem_id, reviewed=True), db=db, full=True, review=True)

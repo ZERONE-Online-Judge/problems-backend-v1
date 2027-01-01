@@ -1,4 +1,4 @@
-"""Public attribution kept separate from immutable judge packages."""
+"""Read legacy source labels for the one-time Problems registry migration."""
 
 import json
 import logging

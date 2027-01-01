@@ -45,3 +45,6 @@ def test_notes_keep_explanations_links_and_literal_mentions():
         assert split_note(note) == (note, "")
     assert contributors({"credits": [{"kind": "data", "name": "@foo"}]},
                         [{"kind": "data", "handle": "Foo"}]) == [{"kind": "data", "handle": "foo"}]
+    assert contributors({"credits": [{"kind": "author", "name": "@foo"}, {"kind": "author", "name": "@FOO"}]},
+                        [{"kind": "data", "handle": "Foo"}, {"kind": "data", "handle": "foo"}]) == [
+                            {"kind": "author", "handle": "foo"}, {"kind": "data", "handle": "Foo"}]

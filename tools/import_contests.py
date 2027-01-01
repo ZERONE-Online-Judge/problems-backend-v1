@@ -19,7 +19,7 @@ import zipfile
 from fastapi import HTTPException
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError, model_validator
 
-from problems_service import attribution, core_judge, publications, sso, workbooks
+from problems_service import attribution, core_judge, publications, source_registry, sso, workbooks
 from problems_service.auth import ProblemsUser
 from problems_service.config import settings
 from problems_service.db import connect, now
@@ -306,7 +306,8 @@ def inspect_existing(db, plan):
             def stable_document(value):
                 value = deepcopy(value)
                 # Compare the same projection for imports predating the source field.
-                attribution.separate(value)
+                value["attribution"] = source_registry.load(db, value)
+                value.pop("attribution_id", None)
                 for item in value.get("contest_import", {}).get("sources", []):
                     item.pop("package_sha256", None)
                 return value
@@ -402,10 +403,12 @@ def apply_import(plan, expected_plan):
             if group["existing_id"]:
                 continue
             source, contest = group["source"], group["contest"]
+            document = deepcopy(group["document"])
+            source_registry.migrate_one(db, {"source_kind": "contest"}, document, contest.title)
             result = db.execute("""INSERT INTO publications(source_kind,source_id,source_revision,digest,
                 author_id,author_name,title,document,judge_spec,requested_at) VALUES ('contest',?,?,?,?,?,?,?,?,?)""",
                 (source_identity(contest, source), source.source_revision, group["sha256"], reviewer.account_id,
-                 contest.title, group["spec"]["document"]["title"], encoded(group["document"]), encoded(group["spec"]["judge"]), now()))
+                 contest.title, group["spec"]["document"]["title"], encoded(document), encoded(group["spec"]["judge"]), now()))
             problem_id = result.lastrowid
             publications.review_decision(problem_id, publications.Decision(decision="approve",
                 note="사용자가 승인한 대회 문제 이전 · " + contest.title + " · 계획 " + plan["plan_sha256"]), AtomicReview(db), reviewer)

@@ -1,6 +1,6 @@
 """Permission-scoped comparisons of immutable public revisions and review candidates."""
 import json
-from . import publications
+from . import attribution, publications, source_registry
 
 
 def preview(value):
@@ -14,7 +14,7 @@ def excerpt(text, offset):
     return ("…" if start else "") + text[start:start + 260] + ("…" if start + 260 < len(text) else "")
 
 
-def compare(base, candidate, permissions, *, review=False):
+def compare(base, candidate, permissions, *, review=False, db=None):
     before, after = (json.loads(row["document"]) for row in (base, candidate))
     changes = []
 
@@ -26,6 +26,12 @@ def compare(base, candidate, permissions, *, review=False):
         changes.append({"field": field, "before": excerpt(a, first), "after": excerpt(b, first)})
 
     if "problems.content.view" in permissions:
+        # An old notice moving out of the note is not a change of source.
+        for document in (before, after):
+            if db is not None and document.get("attribution_id"):
+                document["attribution"] = source_registry.load(db, document)
+            else:
+                attribution.separate(document)
         for field, key in [("기본 언어", "default_language"), ("알고리즘 분류", "algorithm_ids"),
                            ("지문 이미지", "assets")]:
             add(field, before.get(key), after.get(key))

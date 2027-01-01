@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path as ApiPath, Query, R
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import catalog_algorithms, core_admin, core_judge, publications, revisions, sso
+from . import attribution, catalog_algorithms, core_admin, core_judge, publications, revisions, source_registry, sso
 from .auth import ProblemsUser, require_problems_user
 from .db import connect, get_db, now
 from .operator_badges import change_actor
@@ -67,7 +67,7 @@ CREATE INDEX IF NOT EXISTS problem_decisions_request ON problem_update_decisions
 
 
 def init_updates(db):
-    db.executescript(SCHEMA)
+    db.executescript(SCHEMA + source_registry.SCHEMA)
 
 
 def author_access(author):
@@ -183,7 +183,9 @@ def prepare_update(path, digest, source_id, source_revision, author, target, exp
         from .catalog_migration import normalize_spec
         validated = normalize_spec(validated)
     catalog_algorithms.attach_editor_tags(path, validated["document"])
-    previous_tags = json.loads(current["document"]).get("algorithm_ids")
+    base_document = json.loads(current["document"])
+    attribution.preserve(validated["document"], base_document)
+    previous_tags = base_document.get("algorithm_ids")
     if isinstance(previous_tags, list):
         validated["document"].setdefault("algorithm_ids", previous_tags)
     # Uploading and validation can take minutes. Do not retain an operator's
@@ -334,17 +336,23 @@ def detail(db, row, *, permissions=None):
     required = (["problems.content.update"] if diff["content_changed"] else []) + (
         ["problems.judge.update"] if diff["judge_changed"] else [])
     media = document.get("assets", {})
+    # Requests from before migration can still be awaiting review.
+    attribution.preserve(document, json.loads(base["document"]))
+    info = source_registry.load(db, document)
+    source = source_registry.default_source(info, document, source_registry.reference(db, document))
     def rewrite(text):
         return publications.ASSET.sub(lambda match: f"/api/admin/problems/revision-requests/{row['id']}/assets/{match[1]}"
                                       if match[1] in media else match[0], text)
     preview = {
         "algorithms": catalog_algorithms.for_problem(problem, document),
         "id": str(problem["id"]), "title": document["title"],
-        **publications.parse_statement(document.get("statement", ""), rewrite),
+        "contributors": attribution.contributors(info, []),
+        **publications.parse_statement(document.get("statement", ""), rewrite, source=source),
         "time_limit_ms": document["time_limit_ms"], "memory_limit_mb": document["memory_limit_mb"],
         "default_language": document.get("default_language", "ko"),
         "statement_translations": {
-            code: {"title": item.get("title", ""), **publications.parse_statement(item.get("statement", ""), rewrite)}
+            code: {"title": item.get("title", ""), **publications.parse_statement(
+                item.get("statement", ""), rewrite, source=info["sources"].get(code, source))}
             for code, item in document.get("translations", {}).items()
         },
     }

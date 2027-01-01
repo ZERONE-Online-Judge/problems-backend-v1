@@ -10,7 +10,7 @@ import re
 
 from fastapi import HTTPException
 
-from . import attribution
+from . import attribution, source_registry
 from .db import now
 
 
@@ -49,10 +49,16 @@ def current_editor_document(publication, revision):
     """Include backfilled Editor tags without changing the immutable judging revision."""
     current = dict(revision)
     if current["document"] != publication["document"]:
-        tags = json.loads(publication["document"]).get("algorithm_ids")
+        active = json.loads(publication["document"])
+        tags = active.get("algorithm_ids")
         doc = json.loads(current["document"])
+        if "attribution_id" in active and "attribution_id" not in doc:
+            # The one-time projection is present only on the live publication.
+            # Historical revisions remain byte-for-byte immutable.
+            attribution.preserve(doc, active)
         if isinstance(tags, list) and "algorithm_ids" not in doc:
             doc["algorithm_ids"] = tags
+        if "attribution_id" in doc or isinstance(tags, list):
             current["document"] = canonical(doc)
             current["document_digest"] = document_digest(doc)
     return current
@@ -148,14 +154,18 @@ def update_statement(db, problem_id, *, expected_revision, changes, actor, reaso
                        for language, item in translations.items())):
             raise HTTPException(422, "번역 지문을 확인해 주세요.")
     # Save the old sources before replacing any language with its clean editor text.
-    info = attribution.separate(document)
+    identities = {}
+    info = source_registry.load(db, document, identities=identities)
     if "attribution" in changes:
-        changes = {**changes, "attribution": attribution.validate(changes["attribution"])}
+        changes = dict(changes)
+        info = attribution.validate(changes.pop("attribution"))
+        ref = source_registry.reference(db, document)
+        source_registry.save(db, document, info, ref and ref["id"], identities=identities)
     elif not info["sources"] and not info["credits"] and info["label"] is None:
-        document.pop("attribution")
+        document.pop("attribution", None)
     document.update(changes)
     texts = [document.get("statement", ""), *(item.get("statement", "") for item in document.get("translations", {}).values())]
-    texts.extend(document.get("attribution", {}).get("sources", {}).values())
+    texts.extend(info["sources"].values())
     if any(asset not in document.get("assets", {}) for text in texts for asset in ASSET.findall(text)):
         raise HTTPException(422, "등록되지 않은 지문 이미지입니다. 새 이미지는 Editor 패키지로 변경해 주세요.")
     title = changes.get("title", current["title"]).strip()
@@ -179,11 +189,7 @@ def replace_validated_package(db, problem_id, *, expected_revision, validated, d
     publication, current = _prepare_change(db, problem_id, expected_revision, actor, reason)
     document = dict(validated["document"])
     previous = json.loads(current["document"])
-    # Core packages do not carry the publication's original contest or credits.
-    for key in ("attribution", "contest_import"):
-        document.pop(key, None)
-        if key in previous:
-            document[key] = previous[key]
+    attribution.preserve(document, previous)
     old_tags = previous.get("algorithm_ids")
     if old_tags and (preserve_statement or not document.get("algorithm_ids")):
         document["algorithm_ids"] = old_tags

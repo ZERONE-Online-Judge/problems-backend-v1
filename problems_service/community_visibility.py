@@ -5,6 +5,7 @@ from typing import Annotated
 
 from fastapi import Depends
 
+from . import sso
 from .config import settings
 from .db import get_db
 
@@ -19,12 +20,20 @@ def problem_contributors(db: Connection, problem_id: int, *, include_posts=False
     # Derive credit from visible questions so hiding or removing a post also
     # removes its attribution. Never expose account identifiers.
     extra = ", post_id" if include_posts else ""
-    return [dict(row) for row in db.execute(f"""
-        SELECT DISTINCT question_credit AS kind, author_handle AS handle{extra}
+    rows = [dict(row) for row in db.execute(f"""
+        SELECT DISTINCT question_credit AS kind, author_handle AS handle, author_account_id{extra}
         FROM community_posts WHERE problem_id=? AND question_credit IS NOT NULL
           AND post_id NOT IN (SELECT post_id FROM board.hidden_posts)
         ORDER BY kind, handle
     """, (problem_id,))]
+    ids = sorted({row["author_account_id"] for row in rows})
+    profiles = {}
+    for i in range(0, len(ids), 100):
+        profiles.update(sso.public_profiles(ids[i:i+100]))
+    for row in rows:
+        profile = profiles.get(row.pop("author_account_id")) or {}
+        row["handle"] = profile.get("handle") or row["handle"]
+    return rows
 
 
 # Filter before sorting and paginating. A deleted root is only an anchor for its

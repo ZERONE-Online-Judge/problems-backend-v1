@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 import pytest
 
-from problems_service import core_admin, core_judge, publication_updates as updates, publications, revisions, sso
+from problems_service import core_admin, core_judge, publication_updates as updates, publications, revisions, source_registry, sso
 from problems_service.config import settings
 from problems_service.db import connect, init_db, now
 from problems_service.main import app
@@ -25,7 +25,13 @@ def fixture(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, 'data_dir', tmp_path / 'data')
     monkeypatch.setattr(sso, 'enabled', lambda: True)
     access = {'permissions': []}
-    monkeypatch.setattr(sso, 'call', lambda action, body: {'account_id': body['account_id'], **access})
+    def account(action, body):
+        if action == "public-profiles":
+            return {"profiles": {}}
+        if action == "public-profiles/by-handle":
+            return {"handle": body["handle"], "account_id": "id-" + body["handle"]}
+        return {'account_id': body['account_id'], **access}
+    monkeypatch.setattr(sso, 'call', account)
     init_db()
     def package(label, statement=None, output=b'3\n'):
         document = dict(title=label, statement=statement or label, default_language='ko', translations={},
@@ -331,6 +337,75 @@ def test_initial_publication_rechecks_suspension_after_package_validation(fixtur
         assert db.execute('SELECT count(*) FROM publications').fetchone()[0] == 1
 
 
+@pytest.mark.parametrize("contest,credit", [(None, None), (None, True), ("2026 HEPC", None),
+                                            ("2026 HEPC", False), ("2026 HEPC", True)])
+def test_original_source_and_author_survive_retries_and_repeated_edits(fixture, monkeypatch, contest, credit):
+    package, _, _ = fixture
+    manager = SimpleNamespace(account_id="operator", permissions=ALL)
+    client = TestClient(app)
+    project = "b" * 32
+    monkeypatch.setattr(core_judge, "enabled", lambda: True)
+    path, digest, validated = package("First")
+    validated["document"]["attribution"] = {"credits": [{"kind": "author", "name": "@impostor"}]}
+    monkeypatch.setattr(core_judge, "validate_package", lambda stream: copy.deepcopy(validated))
+    original = publications.prepare_request(path, digest, project, 1, OWNER, contest, credit_author=credit)
+    assert publications.prepare_request(path, digest, project, 1, OWNER, contest) == original
+    target = int(original["id"])
+    credits = [] if contest and not credit else [{"kind": "author", "handle": "creator"}]
+    with connect() as db:
+        initial = publications.review_detail(target, db, manager)
+        assert initial["contributors"] == credits and initial["source"] == (contest or "")
+        publications.review_decision(target, publications.Decision(decision="approve"), db, manager)
+    for revision in (1, 2):
+        path, digest, validated = package(f"Changed {revision}", '<!--ZOJ_META:{"note":"hello\\n출처 · Other"}-->body')
+        validated["document"]["attribution"] = {"credits": [{"kind": "author", "name": "@impostor"}]}
+        editor = dict(account_id="collaborator", handle="different")
+        args = (path, digest, project, revision + 1, editor, target, revision)
+        pending = updates.prepare_update(*args)
+        assert updates.prepare_update(*args)["id"] == pending["id"]
+        with connect() as db:
+            preview = updates.detail(db, updates._find(db, pending["id"]))["problem"]
+            assert preview["contributors"] == credits and preview["source"] == (contest or "")
+            updates.decide(db, pending["id"], updates.Decision(decision="approve", expected_revision=revision), manager)
+        published = client.get(f"/api/problems/{target}").json()
+        assert published["title"] == f"Changed {revision}"
+        assert published["source_label"] == contest and published["source"] == (contest or "")
+        assert published["contributors"] == credits and published["note"] == "hello"
+    with connect() as db:
+        assert db.execute("SELECT count(*) FROM problem_update_requests").fetchone()[0] == 2
+        assert db.execute("SELECT count(*) FROM publications WHERE source_id=?", (project,)).fetchone()[0] == 1
+
+
+def test_old_notices_and_manager_credits_survive_package_updates(fixture):
+    _, prepare, _ = fixture
+    manager = SimpleNamespace(account_id="operator", permissions=ALL)
+    def statement(text):
+        return "<!--ZOJ_META:" + json.dumps({"note": "출처 · " + text}) + "-->body"
+    with connect() as db:
+        revisions.update_statement(db, 1, actor="manager", reason="legacy", expected_revision=1, changes={
+            "statement": statement("Old source · 한국어 번역 및 편집 ZOJ"),
+            "translations": {"en": {"title": "EN", "statement": statement("Old link · Formatting by ZOJ")}},
+        })
+    pending = prepare(expected=2)
+    with connect() as db:
+        updates.decide(db, pending["id"], updates.Decision(decision="approve", expected_revision=2), manager)
+        saved = json.loads(revisions.ensure_current_revision(db, 1)["document"])["attribution"]
+        assert saved["sources"] == {"ko": "Old source", "en": "Old link"}
+        assert saved["credits"] == [{"kind": "ko_translation_edit", "name": "ZOJ"}]
+    stale = prepare("Other", expected=3)
+    saved["credits"].extend([{"kind": "reviewer", "name": "@writer"}, {"kind": "translator", "name": "@writer"}])
+    with connect() as db:
+        revisions.update_statement(db, 1, actor="manager", reason="credit", expected_revision=3,
+                                   changes={"attribution": saved})
+    with connect() as db, pytest.raises(HTTPException) as conflict:
+        updates.decide(db, stale["id"], updates.Decision(decision="approve", expected_revision=3), manager)
+    assert conflict.value.status_code == 409
+    fresh = prepare("Other", expected=4)
+    with connect() as db:
+        updates.decide(db, fresh["id"], updates.Decision(decision="approve", expected_revision=4), manager)
+        assert source_registry.load(db, json.loads(revisions.ensure_current_revision(db, 1)["document"])) == saved
+
+
 def test_author_algorithm_selection_follows_approval_not_upload(fixture, monkeypatch, tmp_path):
     package, _, _ = fixture
     client = TestClient(app)
@@ -373,6 +448,7 @@ def test_author_algorithm_selection_follows_approval_not_upload(fixture, monkeyp
     assert count("dp") == count("math") == 0
     assert count("dsu,segment_tree") == 1
     assert [t["id"] for t in client.get(f"/api/problems/{target}").json()["algorithms"]] == ["dsu", "segment_tree"]
+    assert client.get(f"/api/problems/{target}").json()["contributors"] == [{"kind": "author", "handle": "creator"}]
 
 
 def test_unregistered_author_has_empty_update_history_but_cannot_submit(fixture, monkeypatch):

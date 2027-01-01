@@ -153,7 +153,7 @@ def reviews(
 
 @router.get("/reviews/{problem_id}")
 def review_detail(problem_id: publications.ProblemId, db: publications.Db):
-    return {"data": publications.view(publications.find_problem(db, problem_id, reviewed=True), full=True, review=True)}
+    return {"data": publications.view(publications.find_problem(db, problem_id, reviewed=True), db=db, full=True, review=True)}
 
 
 @router.post("/reviews/{problem_id}")

@@ -1,8 +1,7 @@
 """Build public source labels from an intake inventory and an Editor release manifest.
 
-Run locally with inventory.jsonl and tasks.jsonl. Install the output as
-catalog-sources.json in the Problems data directory by atomic rename. The keys
-are Editor project IDs, not titles, author handles or public problem numbers.
+This is a legacy input for tools.migrate_sources. Keys are Editor project IDs.
+The live API reads the registry in Problems and never loads this file.
 """
 
 import argparse

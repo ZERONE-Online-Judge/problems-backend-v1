@@ -108,13 +108,46 @@ def separate(document):
     return info
 
 
+def initial_attribution(document, handle, contest_title, *, credit_author=None):
+    """A package cannot choose its contributor or refer to another stored attribution."""
+    for key in ("attribution", "attribution_id", "contest_import"):
+        document.pop(key, None)
+    info = separate(document)
+    if credit_author is False and not contest_title:
+        raise HTTPException(422, "직접 제작한 문제가 아니면 대회 출처를 선택해 주세요.")
+    if credit_author or (credit_author is None and not contest_title and not info["sources"]):
+        info["credits"].append({"kind": "author", "name": "@" + handle})
+    return validate(info)
+
+
+def preserve(document, previous):
+    """Restore publication-owned fields, including sources still embedded in old notes."""
+    document.pop("attribution", None)
+    document.pop("contest_import", None)
+    separate(document)
+    document.pop("attribution")
+    document.pop("attribution_id", None)
+    if previous.get("attribution_id"):
+        document["attribution_id"] = previous["attribution_id"]
+    else:
+        explicit = "attribution" in previous
+        info = separate(previous)
+        if explicit or info["sources"] or info["credits"]:
+            document["attribution"] = info
+    if "contest_import" in previous:
+        document["contest_import"] = previous["contest_import"]
+
+
 def contributors(info, reports):
     result = []
     seen = set()
     for credit in info.get("credits", []):
         name = credit["name"]
+        key = credit["kind"], name.casefold()
+        if key in seen:
+            continue
         result.append({"kind": credit["kind"], **({"handle": name[1:]} if name.startswith("@") else {"name": name})})
-        seen.add((credit["kind"], name.casefold()))
+        seen.add(key)
     for report in reports:
         key = report["kind"], "@" + report["handle"].casefold()
         if key not in seen:

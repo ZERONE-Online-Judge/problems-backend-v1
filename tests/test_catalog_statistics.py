@@ -54,6 +54,13 @@ def test_public_catalog_counts_people_separately_and_ranks_only_judged_public_ac
              "{}", "approved", ancient, None),
             (10, "ten", "pkg-ten", "정렬 큰 번호", json.dumps(document), json.dumps(judge), "approved", ancient, ancient),
         ])
+        from problems_service.catalog_sources import source_label
+        from problems_service.source_registry import migrate_one
+        first = db.execute("SELECT * FROM publications WHERE id=1").fetchone()
+        migrated = json.loads(first["document"])
+        migrate_one(db, first, migrated, source_label(first, migrated))
+        db.execute("UPDATE publications SET document=? WHERE id=1", (json.dumps(migrated),))
+        (tmp_path / "catalog-sources.json").unlink()
         submissions = [
             (1, "alice", "accepted", recent), (1, "alice", "accepted", recent), (1, "alice", "wrong_answer", recent),
             (1, "bob", "time_limit_exceeded", recent), (1, "carol", "accepted", ancient),

@@ -24,8 +24,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import attribution, core_admin, core_judge, difficulty_admin, publications, rejudging, revisions
-from .catalog_sources import source_label
+from . import core_admin, core_judge, difficulty_admin, publications, rejudging, revisions
+from . import source_registry
 from .operator_badges import change_actor
 from .revision_history import compare
 from .community_visibility import community_db, problem_contributors
@@ -160,8 +160,11 @@ def detail(problem_id: Pid, db: Db, actor: Content):
     revision = current(db, problem_id)
     row = publications.find_problem(db, problem_id)
     document = json.loads(revision["document"])
-    attribution.separate(document)
-    return {"data": {**summary(row), "document": document, "original_label": source_label(row, document),
+    ref = source_registry.reference(db, document)
+    document["attribution"] = source_registry.load(db, document)
+    fallback = (document.get("contest_import") or {}).get("contest_title") if row["source_kind"] == "contest" else None
+    return {"data": {**summary(row), "document": document, "original_label": ref["title"] if ref else fallback,
+                     "source_reference": ref, "source_citation": source_registry.citation(ref),
                      "revision_detail": revision_metadata(revision)}}
 
 
@@ -261,7 +264,7 @@ def history(problem_id: Pid, db: Db, actor: Annotated[AdminActor, Depends(requir
                           (problem_id, number - 1, number)).fetchall()
         if len(rows) != 2:
             raise HTTPException(404, "비교할 문제 버전이 없습니다.")
-        return {"data": {"changes": compare(*rows, actor.permissions)}}
+        return {"data": {"changes": compare(*rows, actor.permissions, db=db)}}
     original = db.execute("SELECT author_id,author_name FROM publications WHERE id=?", (problem_id,)).fetchone()
     requests = {row["applied_revision_id"]: row for row in db.execute(
         """SELECT id,author_id,author_name,applied_revision_id,source_revision FROM problem_update_requests

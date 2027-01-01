@@ -99,7 +99,9 @@ def test_pinned_target_resolves_only_its_own_known_algorithms(fixture, monkeypat
         def pinned():
             return updates.target_rows(db, OWNER, access, other_project, 1)[0]
         assert pinned()["algorithm_ids"] == []
-        assert "algorithm_ids" not in updates.target_rows(db, OWNER, access, other_project)[0]
+        assert updates.target_rows(db, OWNER, access, other_project) == []
+        assert updates.target_rows(db, OWNER, {"permissions": ALL}, other_project) == []
+        assert "algorithm_ids" not in updates.target_rows(db, OWNER, access, PROJECT)[0]
         with pytest.raises(HTTPException) as denied:
             updates.target_rows(db, {"account_id": "other"}, access, other_project, 1)
         assert denied.value.status_code == 403
@@ -182,17 +184,20 @@ def test_feedback_requires_note_is_author_visible_and_terminal_is_final(fixture)
     assert error.value.status_code == 409
 
 
-def test_old_editor_route_reuses_public_number_instead_of_new_publication(fixture, monkeypatch):
+def test_old_editor_route_cannot_infer_the_latest_revision(fixture, monkeypatch):
     package, _, _ = fixture
-    path, digest, candidate = package('Updated')
-    monkeypatch.setattr(core_judge, 'validate_package', lambda stream: candidate)
-    result = publications.prepare_request(path, digest, PROJECT, 2, OWNER)
-    assert result['request_kind'] == 'update' and result['target_problem_id'] == '1'
-    again = publications.prepare_request(path, digest, PROJECT, 2, OWNER)
-    assert again['id'] == result['id']
+    path, digest, _ = package('Updated')
+    monkeypatch.setattr(core_judge, 'validate_package', lambda stream: pytest.fail("unexpected validation"))
+    with connect() as db:
+        original_digest = db.execute("SELECT digest FROM publications WHERE id=1").fetchone()[0]
+    retry = publications.prepare_request(publications.archive_path(original_digest), original_digest, PROJECT, 1, OWNER)
+    assert retry["problem_id"] == "1" and retry["status"] == "approved"
+    with pytest.raises(HTTPException) as denied:
+        publications.prepare_request(path, digest, PROJECT, 2, OWNER)
+    assert denied.value.status_code == 409 and "최신 승인본" in denied.value.detail
     with connect() as db:
         assert db.execute('SELECT count(*) FROM publications').fetchone()[0] == 1
-        assert db.execute('SELECT count(*) FROM problem_update_requests').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM problem_update_requests').fetchone()[0] == 0
 
 
 def test_initial_pending_cannot_be_approved_as_second_public_problem(fixture):
@@ -229,6 +234,9 @@ def test_signed_update_upload_is_bounded_and_cannot_accept_unsigned_body(fixture
     client = TestClient(app)
     url = '/api/editor/problems/publication-updates'
     params = dict(source_problem_id=PROJECT, source_revision=2, target_problem_id=1, expected_revision=1)
+    assert client.post(url, params=params, content=b'expected', headers={'Content-Type': 'application/zip'}).status_code == 409
+    assert client.post(url, params={**params, 'base_kind': 'contest'}, content=b'expected').status_code == 422
+    params['base_kind'] = 'published'
     response = client.post(url, params=params, content=b'wrong', headers={'Content-Type': 'application/zip'})
     assert response.status_code == 401 and response.json()['error']['message']
     assert response.headers['cache-control'] == 'private, no-store'

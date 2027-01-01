@@ -178,20 +178,21 @@ def published_editor_source(db, source_id, *, exclude=-1):
 
 
 def prepare_request(path, digest, source_id, revision, author):
-    from .publication_updates import author_access, maybe_update_request
-    update = maybe_update_request(path, digest, source_id, revision, author)
-    if update is not None:
-        return update
+    from .publication_updates import author_access
     author_access(author)
     with connect() as db:
         previous = db.execute(
             """SELECT * FROM publications WHERE source_kind='editor' AND source_id=?
                 AND source_revision=? AND digest=?""", (source_id, revision, digest),
         ).fetchone()
-    if previous:
-        if previous["author_id"] != author["account_id"]:
-            raise HTTPException(409, detail="같은 개정의 공개 요청이 이미 있습니다.")
-        return publish_response(previous)
+        if previous:
+            if previous["author_id"] != author["account_id"]:
+                raise HTTPException(409, detail="같은 개정의 공개 요청이 이미 있습니다.")
+            return publish_response(previous)
+        # A first-publication upload has no approved base. Never infer it from
+        # the current public version or turn an old project into an update.
+        if published_editor_source(db, source_id):
+            raise HTTPException(409, "이미 공개된 문제입니다. 문제집에서 최신 승인본을 에디터로 열어 수정해 주세요.")
 
     with path.open("rb") as source:
         if core_judge.enabled():

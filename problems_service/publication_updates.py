@@ -117,13 +117,12 @@ def target_rows(db, author, access, source_id, target=None):
     fields = "id,title,revision_number,source_kind,source_id"
     if target is not None:
         rows = [_published_target(db, target, author, access, source_id)]
-    elif UPDATE_SCOPE.intersection(access.get("permissions", [])):
-        rows = db.execute(f"SELECT {fields} FROM publications WHERE status='approved' ORDER BY id DESC LIMIT 200")
     else:
+        # Original projects only need links back to their own approved copies.
         rows = db.execute(f"""SELECT {fields} FROM publications WHERE status='approved' AND
-                          (author_id=? OR (source_kind='editor' AND source_id=?) OR id IN
+                          ((source_kind='editor' AND source_id=?) OR id IN
                            (SELECT problem_id FROM problem_update_requests WHERE source_problem_id=? AND status='approved'))
-                          ORDER BY id DESC LIMIT 200""", (author["account_id"], source_id, source_id))
+                          ORDER BY id DESC""", (source_id, source_id))
     # Only public metadata is returned. A directory lookup never grants access
     # to the original package, hidden tests, administrator history or actions.
     return [{"id": str(row["id"]), "title": row["title"], "revision": row["revision_number"],
@@ -217,39 +216,20 @@ def prepare_update(path, digest, source_id, source_revision, author, target, exp
         return request_view(db.execute("SELECT * FROM problem_update_requests WHERE id=?", (identifier,)).fetchone())
 
 
-def maybe_update_request(path, digest, source_id, source_revision, author):
-    """Old Editor clients must not create another public number for an update."""
-    with connect() as db:
-        exact = db.execute(
-            """SELECT * FROM publications WHERE source_kind='editor' AND source_id=? AND
-               source_revision=? AND digest=? AND author_id=? AND status='approved'""",
-            (source_id, source_revision, digest, author["account_id"]),
-        ).fetchone()
-        if exact:
-            return publications.publish_response(exact)
-        candidates = db.execute(
-            """SELECT id,revision_number FROM publications WHERE status='approved' AND
-               ((source_kind='editor' AND source_id=?) OR id IN
-                 (SELECT problem_id FROM problem_update_requests WHERE source_problem_id=? AND status='approved'))""",
-            (source_id, source_id),
-        ).fetchall()
-    if not candidates:
-        return None
-    if len(candidates) != 1:
-        raise HTTPException(409, "연결된 공개 문제가 여러 개입니다. 수정 대상을 직접 선택해 주세요.")
-    return prepare_update(path, digest, source_id, source_revision, author,
-                          candidates[0]["id"], candidates[0]["revision_number"])
-
-
 @router.post(EDITOR_PATH, status_code=202)
 async def submit_update(
     request: Request, source_problem_id: publications.SourceId,
     source_revision: Annotated[int, Query(ge=0, le=2**31 - 1)],
     target_problem_id: Annotated[int, Query(ge=1, le=2**63 - 1)],
     expected_revision: Annotated[int, Query(ge=1, le=2**31 - 1)],
+    base_kind: Literal["published", "managed"] | None = None,
     auth=Depends(publications.signed_editor),
 ):
     email, expected_digest = auth
+    # The signed query includes the origin verified by the Editor server.
+    # Older clients accepted an arbitrary target and version from the browser.
+    if base_kind is None:
+        raise HTTPException(409, "문제집에서 최신 승인본을 에디터로 열어 수정해 주세요.")
     if request.headers.get("content-type", "").split(";")[0] != "application/zip":
         raise HTTPException(415, "에디터에서 검증한 ZOJ ZIP을 전송해 주세요.")
     if not publications.UPLOADS.acquire(blocking=False):

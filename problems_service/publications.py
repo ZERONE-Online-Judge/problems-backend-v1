@@ -13,7 +13,7 @@ import threading
 import time
 import zipfile
 from uuid import uuid4
-from .package_reader import open_package
+from .statement_cache import read_image
 from .archive_storage import archive_path, store_archive
 from pathlib import Path
 from sqlite3 import Connection
@@ -940,8 +940,7 @@ def _image_response(row, document, digest, asset_id, expires, signature, *, immu
     asset = document.get("assets", {}).get(asset_id)
     if not asset:
         raise HTTPException(404, detail="이미지를 찾을 수 없습니다.")
-    with open_package(archive_path(digest)) as package:
-        content = package.read(asset["path"])
+    content = read_image(archive_path(digest), asset["path"], approved=approved)
     return Response(content, media_type=asset["mime_type"], headers={
         "Cache-Control": ("public, max-age=86400, immutable" if immutable else "public, max-age=0, must-revalidate") if approved else "private, no-store",
         "Content-Security-Policy": "sandbox; default-src 'none'",

@@ -305,17 +305,35 @@ class RejudgeProblem(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
     expected_revision: int = Field(ge=1)
     expected_selection: str = Field(pattern=r"^[0-9a-f]{64}$")
+    language: str | None = Field(default=None, min_length=1, max_length=30)
+    language_family: str | None = Field(default=None, min_length=1, max_length=30)
     reason: str = Field(min_length=1, max_length=500)
 
 
+def rejudge_languages(language, language_family):
+    if language is not None:
+        if language_family is not None or language not in ACTIVE_LANGUAGES:
+            raise HTTPException(422, "재채점할 언어 또는 언어 묶음 하나를 선택해 주세요.")
+        return (language,)
+    if language_family is not None:
+        if language_family not in LANGUAGE_FAMILIES:
+            raise HTTPException(422, "지원하는 언어 묶음을 선택해 주세요.")
+        return tuple(LANGUAGE_FAMILIES[language_family])
+    return None
+
+
 @router.get("/problems/{problem_id}/rejudge-preview")
-def preview_problem_rejudge(problem_id: ProblemId, response: Response, db: Db, viewer: Member):
+def preview_problem_rejudge(
+    problem_id: ProblemId, response: Response, db: Db, viewer: Member,
+    language: Annotated[str | None, Query(max_length=30)] = None,
+    language_family: Annotated[str | None, Query(max_length=30)] = None,
+):
     if not can_rejudge(viewer):
         raise HTTPException(403, "문제집 재채점 권한이 필요합니다.")
     response.headers["Cache-Control"] = "private, no-store"
     db.execute("BEGIN")
-    plan, _ = rejudging.plan_all(db, problem_id)
-    return plan
+    plan, _ = rejudging.plan_all(db, problem_id, languages=rejudge_languages(language, language_family))
+    return {**plan, "language": language, "language_family": language_family}
 
 
 @router.post("/problems/{problem_id}/rejudge", status_code=202)
@@ -325,6 +343,7 @@ def rejudge_problem(problem_id: ProblemId, body: RejudgeProblem, db: Db, viewer:
     identifier = rejudging.enqueue_all(
         db, problem_id, actor=viewer.account_id, reason=body.reason,
         expected_revision=body.expected_revision, expected_selection=body.expected_selection,
+        languages=rejudge_languages(body.language, body.language_family),
     )
     result = rejudging.receipt(db, identifier)
     db.commit()

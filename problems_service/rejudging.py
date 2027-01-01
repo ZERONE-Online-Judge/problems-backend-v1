@@ -77,8 +77,8 @@ def latest_bulk(db, problem_id):
     return receipt(db, row["id"]) if row else None
 
 
-def plan_all(db, problem_id):
-    """Snapshot the entire public problem history, independent of list filters."""
+def plan_all(db, problem_id, *, languages=None):
+    """Snapshot all pages, restricted only by the explicitly confirmed language scope."""
     if not core_judge.enabled():
         raise HTTPException(503, "공용 채점 연결을 확인해 주세요.")
     problem = db.execute(
@@ -101,7 +101,15 @@ def plan_all(db, problem_id):
     legacy = busy = 0
     timestamp = time.time()
     selection = hashlib.sha256()
+    if languages is not None:
+        # A filtered preview must never authorize an unfiltered POST, even if all
+        # current submissions happen to have the same language.
+        selection.update(json.dumps(languages).encode())
+    available_languages = set()
     for row in rows:
+        available_languages.add(row["language"])
+        if languages is not None and row["language"] not in languages:
+            continue
         if not row["problem_revision_id"] or not current_catalog(row):
             legacy += 1
         elif row["status"] not in FINAL or row["lease_until"] > timestamp or row["pending"]:
@@ -112,13 +120,14 @@ def plan_all(db, problem_id):
     return {
         "revision": problem["revision_number"] or 1,
         "eligible": len(eligible), "busy": busy, "legacy": legacy,
+        "available_languages": sorted(available_languages),
         "selection": selection.hexdigest(),
     }, eligible
 
 
-def enqueue_all(db, problem_id, *, expected_revision, expected_selection, actor, reason):
+def enqueue_all(db, problem_id, *, expected_revision, expected_selection, actor, reason, languages=None):
     db.execute("BEGIN IMMEDIATE")
-    plan, identifiers = plan_all(db, problem_id)
+    plan, identifiers = plan_all(db, problem_id, languages=languages)
     if plan["revision"] != expected_revision or plan["selection"] != expected_selection:
         raise HTTPException(409, "문제 버전이나 대상 제출이 변경되었습니다. 재채점 대상을 다시 확인해 주세요.")
     if not identifiers:

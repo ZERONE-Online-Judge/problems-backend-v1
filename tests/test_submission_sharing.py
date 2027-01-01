@@ -507,6 +507,62 @@ def test_rejudge_from_status_requires_authority_and_archives_only_selected_recei
         assert json.loads(archived[0]['receipt'])['status'] == 'wrong_answer'
 
 
+@pytest.mark.parametrize("scope,expected", [
+    ({"language": "python311"}, {"python311"}),
+    ({"language_family": "python"}, {"python311", "pypy3"}),
+])
+def test_bulk_rejudge_limits_preview_and_execution_to_requested_languages(sharing, scope, expected):
+    browser, users = sharing
+    users["staff"] = users["manager"].model_copy(update={"permissions": ["problems.rejudge"]})
+    staff = headers("staff")
+    url = "/api/problems/1/rejudge"
+
+    def preview(**params):
+        return browser.get(url + "-preview", headers=staff, params=params)
+
+    def post(plan, **params):
+        return browser.post(url, headers=staff, json={
+            "reason": "언어별 재채점", "expected_revision": plan["revision"],
+            "expected_selection": plan["selection"], **params,
+        })
+
+    def add(language, *, pending=False, legacy=False):
+        identifier = create(browser)["id"]
+        if not pending:
+            finish(identifier)
+        with connect() as db:
+            db.execute("UPDATE submissions SET language=? WHERE id=?", (language, identifier))
+            if legacy:
+                db.execute("UPDATE submissions SET language_catalog='legacy-v1' WHERE id=?", (identifier,))
+        return identifier
+
+    first = add("python311")
+    initial = preview(**scope).json()
+    assert post(initial).status_code == 409  # Identical IDs, different scope.
+    second = add("python311")
+    assert post(initial, **scope).status_code == 409
+    pypy = add("pypy3")
+    add("python311", legacy=True)
+    add("python311", pending=True)
+    add("cpp17", pending=True)
+    add("cpp20", legacy=True)
+    plan = preview(**scope).json()
+    for invalid in ({"language": "unknown"}, {"language_family": ""}, {"language": "cpp17", "language_family": "cpp"}):
+        assert preview(**invalid).status_code == post(plan, **invalid).status_code == 422
+    assert (plan["busy"], plan["legacy"]) == (1, 1)
+    assert set(plan["available_languages"]) == {"python311", "pypy3", "cpp17", "cpp20"}
+    assert all(plan[key] == value for key, value in scope.items())
+    assert post(plan, language="cpp17").status_code == 409
+    add("cpp17")  # A new submission outside the scope leaves the plan valid.
+    response = post(plan, **scope)
+    assert response.status_code == 202
+    ids = {first, second} | ({pypy} if "pypy3" in expected else set())
+    assert response.json()["total"] == plan["eligible"] == len(ids)
+    assert response.json()["skipped_legacy"] == 1
+    with connect() as db:
+        assert {row[0] for row in db.execute("SELECT submission_id FROM rejudge_items")} == ids
+
+
 def test_problem_rejudge_snapshots_all_pages_and_versions_without_rerunning_busy_jobs(sharing, monkeypatch):
     from problems_service import core_judge, rejudging
     from test_rejudging import final

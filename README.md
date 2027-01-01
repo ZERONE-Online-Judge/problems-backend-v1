@@ -133,6 +133,11 @@ python -m uvicorn problems_service.main:app --env-file .env --host 0.0.0.0 --por
   모두 보냅니다. 응답은 변경된 `code_public`과 `code_public_only_when_accepted`입니다.
   원본 코드, 판정, 제출 번호와 이후 제출의 기본 설정은 바뀌지 않습니다.
   다른 사람의 제출과 존재하지 않는 제출은 모두 404를 반환합니다.
+- 운영자는 `GET /api/problems/{problem_id}/rejudge-preview`에서 `language=cpp17` 또는
+  `language_family=cpp`로 일괄 재채점 범위를 지정합니다. 생략하면 모든 언어를 포함합니다.
+  `available_languages`는 이 문제에 제출된 언어 목록이며, 대상 및 제외 건수는 선택 범위에 한정됩니다.
+  `POST /api/problems/{problem_id}/rejudge`에 같은 언어 조건과 `expected_revision`,
+  `expected_selection`, `reason`을 보냅니다. 대상이나 범위가 바뀌면 다시 확인해야 합니다.
 - `GET /api/public/rejudges`는 공개 제출이 있는 재채점 요청을 최근순으로 반환합니다.
   `problem_id`, `limit`, `offset`으로 조회하며 각 요청의 사유, 대상 문제와 버전,
   공개 제출 수 및 변경·진행·실패·건너뜀 건수를 제공합니다. 요청 사유는 공개되므로

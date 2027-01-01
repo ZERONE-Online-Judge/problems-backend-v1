@@ -55,7 +55,7 @@ def results(db, request_id, changed_only, limit, offset):
     rows = db.execute(events + f"""
         SELECT submission_number, author_handle, language, previous_revision, previous_status,
                previous_score, verdict, score, rejudge_status, ({CHANGED}) changed
-        FROM events {where} ORDER BY changed DESC,submission_number DESC LIMIT :limit OFFSET :offset""", params)
+        FROM events {where} ORDER BY submission_number DESC LIMIT :limit OFFSET :offset""", params)
     items = [dict(row) for row in rows]
     total = db.execute(events + " SELECT count(*) FROM events" + where, params).fetchone()[0]
     return {"items": items, "total": total}

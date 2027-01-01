@@ -85,6 +85,28 @@ def test_admin_submission_history_preserves_each_verdict_change(completed, monke
     assert (result["previous_status"], result["verdict"]) == ("wrong_answer", "accepted")
 
 
+def test_public_rejudge_order_is_by_submission_number_across_pages(problem, monkeypatch):
+    for verdict in ("wrong_answer", "accepted", "wrong_answer", "accepted"):
+        submit()
+        monkeypatch.setattr(core_judge, "submit_snapshot",
+                            lambda op, snapshot, status=verdict, **kwargs: final(op, status=status))
+        assert submissions.process_one()
+    change_statement(statement="Corrected statement")
+    batch = enqueue()
+    monkeypatch.setattr(core_judge, "submit_snapshot", lambda op, snapshot, **kwargs: final(op))
+    for _ in range(4):
+        assert rejudging.process_one() and submissions.process_one() and rejudging.process_one()
+    client = TestClient(app)
+
+    def numbers(**params):
+        rows = client.get(f"/api/public/rejudges/{batch}", params=params).json()["items"]
+        return [row["submission_number"] for row in rows]
+
+    assert numbers(limit=2) == [4, 3]
+    assert numbers(limit=2, offset=2) == [2, 1]
+    assert numbers(changed_only=True) == [3, 1]
+
+
 def test_public_rejudge_history_only_includes_public_submissions(completed, monkeypatch):
     identifier, old, _, _ = completed
     path = "/api/public/rejudges"

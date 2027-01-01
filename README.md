@@ -138,7 +138,7 @@ python -m uvicorn problems_service.main:app --env-file .env --host 0.0.0.0 --por
   공개 제출 수 및 변경·진행·실패·건너뜀 건수를 제공합니다. 요청 사유는 공개되므로
   개인정보나 비공개 테스트 정보를 적지 않습니다.
 - `GET /api/public/rejudges/{request_id}`는 해당 회차의 제출 번호, 공개 핸들,
-  언어, 이전 문제 버전, 전후 판정과 점수를 반환합니다. `changed_only=true`로
+  언어, 이전 문제 버전, 전후 판정과 점수를 제출 번호 내림차순으로 반환합니다. `changed_only=true`로
   완료된 판정이나 점수가 바뀐 기록만 선택할 수 있습니다. `limit`과 `offset`을 지원합니다.
   공개 제출과 동일한 노출 기준을 적용하고 코드, 비공개 채점 자료와 실행자 정보는 제외합니다.
 - 공개 문제의 전체 제출 메타데이터는 `GET /api/public/submissions`에서 조회합니다.

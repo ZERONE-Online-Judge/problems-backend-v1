@@ -108,15 +108,21 @@ def separate(document):
     return info
 
 
-def initial_attribution(document, handle, contest_title, *, credit_author=None):
+def initial_attribution(document, handle, contest_title, *, credit_author=None, authors="", reviewers=""):
     """A package cannot choose its contributor or refer to another stored attribution."""
     for key in ("attribution", "attribution_id", "contest_import"):
         document.pop(key, None)
     info = separate(document)
-    if credit_author is False and not contest_title:
+    if credit_author is False and not contest_title and not authors:
         raise HTTPException(422, "직접 제작한 문제가 아니면 대회 출처를 선택해 주세요.")
     if credit_author or (credit_author is None and not contest_title and not info["sources"]):
         info["credits"].append({"kind": "author", "name": "@" + handle})
+    for kind, value in (("author", authors), ("reviewer", reviewers)):
+        if value:
+            names = value.split(",")
+            if len(names) > 50 or any(not re.fullmatch(r"[a-z0-9_.]{3,24}", name) for name in names):
+                raise HTTPException(422, "기여자 목록을 확인해 주세요.")
+            info["credits"].extend({"kind": kind, "name": "@" + name} for name in names)
     return validate(info)
 
 

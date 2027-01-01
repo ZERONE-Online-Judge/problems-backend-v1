@@ -101,6 +101,27 @@ def resolve(handle):
     return account["account_id"], account["handle"]
 
 
+def search(prefix):
+    if not re.fullmatch(r"[a-z0-9_.]{2,24}", prefix):
+        raise HTTPException(422, "핸들을 두 글자 이상 입력해 주세요.")
+    response = sso.call("contributors/search", {"prefix": prefix})
+    return {"handles": [handle for handle in response["handles"] if handle.startswith(prefix)][:8]}
+
+
+def publication_accounts(author, contributors):
+    """Resolve all selected accounts before opening the publication write transaction."""
+    owner = author["handle"].casefold()
+    identities = {owner: (author["account_id"], author["handle"])}
+    handles = sorted({c["name"][1:] for c in contributors if c["name"].startswith("@")} - {owner})
+    if handles:
+        accounts = sso.call("contributors/resolve", {"handles": handles})["accounts"]
+        for handle in handles:
+            if not accounts.get(handle):
+                raise HTTPException(422, f"ZOJ 회원 @{handle}을 확인해 주세요.")
+            identities[handle] = accounts[handle], handle
+    return identities
+
+
 def save(db, document, info, source_id, *, identities=None):
     """Save one immutable set per distinct attribution, even across title-only edits."""
     identities = dict(identities or {})

@@ -130,6 +130,11 @@ def listing(db: Db, actor: ListView, q: str = Query(default="", max_length=200),
     return {"data": {"items": items, "total": count}}
 
 
+@router.get("/contributors")
+def contributor_search(actor: Content, prefix: str = Query(pattern=r"^[a-z0-9_.]{2,24}$")):
+    return {"data": source_registry.search(prefix)}
+
+
 @router.get("/lookup")
 def lookup(db: Db, actor: Summary, q: str = Query(default="", max_length=200),
            problem_id: int | None = Query(default=None, ge=1)):

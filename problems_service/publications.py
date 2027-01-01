@@ -148,7 +148,8 @@ def publishing_account(email):
 
 
 @router.get(EDITOR_PATH)
-def author_requests(source_problem_id: SourceId, auth=Depends(signed_editor)):
+def author_requests(source_problem_id: SourceId, auth=Depends(signed_editor),
+                    contributor_prefix: Annotated[str | None, Query(pattern=r"^[a-z0-9_.]{2,24}$")] = None):
     email, digest = auth
     if digest != hashlib.sha256(b"").hexdigest():
         raise HTTPException(401, detail="요청 본문이 서명과 일치하지 않습니다.")
@@ -158,6 +159,8 @@ def author_requests(source_problem_id: SourceId, auth=Depends(signed_editor)):
         if exc.status_code == 409:
             return {"data": {"requests": []}}
         raise
+    if contributor_prefix is not None:
+        return {"data": source_registry.search(contributor_prefix)}
     with connect() as db:
         rows = db.execute(
             """SELECT * FROM publications WHERE source_kind='editor' AND source_id=? AND author_id=?
@@ -178,7 +181,7 @@ def published_editor_source(db, source_id, *, exclude=-1):
 
 
 def prepare_request(path, digest, source_id, revision, author, contest_title=None, contest_id=None, source_url=None,
-                    credit_author=None):
+                    credit_author=None, author_handles="", reviewer_handles=""):
     from .publication_updates import author_access
     author_access(author)
     with connect() as db:
@@ -205,7 +208,9 @@ def prepare_request(path, digest, source_id, revision, author, contest_title=Non
     from .catalog_migration import normalize_spec
     spec = normalize_spec(spec)
     spec_document = spec["document"]
-    info = initial_attribution(spec_document, author["handle"], contest_title, credit_author=credit_author)
+    info = initial_attribution(spec_document, author["handle"], contest_title, credit_author=credit_author,
+                               authors=author_handles, reviewers=reviewer_handles)
+    identities = source_registry.publication_accounts(author, info["credits"])
     if ((contest_id or source_url) and not contest_title) or (contest_id and source_url):
         raise HTTPException(422, "대회 출처를 확인해 주세요.")
     catalog_algorithms.attach_editor_tags(path, spec_document)
@@ -226,8 +231,7 @@ def prepare_request(path, digest, source_id, revision, author, contest_title=Non
         if published_editor_source(db, source_id):
             raise HTTPException(409, detail="검증 중 원본 문제가 공개되었습니다. 다시 수정 요청을 보내 주세요.")
         ref = source_registry.register(db, contest_title, contest_id=contest_id, url=source_url) if contest_title else None
-        source_registry.save(db, spec_document, info, ref, identities={
-            author["handle"].casefold(): (author["account_id"], author["handle"])})
+        source_registry.save(db, spec_document, info, ref, identities=identities)
         cursor = db.execute(
             """INSERT INTO publications
                (source_kind,source_id,source_revision,digest,author_id,author_name,title,document,judge_spec,requested_at)
@@ -248,6 +252,8 @@ async def request_publication(
     contest_id: Annotated[str | None, Query(pattern=r"^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$")] = None,
     source_url: Annotated[str | None, Query(min_length=1, max_length=1000)] = None,
     credit_author: bool | None = None,
+    author_handles: Annotated[str, Query(max_length=1249)] = "",
+    reviewer_handles: Annotated[str, Query(max_length=1249)] = "",
 ):
     email, expected = auth
     if request.headers.get("content-type", "").split(";")[0] != "application/zip":
@@ -271,7 +277,7 @@ async def request_publication(
                 raise HTTPException(401, detail="ZIP이 서명한 내용과 일치하지 않습니다.")
             result = await run_in_threadpool(
                 prepare_request, path, expected, source_problem_id, source_revision, author, contest_title, contest_id,
-                source_url, credit_author,
+                source_url, credit_author, author_handles, reviewer_handles,
             )
             return {"data": result}
     finally:

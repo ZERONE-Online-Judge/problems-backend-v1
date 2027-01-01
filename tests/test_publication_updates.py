@@ -376,6 +376,50 @@ def test_original_source_and_author_survive_retries_and_repeated_edits(fixture, 
         assert db.execute("SELECT count(*) FROM publications WHERE source_id=?", (project,)).fetchone()[0] == 1
 
 
+def test_multiple_contributors_keep_roles_and_identity_across_edits(fixture, monkeypatch):
+    package, _, _ = fixture
+    manager = SimpleNamespace(account_id="operator", permissions=ALL)
+    project = "b" * 32
+    path, digest, validated = package("First")
+    monkeypatch.setattr(core_judge, "enabled", lambda: True)
+    monkeypatch.setattr(core_judge, "validate_package", lambda stream: copy.deepcopy(validated))
+    lookup = sso.call
+    def account(action, body):
+        if action == "contributors/search":
+            assert body == {"prefix": "al"}
+            return {"handles": ["alice", "alina"], "other": "private"}
+        if action == "contributors/resolve":
+            return {"accounts": {h: "id-" + h for h in body["handles"] if h in ("alice", "bob")}}
+        return lookup(action, body)
+    monkeypatch.setattr(sso, "call", account)
+    assert source_registry.search("al") == {"handles": ["alice", "alina"]}
+    def request(authors, reviewers):
+        return publications.prepare_request(path, digest, project, 1, OWNER, "2026 HEPC", credit_author=True,
+                                            author_handles=authors, reviewer_handles=reviewers)
+    for authors, reviewers in [("creator", ""), ("nonmember", ""), ("alice", "bob,bob")]:
+        with pytest.raises(HTTPException) as error:
+            request(authors, reviewers)
+        assert error.value.status_code == 422
+    target = int(request("alice", "alice,bob")["id"])
+    assert int(request("alice", "alice,bob")["id"]) == target
+    with connect() as db:
+        assert db.execute("SELECT count(*) FROM problem_credit_accounts").fetchone()[0] == 3
+        assert db.execute("SELECT count(*) FROM problem_credits").fetchone()[0] == 4
+        publications.review_decision(target, publications.Decision(decision="approve"), db, manager)
+    path, digest, validated = package("Revised")
+    pending = updates.prepare_update(path, digest, project, 2, OWNER, target, 1)
+    with connect() as db:
+        updates.decide(db, pending["id"], updates.Decision(decision="approve", expected_revision=1), manager)
+        assert db.execute("SELECT count(*) FROM problem_credits").fetchone()[0] == 4
+    monkeypatch.setattr(sso, "public_profiles", lambda ids: {"id-alice": {"handle": "renamed"}})
+    result = TestClient(app).get(f"/api/problems/{target}").json()
+    assert result["source"] == "2026 HEPC"
+    assert result["contributors"] == [{"kind": "author", "handle": "creator"},
+                                      {"kind": "author", "handle": "renamed"},
+                                      {"kind": "reviewer", "handle": "renamed"},
+                                      {"kind": "reviewer", "handle": "bob"}]
+
+
 def test_old_notices_and_manager_credits_survive_package_updates(fixture):
     _, prepare, _ = fixture
     manager = SimpleNamespace(account_id="operator", permissions=ALL)

@@ -219,6 +219,11 @@ def _rating(db, owner):
     return standing(next((score.rating for _, score in practice_scores(db, [owner])), 0))
 
 
+def _highest_floor(store, owner):
+    row = store.execute("SELECT highest_floor FROM tier_promotions WHERE account_id=?", (owner,)).fetchone()
+    return row[0] if row else 0
+
+
 def private_badge(owner):
     """A pending celebration belongs only to the owner's signed-in profile."""
     try:
@@ -231,9 +236,8 @@ def private_badge(owner):
     if rating["floor"]:
         try:
             with _workspace() as store:
-                row = store.execute("SELECT highest_floor FROM tier_promotions WHERE account_id=?", (owner,)).fetchone()
-            if not row or row[0] < rating["floor"]:
-                badge["tier_promotion_pending"] = True
+                if _highest_floor(store, owner) < rating["floor"]:
+                    badge["tier_promotion_pending"] = True
         except HTTPException:
             # A staged API can run briefly before the worker initializes the
             # private workspace. Keep the account and its tier available.
@@ -248,10 +252,15 @@ def claim_tier_promotion(member: Member, db: Db):
     rating = _rating(db, member.account_id)
     if rating["floor"]:
         with _workspace(write=True) as store:
-            changed = store.execute("""INSERT INTO tier_promotions(account_id,highest_floor) VALUES (?,?)
-                ON CONFLICT(account_id) DO UPDATE SET highest_floor=excluded.highest_floor
-                WHERE tier_promotions.highest_floor < excluded.highest_floor""",
-                (member.account_id, rating["floor"])).rowcount
-            if changed:
-                return {"promotion": {"tier": rating["tier"], "score": rating["score"]}}
+            # BEGIN IMMEDIATE keeps the previous milestone and the claim in sync
+            # even if two devices open the promotion at the same time.
+            previous = _highest_floor(store, member.account_id)
+            if previous < rating["floor"]:
+                store.execute("""INSERT INTO tier_promotions(account_id,highest_floor) VALUES (?,?)
+                    ON CONFLICT(account_id) DO UPDATE SET highest_floor=excluded.highest_floor""",
+                    (member.account_id, rating["floor"]))
+                return {"promotion": {
+                    "previous_tier": standing(previous)["tier"],
+                    "tier": rating["tier"], "score": rating["score"],
+                }}
     return {"promotion": None}

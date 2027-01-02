@@ -26,6 +26,7 @@ def test_first_promotion_is_private_and_claimed_once_across_devices(sharing):
         responses = list(pool.map(lambda _: client.post(CLAIM, headers=headers("author")), range(4)))
     awarded = [r.json()["promotion"] for r in responses if r.json()["promotion"]]
     assert len(awarded) == 1 and awarded[0]["tier"] == "새싹"
+    assert awarded[0]["previous_tier"] == "미배정"
     assert all(r.headers["cache-control"] == "private, no-store" for r in responses)
     assert "tier_promotion_pending" not in client.get(PROFILE, headers=headers("author")).json()["data"]
 
@@ -45,7 +46,7 @@ def test_existing_tier_is_seeded_once_and_repromotion_is_silent(sharing):
     with connect() as db:
         insert(db, "second", 2)
     init_workspace()
-    assert claim() == {"tier": "브론즈 IV", "score": 61}
+    assert claim() == {"previous_tier": "브론즈 V", "tier": "브론즈 IV", "score": 61}
     for status in ["wrong_answer", "accepted"]:
         with connect() as db:
             db.execute("UPDATE submissions SET status=? WHERE id='second'", (status,))
@@ -54,5 +55,7 @@ def test_existing_tier_is_seeded_once_and_repromotion_is_silent(sharing):
         insert(db, "other", 1, "reader")
         insert(db, "another", 2, "reader")
     # Skipping several thresholds produces a single celebration at the new tier.
-    assert client.post(CLAIM, headers=headers("reader")).json()["promotion"]["tier"] == "브론즈 IV"
+    assert client.post(CLAIM, headers=headers("reader")).json()["promotion"] == {
+        "previous_tier": "미배정", "tier": "브론즈 IV", "score": 61,
+    }
     assert client.post(CLAIM, headers=headers("reader")).json()["promotion"] is None

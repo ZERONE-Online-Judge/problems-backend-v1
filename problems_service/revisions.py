@@ -10,7 +10,7 @@ import re
 
 from fastapi import HTTPException
 
-from . import attribution, source_registry
+from . import attribution, source_registry, source_selection
 from .db import now
 
 
@@ -114,7 +114,7 @@ def _prepare_change(db, problem_id, expected_revision, actor, reason):
 def _publish(db, publication, current, *, title, document, judge_spec, digest, asset_digest, actor, reason, source=None):
     if len(canonical(document).encode()) > MAX_DOCUMENT_BYTES:
         raise HTTPException(413, "문제 지문과 메타데이터는 16 MiB까지 저장할 수 있습니다.")
-    if (title == current["title"] and document == json.loads(current["document"])
+    if (not (source or {}).get("source_catalog") and title == current["title"] and document == json.loads(current["document"])
             and judge_spec == json.loads(current["judge_spec"]) and digest == current["digest"]
             and asset_digest == current["asset_digest"]):
         return current
@@ -156,11 +156,17 @@ def update_statement(db, problem_id, *, expected_revision, changes, actor, reaso
     # Save the old sources before replacing any language with its clean editor text.
     identities = {}
     info = source_registry.load(db, document, identities=identities)
+    catalog_change = None
     if "attribution" in changes:
         changes = dict(changes)
-        info = attribution.validate(changes.pop("attribution"))
+        value = changes.pop("attribution")
         ref = source_registry.reference(db, document)
-        source_registry.save(db, document, info, ref and ref["id"], identities=identities)
+        source_id = ref and ref["id"]
+        if isinstance(value, dict) and "catalog" in value:
+            value = dict(value)
+            source_id, catalog_change = source_selection.replace(db, problem_id, ref, value.pop("catalog"))
+        info = attribution.validate(value)
+        source_registry.save(db, document, info, source_id, identities=identities)
     elif not info["sources"] and not info["credits"] and info["label"] is None:
         document.pop("attribution", None)
     document.update(changes)
@@ -173,7 +179,8 @@ def update_statement(db, problem_id, *, expected_revision, changes, actor, reaso
         document["title"] = title
     return _publish(db, publication, current, title=title, document=document,
                     judge_spec=json.loads(current["judge_spec"]), digest=current["digest"],
-                    asset_digest=current["asset_digest"], actor=actor, reason=reason)
+                    asset_digest=current["asset_digest"], actor=actor, reason=reason,
+                    source={"source_catalog": catalog_change} if catalog_change else None)
 
 
 def replace_validated_package(db, problem_id, *, expected_revision, validated, digest, actor, reason,

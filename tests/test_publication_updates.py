@@ -348,7 +348,9 @@ def test_original_source_and_author_survive_retries_and_repeated_edits(fixture, 
     path, digest, validated = package("First")
     validated["document"]["attribution"] = {"credits": [{"kind": "author", "name": "@impostor"}]}
     monkeypatch.setattr(core_judge, "validate_package", lambda stream: copy.deepcopy(validated))
-    original = publications.prepare_request(path, digest, project, 1, OWNER, contest, credit_author=credit)
+    sections = [{"stage": "본선", "division": "COSS", "code": "A"}, {"division": "Open", "code": "D"}]
+    original = publications.prepare_request(path, digest, project, 1, OWNER, contest, credit_author=credit,
+                                            source_path=json.dumps({"entries": sections}) if contest and credit else None)
     assert publications.prepare_request(path, digest, project, 1, OWNER, contest) == original
     target = int(original["id"])
     credits = [] if contest and not credit else [{"kind": "author", "handle": "creator"}]
@@ -371,6 +373,8 @@ def test_original_source_and_author_survive_retries_and_repeated_edits(fixture, 
         assert published["title"] == f"Changed {revision}"
         assert published["source_label"] == contest and published["source"] == (contest or "")
         assert published["contributors"] == credits and published["note"] == "hello"
+        if contest and credit:
+            assert sorted(published["source_path"]["sections"], key=lambda s: s["code"]) == sections
     with connect() as db:
         assert db.execute("SELECT count(*) FROM problem_update_requests").fetchone()[0] == 2
         assert db.execute("SELECT count(*) FROM publications WHERE source_id=?", (project,)).fetchone()[0] == 1
@@ -551,3 +555,51 @@ def test_all_decisions_are_kept_on_the_same_request(fixture, monkeypatch):
         view = updates.review_detail(proposal["id"],db,actor)["data"]
         assert [(event["actor"]["account_id"],event["note"]) for event in view["decisions"]] == [("a","a"),("b","b")]
         assert view["changes"] == []
+
+
+def test_approved_catalog_reuse_and_private_source_visibility(fixture, monkeypatch):
+    from problems_service import source_selection
+    package, _, _ = fixture
+    manager = SimpleNamespace(account_id="operator", permissions=ALL)
+    monkeypatch.setattr(core_judge, "enabled", lambda: True)
+    path, digest, validated = package("Round one")
+    monkeypatch.setattr(core_judge, "validate_package", lambda stream: copy.deepcopy(validated))
+
+    def submit(project, **changes):
+        return int(publications.prepare_request(path, digest, project * 32, 1, OWNER, credit_author=True, **changes)["id"])
+
+    def approve(pid):
+        with connect() as db:
+            publications.review_decision(pid, publications.Decision(decision="approve"), db, manager)
+
+    entries = [{"stage": "본선", "division": "Open", "code": "A"}, {"division": "Junior", "code": "B"}]
+    first = submit("b", contest_title="Example Cup", source_url="https://example.org",
+                   source_path=json.dumps({"entries": entries, "year": 2027}))
+    with connect() as db:
+        assert not source_selection.search(db, "Example", external_only=True)["sources"]
+        pending = db.execute("SELECT source_id FROM problem_attributions WHERE source_id IS NOT NULL").fetchone()[0]
+    with pytest.raises(HTTPException):
+        submit("c", source_path=json.dumps({"source_id": pending}))
+    approve(first)
+    with connect() as db:
+        found, = source_selection.search(db, "example", external_only=True)["sources"]
+        assert found["series"] == "Example Cup" and found["year"] == 2027 and not found["hosted"]
+        assert source_selection.search(db, "2027 EXAMPLE", external_only=True)["sources"] == [found]
+    second = submit("c", source_path=json.dumps({"source_id": found["id"], "entries": [{"code": "C"}]}))
+    approve(second)
+    client = TestClient(app)
+    detail = client.get(f"/api/problems/{first}").json()
+    assert detail["source_label"] == "Example Cup 2027"
+    assert {s["code"] for s in detail["source_path"]["sections"]} == {"A", "B"}
+    params = {"series": detail["source_path"]["series_id"], "year": 2027}
+    assert client.get("/api/problems", params=params).json()["total"] == 2
+    assert client.get("/api/problems", params={**params, "division": "Junior"}).json()["total"] == 1
+    with connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM problem_sources WHERE title='Example Cup 2027'").fetchone()[0] == 1
+    hosted = submit("d", contest_title="2026 Other Cup", contest_id=str(uuid4()))
+    approve(hosted)
+    with connect() as db:
+        assert not source_selection.search(db, "Other Cup", external_only=True)["sources"]
+        official, = source_selection.search(db, "Other Cup", external_only=False)["sources"]
+    with pytest.raises(HTTPException):
+        submit("e", source_path=json.dumps({"source_id": official["id"]}))

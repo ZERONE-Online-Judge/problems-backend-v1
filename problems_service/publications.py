@@ -26,7 +26,7 @@ from starlette.concurrency import run_in_threadpool
 from . import core_judge, revisions, sso, statistics, submission_sharing, upstream
 from .auth import ProblemsUser, optional_problems_user, require_problems_user, require_reviewer
 from .attribution import META, contributors, initial_attribution, split_note
-from . import source_browse, source_registry
+from . import source_browse, source_registry, source_selection
 from . import algorithm_topics, catalog_algorithms, difficulty
 from .community_visibility import community_db, problem_contributors
 from .config import settings
@@ -149,6 +149,7 @@ def publishing_account(email):
 
 @router.get(EDITOR_PATH)
 def author_requests(source_problem_id: SourceId, auth=Depends(signed_editor),
+                    source_query: Annotated[str | None, Query(max_length=200)] = None,
                     contributor_prefix: Annotated[str | None, Query(pattern=r"^[a-z0-9_.]{2,24}$")] = None):
     email, digest = auth
     if digest != hashlib.sha256(b"").hexdigest():
@@ -159,6 +160,9 @@ def author_requests(source_problem_id: SourceId, auth=Depends(signed_editor),
         if exc.status_code == 409:
             return {"data": {"requests": []}}
         raise
+    if source_query is not None:
+        with connect() as db:
+            return {"data": source_selection.search(db, source_query, external_only=True)}
     if contributor_prefix is not None:
         return {"data": source_registry.search(contributor_prefix)}
     with connect() as db:
@@ -181,7 +185,7 @@ def published_editor_source(db, source_id, *, exclude=-1):
 
 
 def prepare_request(path, digest, source_id, revision, author, contest_title=None, contest_id=None, source_url=None,
-                    credit_author=None, author_handles="", reviewer_handles=""):
+                    credit_author=None, author_handles="", reviewer_handles="", source_path=None):
     from .publication_updates import author_access
     author_access(author)
     with connect() as db:
@@ -208,7 +212,10 @@ def prepare_request(path, digest, source_id, revision, author, contest_title=Non
     from .catalog_migration import normalize_spec
     spec = normalize_spec(spec)
     spec_document = spec["document"]
-    info = initial_attribution(spec_document, author["handle"], contest_title, credit_author=credit_author,
+    selection = source_selection.parse(source_path) if source_path is not None else source_selection.Selection()
+    if any(section.reference_url or (section.division_id and not contest_id) for section in selection.entries):
+        raise HTTPException(422, "부문과 출처를 확인해 주세요.")
+    info = initial_attribution(spec_document, author["handle"], contest_title or selection.source_id, credit_author=credit_author,
                                authors=author_handles, reviewers=reviewer_handles)
     identities = source_registry.publication_accounts(author, info["credits"])
     if ((contest_id or source_url) and not contest_title) or (contest_id and source_url):
@@ -230,7 +237,9 @@ def prepare_request(path, digest, source_id, revision, author, contest_title=Non
             return publish_response(previous)
         if published_editor_source(db, source_id):
             raise HTTPException(409, detail="검증 중 원본 문제가 공개되었습니다. 다시 수정 요청을 보내 주세요.")
-        ref = source_registry.register(db, contest_title, contest_id=contest_id, url=source_url) if contest_title else None
+        ref = None
+        if contest_title or source_path is not None:
+            ref = source_selection.resolve(db, selection, title=contest_title, contest_id=contest_id, url=source_url)
         source_registry.save(db, spec_document, info, ref, identities=identities)
         cursor = db.execute(
             """INSERT INTO publications
@@ -239,6 +248,8 @@ def prepare_request(path, digest, source_id, revision, author, contest_title=Non
             (source_id, revision, digest, author["account_id"], author["handle"], spec_document["title"],
              json.dumps(spec_document, ensure_ascii=False), json.dumps(spec["judge"], ensure_ascii=False), now()),
         )
+        if ref:
+            source_selection.attach(db, cursor.lastrowid, ref, selection)
         revisions.ensure_current_revision(db, cursor.lastrowid)
         row = db.execute("SELECT * FROM publications WHERE id=?", (cursor.lastrowid,)).fetchone()
         return publish_response(row)
@@ -251,6 +262,7 @@ async def request_publication(
     contest_title: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
     contest_id: Annotated[str | None, Query(pattern=r"^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$")] = None,
     source_url: Annotated[str | None, Query(min_length=1, max_length=1000)] = None,
+    source_path: Annotated[str | None, Query(max_length=6000)] = None,
     credit_author: bool | None = None,
     author_handles: Annotated[str, Query(max_length=1249)] = "",
     reviewer_handles: Annotated[str, Query(max_length=1249)] = "",
@@ -277,7 +289,7 @@ async def request_publication(
                 raise HTTPException(401, detail="ZIP이 서명한 내용과 일치하지 않습니다.")
             result = await run_in_threadpool(
                 prepare_request, path, expected, source_problem_id, source_revision, author, contest_title, contest_id,
-                source_url, credit_author, author_handles, reviewer_handles,
+                source_url, credit_author, author_handles, reviewer_handles, source_path,
             )
             return {"data": result}
     finally:

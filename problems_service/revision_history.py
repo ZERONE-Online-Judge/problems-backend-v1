@@ -37,6 +37,10 @@ def compare(base, candidate, permissions, *, review=False, db=None):
             add(field, before.get(key), after.get(key))
         if not review:  # Credits are maintained on the publication, outside Editor packages.
             add("출처·기여자", before.get("attribution"), after.get("attribution"))
+            if "source" in candidate.keys():
+                meta = json.loads(candidate["source"] or "{}").get("package_source") or {}
+                if isinstance(meta, dict) and (catalog := meta.get("source_catalog")):
+                    add("대회 출처와 부문", catalog["before"], catalog["after"])
         def statement(prefix, left, right):
             add(prefix + "제목", left.get("title"), right.get("title"))
             if left.get("statement") == right.get("statement"):

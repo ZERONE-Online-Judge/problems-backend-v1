@@ -25,7 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import core_admin, core_judge, difficulty_admin, publications, rejudging, revisions
-from . import source_catalog, source_registry
+from . import source_catalog, source_registry, source_selection
 from .operator_badges import change_actor
 from .revision_history import compare
 from .community_visibility import community_db, problem_contributors
@@ -170,12 +170,16 @@ def detail(problem_id: Pid, db: Db, actor: Content):
     fallback = (document.get("contest_import") or {}).get("contest_title") if row["source_kind"] == "contest" else None
     return {"data": {**summary(row), "document": document, "original_label": ref["title"] if ref else fallback,
                      "source_catalog": source_catalog.details(db, problem_id),
+                     "placement": source_selection.current(db, problem_id, ref),
                      "source_reference": ref, "source_citation": source_registry.citation(ref),
                      "revision_detail": revision_metadata(revision)}}
 
 
 @router.get("/{problem_id}/statement")
-def statement(problem_id: Pid, db: Db, actor: Content):
+def statement(problem_id: Pid, db: Db, actor: Content,
+              source_query: Annotated[str | None, Query(max_length=200)] = None):
+    if source_query is not None:
+        return {"data": source_selection.search(db, source_query, external_only=False)}
     result = detail(problem_id, db, actor)
     community_db(db)
     result["data"]["reports"] = problem_contributors(db, problem_id, include_posts=True)
@@ -265,7 +269,7 @@ def history(problem_id: Pid, db: Db, actor: Annotated[AdminActor, Depends(requir
             number: Annotated[int | None, Query(ge=2, le=2**31 - 1)] = None):
     current(db, problem_id)
     if number is not None:
-        rows = db.execute("""SELECT document,judge_spec FROM problem_revisions
+        rows = db.execute("""SELECT document,judge_spec,source FROM problem_revisions
                               WHERE problem_id=? AND number IN (?,?) ORDER BY number""",
                           (problem_id, number - 1, number)).fetchall()
         if len(rows) != 2:

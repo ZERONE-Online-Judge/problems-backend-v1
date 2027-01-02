@@ -397,3 +397,37 @@ def test_changing_packages_preserves_attribution_override(setup, monkeypatch, pr
     assert client.post(path + "/apply", json={"expected_revision": 2, "reason": "자료 적용"}).status_code == 200
     assert client.get(BASE + "/1/statement").json()["data"]["original_label"] == "Original Cup"
     assert client.get(BASE + "/1/statement").json()["data"]["document"]["attribution"] == fields
+
+
+def test_source_path_change_audits_sections_without_replacing_package(setup):
+    client, access, *_ = setup
+    path = BASE + "/1/statement"
+    original = client.get(path).json()["data"]["document"]["attribution"]
+
+    def save(revision, catalog):
+        return client.patch(path, json={"expected_revision": revision, "reason": "부문 정정",
+                                       "changes": {"attribution": {**original, "catalog": catalog}}})
+
+    origin = {"title": "Winter Cup", "url": "https://example.org", "year": 2027}
+    section = {"stage": "본선", "division": "Open", "code": "A"}
+    assert save(1, {**origin, "entries": [section, section]}).status_code == 422
+    assert save(1, {**origin, "entries": [section]}).status_code == 200
+    data = client.get(path).json()["data"]["placement"]
+    assert data["source"]["series"] == "Winter Cup" and data["source"]["year"] == 2027
+    assert data["entries"][0]["code"] == "A"
+    assert client.get(path, params={"source_query": "winter"}).json()["data"]["sources"] == [data["source"]]
+    corrected = {"source_id": data["source"]["id"], "entries": [{**section, "code": "B"}]}
+    assert save(1, corrected).status_code == 409
+    assert save(2, corrected).json()["data"]["revision"] == 3
+    assert save(3, corrected).json()["data"]["revision"] == 3
+    changes = client.get(BASE + "/1/revisions?number=3").json()["data"]["changes"]
+    assert changes[0]["field"] == "대회 출처와 부문"
+    assert '"code": "A"' in changes[0]["before"] and '"code": "B"' in changes[0]["after"]
+    active = client.get("/api/problems/1", headers={"Authorization": ""}).json()
+    assert active["source_path"]["sections"] == [{**section, "code": "B"}]
+    assert save(3, None).status_code == 200
+    assert client.get(path).json()["data"]["placement"] is None
+    with connect() as db:
+        assert not db.execute("SELECT * FROM source_entries WHERE problem_id=1").fetchall()
+        assert db.execute("SELECT count(*) FROM problem_sources").fetchone()[0] == 1
+        assert db.execute("SELECT count(DISTINCT digest) FROM problem_revisions").fetchone()[0] == 1

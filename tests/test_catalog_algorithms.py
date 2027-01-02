@@ -85,6 +85,35 @@ def test_catalog_aliases_are_unambiguous_and_resolve_to_a_stable_id():
     assert canonical_ids(["", {"invalid": 1}, None, "알 수 없는 분류"]) == []
 
 
+def test_imported_editor_labels_resolve_to_one_catalog_choice_each():
+    from problems_service import algorithm_topics, catalog_algorithms
+
+    alternatives = {
+        "constructive": ["구성적"],
+        "tree_dp": ["트리에서의 다이나믹 프로그래밍"],
+        "digit_dp": ["자릿수를 이용한 다이나믹 프로그래밍"],
+        "conn_profile_dp": ["커넥션 프로파일을 이용한 다이나믹 프로그래밍"],
+        "big_integer": ["임의 정밀도", "임의 정밀도 연산", "임의 정밀도 / 큰 수 연산"],
+        "modular_inverse": ["모듈러 곱셈 역원"],
+        "interpolation": ["보간법"],
+        "point_in_polygon": ["점의 위치 판정"],
+    }
+    choices = TestClient(app).get("/api/problem-algorithms?details=true").json()
+    options = {row["id"]: row for row in choices}
+    for key, names in alternatives.items():
+        assert set(names) <= set(options[key]["aliases"])
+        assert catalog_algorithms.canonical_ids([options[key]["label"], *names]) == [key]
+
+    for key, label, topic in [
+        ("spatial_partitioning", "공간 분할", "geometry"),
+        ("tournament_graph", "토너먼트 그래프", "graph"),
+    ]:
+        assert options[key]["label"] == label
+        assert catalog_algorithms.canonical_ids([label, key.replace("_", " ")]) == [key]
+        assert topic in algorithm_topics.BY_TAG[key]
+        assert label in algorithm_topics.TOPICS[topic]["keywords"]
+
+
 def test_solved_catalog_keys_have_a_searchable_zoj_classification():
     from problems_service import algorithm_topics, catalog_algorithms
 

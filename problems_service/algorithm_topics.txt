@@ -37,7 +37,7 @@ tree_dp|트리 DP|자식에서 구한 값을 합쳐 각 정점의 답을 계산�
 bitmask_dp|비트마스크 DP|선택한 원소의 집합을 상태로 삼아 계산한다.|bitmask_dp tsp sos_dp
 
 [그래프·트리]
-graph|그래프 종합|대상 사이의 관계를 정점과 간선으로 표현한다.|graph graph_traversal implicit_graph functional_graph cycle_detection graph_coloring clique independent_set vertex_cover planar_graph dual_graph cactus euler_path hamiltonian_path permutation_cycles steiner_tree vef degree_seq treewidth chordal_graph
+graph|그래프 종합|대상 사이의 관계를 정점과 간선으로 표현한다.|graph graph_traversal implicit_graph functional_graph tournament_graph cycle_detection graph_coloring clique independent_set vertex_cover planar_graph dual_graph cactus euler_path hamiltonian_path permutation_cycles steiner_tree vef degree_seq treewidth chordal_graph
 bfs|너비 우선 탐색 (BFS)|가까운 곳부터 방문해 최소 이동 횟수를 구한다.|bfs multi_source_bfs zero_one_bfs bidirectional_search
 dfs|깊이 우선 탐색 (DFS)|한 경로를 끝까지 탐색한 다음 되돌아간다.|dfs iterative_deepening
 connectivity|연결 요소와 단절점|서로 이어진 영역과 연결을 끊는 지점을 찾는다.|connected_components articulation bridge bcc flood_fill grid_graph block_cut_tree
@@ -73,7 +73,7 @@ fft|다항식과 합성곱|FFT와 NTT로 다항식의 곱을 빠르게 계산한
 game|게임 이론|두 사람이 최선을 다할 때 승패와 전략을 구한다.|game nim sprague_grundy minimax alpha_beta strategy_stealing combinatorial_game retrograde hackenbush
 
 [기하]
-geometry|계산 기하|점과 도형의 위치, 거리, 각도를 계산한다.|geometry distance manhattan circle trigonometry geometry_3d complex_numbers spherical_geometry geometric_transform pythagorean dual green hyper_geom voronoi min_enclosing_circle pick delaunay
+geometry|계산 기하|점과 도형의 위치, 거리, 각도를 계산한다.|geometry distance manhattan circle trigonometry geometry_3d spatial_partitioning complex_numbers spherical_geometry geometric_transform pythagorean dual green hyper_geom voronoi min_enclosing_circle pick delaunay
 orientation|벡터와 방향 판정|내적과 외적, CCW로 각도와 회전 방향을 판별한다.|vector dot_product ccw polar_sort bulldozer
 intersection|교차 판정과 다각형|선분의 교차나 다각형의 내부를 판별하고 넓이를 구한다.|line_intersection segment_intersection rectangle_intersection polygon_area point_in_polygon half_plane_intersection polygon_clipping point_in_convex point_in_nonconvex geom_bool
 convex_hull|볼록 껍질|점들을 감싸는 최소 볼록 다각형과 가장 먼 점 쌍을 찾는다.|convex_hull graham_scan monotone_chain rotating_calipers farthest_pair minkowski_sum

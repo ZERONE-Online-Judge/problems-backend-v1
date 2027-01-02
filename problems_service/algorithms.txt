@@ -24,7 +24,7 @@ geometry|기하학|계산 기하|기하|computational geometry|geom
 linear_algebra|선형대수|선형대수학|linalg
 numerical|수치해석|numerical analysis
 game|게임 이론|게임이론|game theory
-constructive|구성적 알고리즘|구성|건설적 알고리즘|constructive algorithms|construct|해 구성하기
+constructive|구성적 알고리즘|구성|건설적 알고리즘|constructive algorithms|construct|해 구성하기|구성적
 data_structures|자료 구조|자료구조론|data structure|ds
 hash|해시|해싱|해시 테이블|해쉬|hashing|hash table
 stack|스택
@@ -189,14 +189,14 @@ edit_distance|편집 거리|레벤슈타인 거리|levenshtein distance
 kadane|최대 부분 배열 합|카데인 알고리즘|maximum subarray|max_subarr|최대 부분 배열 문제
 interval_dp|구간 동적 계획법|구간 DP|range dp
 grid_dp|격자 동적 계획법|격자 DP
-tree_dp|트리 동적 계획법|트리 DP|트리에서의 동적 계획법|dp on trees
+tree_dp|트리 동적 계획법|트리 DP|트리에서의 동적 계획법|dp on trees|트리에서의 다이나믹 프로그래밍
 rerooting|루트 바꾸기|리루팅|rerooting dp|트리 재루팅|트리에서의 전방향 DP
 dag_dp|DAG 동적 계획법|dag에서의 동적 계획법
 bitmask_dp|비트마스크 동적 계획법|비트필드를 이용한 다이나믹 프로그래밍|비트 DP|subset dp|bit_dp|비트필드를 이용한 DP
-digit_dp|자릿수 동적 계획법|자릿수 DP|디짓 DP
+digit_dp|자릿수 동적 계획법|자릿수 DP|디짓 DP|자릿수를 이용한 다이나믹 프로그래밍
 tsp|외판원 순회 문제|traveling salesman problem|travelling salesman problem
 profile_dp|프로파일 동적 계획법|broken profile dp|플러그 DP|plug dp
-conn_profile_dp|커넥션 프로파일 동적 계획법|커넥션 프로파일 DP
+conn_profile_dp|커넥션 프로파일 동적 계획법|커넥션 프로파일 DP|커넥션 프로파일을 이용한 다이나믹 프로그래밍
 sos_dp|부분집합 합 DP|sum over subsets|sos|부분집합의 합 DP
 probability_dp|확률 동적 계획법|확률 DP
 dp_optimization|동적 계획법 최적화|DP 최적화
@@ -220,6 +220,7 @@ bipartite|이분 그래프|bipartite graph
 dag|방향 비순환 그래프|유향 비순환 그래프|directed acyclic graph
 implicit_graph|암시적 그래프
 functional_graph|함수형 그래프|함수 그래프|functional graphs|func_graph
+tournament_graph|토너먼트 그래프|토너먼트 유향 그래프|tournament digraph
 articulation|단절점|관절점|articulation point|cut vertex|단절점과 단절선
 bridge|단절선|단절 간선|bridges
 bcc|이중 연결 요소|이중 연결 성분|biconnected components
@@ -325,7 +326,7 @@ anagram|애너그램|아나그램
 context_free|문맥 자유 문법|context free grammar|cyk
 [수학과 정수론]
 arithmetic|사칙연산|산술
-big_integer|임의 정밀도 정수|큰 수 연산|다중 정밀도|arbitrary precision|bigint|big|임의 정밀도 및 큰 수 연산
+big_integer|임의 정밀도 정수|큰 수 연산|다중 정밀도|arbitrary precision|bigint|big|임의 정밀도 및 큰 수 연산|임의 정밀도|임의 정밀도 연산|임의 정밀도 / 큰 수 연산
 fractions|분수 연산|유리수|rational arithmetic
 floating_point|부동 소수점|실수 연산
 base_conversion|진법 변환|기수 변환
@@ -334,7 +335,7 @@ gcd|최대공약수|유클리드 호제법|euclidean algorithm|greatest common d
 lcm|최소공배수|least common multiple
 extended_euclid|확장 유클리드 호제법|extended gcd|egcd|ext_euclidean
 diophantine|디오판토스 방정식|diophantine equation
-modular_inverse|모듈러 역원|곱셈의 역원|mod inverse|modinv|모듈로 곱셈 역원
+modular_inverse|모듈러 역원|곱셈의 역원|mod inverse|modinv|모듈로 곱셈 역원|모듈러 곱셈 역원
 discrete_log|이산 로그
 discrete_sqrt|이산 제곱근
 lte|지수승강 보조정리
@@ -412,7 +413,7 @@ xor_basis|XOR 기저|선형 기저|linear basis|배타적 논리합 기저
 linear_programming|선형 계획법|lp
 simplex|심플렉스 알고리즘|단체법
 polynomial|다항식|다항식 연산
-interpolation|다항식 보간법|라그랑주 보간법|lagrange interpolation|poly_interpol
+interpolation|다항식 보간법|라그랑주 보간법|lagrange interpolation|poly_interpol|보간법
 multipoint_eval|다중 대입값 계산
 formal_power_series|형식적 거듭제곱 급수|형식적 멱급수|fps
 convolution|합성곱|컨볼루션
@@ -439,7 +440,7 @@ rectangle_intersection|직사각형 교집합
 circle|원과 직선|원|원 교점|circle intersection
 polygon_area|다각형 넓이|신발끈 공식|shoelace formula|poly_area|다각형의 넓이
 green|그린 정리
-point_in_polygon|다각형 내부 판정|점의 포함 판정|ray casting
+point_in_polygon|다각형 내부 판정|점의 포함 판정|ray casting|점의 위치 판정
 point_in_convex|볼록 다각형 내부의 점 판정
 point_in_nonconvex|오목 다각형 내부의 점 판정
 convex_hull|볼록 껍질|컨벡스 헐|hull
@@ -459,6 +460,7 @@ triangulation|다각형 삼각분할
 pick|픽의 정리|pick's theorem
 lattice_points|격자점
 geometry_3d|3차원 기하학|입체 기하|3d geometry|3d_geom
+spatial_partitioning|공간 분할|공간 분할 기법|space partitioning
 hyper_geom|4차원 이상의 기하학
 spherical_geometry|구면 기하학
 geometric_transform|기하 변환|아핀 변환|좌표 변환

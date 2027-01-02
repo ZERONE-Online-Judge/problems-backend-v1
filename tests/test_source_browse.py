@@ -70,3 +70,28 @@ def test_source_search_and_filters(client):
         db.execute("UPDATE publications SET status='rejected' WHERE id=1")
     assert ids(q="COSS") == []
     assert client.get("/api/problem-sources").json()["total"] == 2
+
+
+def test_edition_alias_in_archive_citation(client):
+    title = "[Ada Loveslaces](https://open.kattis.com/problems/adaloveslaces)"
+    license_link = "[CC-BY-3.0](https://creativecommons.org/licenses/by/3.0/)"
+    edition = "2020-2021 North Central North America and Southern California ICPC Regional Contest"
+    original = f"{title} · Marc Furon · {edition} · {license_link}"
+    with connect() as db:
+        short = source_registry.register(db, "2020-2021 ICPC NCNA / SoCal")
+        full = source_registry.register(db, edition)
+        series = db.execute("SELECT series_id FROM source_editions WHERE source_id=?", (short,)).fetchone()[0]
+        db.execute("UPDATE source_editions SET series_id=? WHERE source_id=?", (series, full))
+        detail = dict(source_path=dict(series_id=series, year=2020, end_year=2021),
+                      source=original, statement_translations={"en": {"source": original}})
+        source_browse.omit_repeated_edition(db, detail)
+        expected = f"{title} · Marc Furon · {license_link}"
+        assert detail["source"] == detail["statement_translations"]["en"]["source"] == expected
+        for value in (edition, f"{title} · {edition}\n{license_link}", f"{title} · {edition} · Author"):
+            detail["source"] = value
+            source_browse.omit_repeated_edition(db, detail)
+            assert detail["source"] == value
+        detail["source"] = original
+        detail["source_path"]["end_year"] = None
+        source_browse.omit_repeated_edition(db, detail)
+        assert detail["source"] == original

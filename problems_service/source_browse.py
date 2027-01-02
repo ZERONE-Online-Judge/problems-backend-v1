@@ -1,5 +1,6 @@
 """Public, current-edition projection shared by the directory, cards and search."""
 import json
+import re
 from typing import Annotated
 
 from fastapi import Query
@@ -69,6 +70,28 @@ def attach_paths(db, items):
             part["code"] = row["problem_code"]
         if part and part not in path["sections"]:
             path["sections"].append(part)
+
+
+def omit_repeated_edition(db, detail):
+    """Hide exact edition aliases in archive citations only, leaving editable credits intact."""
+    path = detail.get("source_path")
+    if not path or not path["year"]:
+        return
+    names = None
+    for version in [detail, *detail["statement_translations"].values()]:
+        text = version.get("source", "")
+        if "\n" in text or "\r" in text:
+            continue
+        title, *fields = text.split(" · ")
+        if (len(fields) < 2 or not re.fullmatch(r"\[.+\]\(https?://\S+\)", title)
+                or not re.fullmatch(r"\[(?:CC-[\w.-]+|Apache-2\.0|UCPC 이용 조건)\]\(https?://\S+\)", fields[-1])):
+            continue
+        if names is None:
+            names = {row["title"] for row in db.execute("""
+                SELECT s.title FROM source_editions e JOIN problem_sources s ON s.id=e.source_id
+                WHERE e.series_id=? AND e.year=? AND e.end_year IS ? AND s.contest_id IS NULL
+            """, (path["series_id"], path["year"], path["end_year"]))}
+        version["source"] = " · ".join([title, *(field for field in fields[:-1] if field not in names), fields[-1]])
 
 
 def predicate(db, query, selected):

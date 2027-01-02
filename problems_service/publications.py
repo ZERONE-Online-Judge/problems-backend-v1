@@ -502,6 +502,8 @@ def view(row, *, db=None, full=False, review=False, stats=None, progress=None, r
             if language not in sources and not translated["source"]:
                 translated["source"] = value["source"]
             value["statement_translations"][language] = {"title": item.get("title") or "", **translated}
+        if not review:
+            source_browse.omit_repeated_edition(db, value)
         value["language_resource_limits"] = language_resource_limits(spec, languages)
         value["effective_language_limits"] = effective_language_limits(spec, languages)
     return value

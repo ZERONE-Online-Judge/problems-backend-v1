@@ -50,21 +50,6 @@ def init_difficulty():
             provisional INTEGER NOT NULL CHECK(provisional IN (0,1)),
             basis TEXT NOT NULL, relation TEXT NOT NULL, boj INTEGER, assigned_at TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS tier_votes (
-            problem_id INTEGER NOT NULL, account_id TEXT NOT NULL,
-            version INTEGER NOT NULL, revision INTEGER NOT NULL,
-            state TEXT NOT NULL CHECK(state IN ('rated','skipped','withdrawn')),
-            target INTEGER CHECK(target BETWEEN 1 AND 35), baseline INTEGER,
-            submitted_at TEXT NOT NULL, CHECK((state='rated') = (target IS NOT NULL)),
-            PRIMARY KEY(problem_id,account_id)
-        );
-        CREATE INDEX IF NOT EXISTS tier_vote_owner ON tier_votes(account_id,submitted_at);
-        CREATE TABLE IF NOT EXISTS tier_events (
-            id INTEGER PRIMARY KEY, problem_id INTEGER NOT NULL,
-            revision INTEGER NOT NULL, action TEXT NOT NULL, baseline INTEGER,
-            previous INTEGER, target INTEGER, created_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS tier_event_history ON tier_events(problem_id,id DESC);
         """)
 
 
@@ -83,19 +68,17 @@ def store(write=False):
         raise HTTPException(503, "난이도 저장소에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.") from exc
 
 
-def catalog_tiers(db, *, report=False):
-    """Use one effective level and badge for sorting, profiles and admin reports."""
+def catalog_tiers(db):
+    """Use one effective level and badge for sorting and profiles."""
     from . import solved_metadata
     db.create_function("tier_level", 1, level_of, deterministic=True)
     level = "tier_level(json_extract(p.document,'$.difficulty'))"
     provisional = "json_type(p.document,'$.difficulty_provisional') IS 'true'"
     join = ""
-    if report or path().is_file():
+    if path().is_file():
         db.execute("PRAGMA query_only=ON")
-        if not report:
-            db.execute("ATTACH DATABASE ? AS ratings", (str(path()),))
-        source = "tier_assignments" if report else "ratings.tier_assignments"
-        join = f" LEFT JOIN {source} AS rating ON rating.problem_id=p.id"
+        db.execute("ATTACH DATABASE ? AS ratings", (str(path()),))
+        join = " LEFT JOIN ratings.tier_assignments AS rating ON rating.problem_id=p.id"
         level = f"COALESCE(rating.level,{level})"
         provisional = f"COALESCE(rating.provisional,{provisional})"
     if solved_metadata.available():

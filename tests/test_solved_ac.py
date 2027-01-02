@@ -478,9 +478,6 @@ def test_contributions_only_on_partner_never_replay_legacy_votes(enabled):
     with connect() as db:
         insert(db, "one")
         insert(db, "two", account="reader")
-    with difficulty.store(write=True) as db:
-        for user in ("author", "reader"):
-            db.execute("INSERT INTO tier_votes VALUES(1,?,1,1,'rated',9,NULL,'2026-01-01T11:12:13Z')", (user,))
     sync.sync_catalog()
     finish(client)
     sync.reconcile("author")
@@ -498,7 +495,7 @@ def test_contributions_only_on_partner_never_replay_legacy_votes(enabled):
     assert detail("reader")["solved_contribution"] == {"linked": False, "problem_id": None}
     assert "solved_contribution" not in client.get("/api/problems/1").json()
     assert client.put("/api/problems/1/difficulty-vote", headers=headers("author"),
-        json={"action": "withdraw", "revision": 1, "version": 1, "baseline": None}).status_code == 410
+        json={"action": "withdraw", "revision": 1, "version": 1, "baseline": None}).status_code == 404
     client.delete("/api/solved-ac", headers=headers("author"))
     assert not detail("author")["solved_contribution"]["linked"]
 
@@ -642,9 +639,6 @@ def test_account_only_and_pilot_scope(enabled, monkeypatch):
     with connect() as db:
         for n in range(1, 6):
             insert(db, str(n), n)
-    with difficulty.store(write=True) as db:
-        for n in range(1, 6):
-            db.execute("INSERT INTO tier_votes VALUES(?,'author',1,1,'rated',9,NULL,'2026-01-01T11:12:13Z')", (n,))
     monkeypatch.delenv("PROBLEMS_SOLVED_PROBLEM_IDS", raising=False)
     assert Config().solved_problem_ids == Config(solved_problem_ids="").solved_problem_ids == frozenset()
     monkeypatch.setattr(settings, "solved_problem_ids", Config().solved_problem_ids)
@@ -721,14 +715,13 @@ def test_admin_link_status_contributions_retry_and_actor_scope(enabled, monkeypa
     difficulty.init_difficulty()
     with connect() as db:
         insert(db, "a" * 32, account=owner, source="private-solution")
-    with difficulty.store(write=True) as db:
-        db.execute("INSERT INTO tier_votes VALUES(1,?,1,1,'rated',13,NULL,?)", (owner, now()))
     with links.store() as db:
         db.execute("INSERT INTO refusals VALUES('contributions',?,1,'REFUSED',?)", (owner, int(time.time())+3600))
     payload = {"account_id": owner}
     report = client.post(PREFIX + "/account-history", headers=ADMIN, json={"accounts": [payload]})
     row = report.json()["data"][owner]
-    assert row["solved"]["phase"] == "active" and row["rated"] == row["submissions"] == 1
+    assert row["solved"]["phase"] == "active" and row["submissions"] == 1
+    assert "rated" not in row and "migrated" not in row["solved"]
     assert not {"account_key", "remote_id", "proof"}.intersection(row["solved"])
     log = client.post(PREFIX + "/activity", headers=ADMIN, json={"account": payload, "kind": "execution"})
     assert log.json()["data"]["items"][0]["action"] == "submitted" and "private-solution" not in log.text
@@ -738,8 +731,6 @@ def test_admin_link_status_contributions_retry_and_actor_scope(enabled, monkeypa
     monkeypatch.setattr(sso, "call", lambda *a: {"account_id": ADMIN["X-Core-Admin-Actor"],
                                                 "can_access_admin": True, "permissions": scopes})
     assert client.post(url + "/resync", headers=headers).status_code == 403
-    votes = client.get(url + "/contributions", headers=headers).json()["data"]["items"]
-    assert votes[0]["grade"] == "골드 III" and votes[0]["transfer"] == "excluded"
     scopes.extend(["users.update", "problems.content.update"])
     assert client.post(url + "/resync", headers=headers).status_code == 200
     assert client.post(url + "/resync", headers=headers).status_code == 429
@@ -760,7 +751,7 @@ def test_admin_link_status_contributions_retry_and_actor_scope(enabled, monkeypa
 
 
 def test_public_partner_levels_tags_and_unchanged_local_fallback(enabled, monkeypatch):
-    from problems_service import difficulty, catalog_algorithms, difficulty_admin
+    from problems_service import difficulty, catalog_algorithms
     from problems_service.profile_stats import profile_stats
     client, fake = enabled
     difficulty.init_difficulty()
@@ -779,8 +770,6 @@ def test_public_partner_levels_tags_and_unchanged_local_fallback(enabled, monkey
         sync.catalog.read_feed()
     def check_tier(level, provisional):
         with connect() as db:
-            report = difficulty_admin.detail(db, 1, 20, 0)["problem"]
-            assert report["level"] == level and report["provisional"] is provisional
             history = profile_stats(db, "author", 20, 0, 0, by_tier=True)["problems"][0]
         for item in [history, client.get("/api/problems").json()["items"][0], client.get("/api/problems/1").json(),
                      client.get("/api/public/submissions", headers=headers("author")).json()["items"][0]]:

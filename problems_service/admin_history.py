@@ -5,10 +5,10 @@ import time
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from . import admin_access, difficulty, difficulty_admin, publications, rejudge_history, solved_ac as links, solved_provider
+from . import admin_access, publications, rejudge_history, solved_ac as links, solved_provider
 from .config import settings
 from .db import now
 
@@ -30,7 +30,6 @@ def link_states(ids):
         rows = db.execute("""
             SELECT owner,phase,consent,linked,checked,synced,retry,refresh,
                 (SELECT count(*) FROM standings WHERE owner=l.owner AND sent>0) sent,
-                (SELECT count(*) FROM contributions WHERE owner=l.owner) migrated,
                 (SELECT count(*) FROM refusals WHERE owner=l.owner) refused
             FROM links l WHERE owner IN (SELECT value FROM json_each(?))""", (json.dumps(ids),)).fetchall()
     ratings = links.public_ratings(ids)
@@ -42,7 +41,7 @@ def link_states(ids):
         result[owner] = {
             "phase": phase, "sync_scope": "all" if scope == "all" else "pilot" if scope else "off",
             "retrying": bool(row["retry"]), "queued": bool(row["refresh"]),
-            **{k: row[k] for k in ("linked", "synced", "checked", "sent", "migrated", "refused")},
+            **{k: row[k] for k in ("linked", "synced", "checked", "sent", "refused")},
             **(ratings.get(owner, {}) if phase == "active" else {}),
         }
     return result
@@ -52,18 +51,12 @@ def link_states(ids):
 def history(body: Directory, db: publications.Db):
     ids = [str(a.account_id) for a in body.accounts]
     args = (json.dumps(ids),)
-    result = {owner: {"submissions": 0, "proposals": 0, "rated": None, "solved": state}
+    result = {owner: {"submissions": 0, "proposals": 0, "solved": state}
               for owner, state in link_states(ids).items()}
     for table, column, name in (("submissions", "account_id", "submissions"), ("publications", "author_id", "proposals")):
         for owner, count in db.execute(f"""SELECT {column}, COUNT(*) FROM {table}
                 WHERE {column} IN (SELECT value FROM json_each(?)) GROUP BY {column}""", args):
             result[owner][name] = count
-    if difficulty.path().is_file():
-        with difficulty.store() as votes:
-            counts = dict(votes.execute("""SELECT account_id, COUNT(*) FROM tier_votes
-                WHERE state='rated' AND account_id IN (SELECT value FROM json_each(?)) GROUP BY account_id""", args))
-            for owner in ids:
-                result[owner]["rated"] = counts.get(owner, 0)
     return {"data": result}
 
 
@@ -155,23 +148,7 @@ def activity(body: LogRequest, db: publications.Db):
     ]}}
 
 
-ReadVotes = Annotated[admin_access.AdminActor, Depends(admin_access.require("users.view", "problems.content.view"))]
 Resync = Annotated[admin_access.AdminActor, Depends(admin_access.require("users.view", "users.update", "problems.content.update"))]
-
-
-@router.get("/accounts/{account_id}/contributions")
-def contributions(account_id: UUID, db: publications.Db, actor: ReadVotes,
-                  offset: Annotated[int, Query(ge=0, le=1000000)] = 0):
-    owner = str(account_id)
-    with difficulty_admin.report_db(db) as votes:
-        rows = votes.execute("""SELECT v.problem_id,p.title,v.version,v.target,v.state,v.submitted_at
-           FROM tier_votes v JOIN catalog.publications p ON p.id=v.problem_id
-           WHERE v.account_id=? AND p.status='approved'
-           ORDER BY v.submitted_at DESC,v.problem_id LIMIT 26 OFFSET ?""", (owner, offset)).fetchall()
-    items = [{"number": vote["problem_id"], "title": vote["title"], "state": vote["state"],
-              "grade": difficulty.grade(vote["target"]), "submitted_at": vote["submitted_at"],
-              "transfer": "excluded", "error": None} for vote in rows[:25]]
-    return {"data": {"items": items, "more": len(rows) > 25}}
 
 
 @router.post("/accounts/{account_id}/resync")

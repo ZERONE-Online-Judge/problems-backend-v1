@@ -81,10 +81,6 @@ def initialize():
             owner TEXT REFERENCES links(owner) ON DELETE CASCADE, number INTEGER,
             payload TEXT NOT NULL, PRIMARY KEY(owner,number)
         );
-        CREATE TABLE IF NOT EXISTS contributions (
-            owner TEXT REFERENCES links(owner) ON DELETE CASCADE, number INTEGER,
-            version INTEGER NOT NULL, PRIMARY KEY(owner,number)
-        );
         CREATE TABLE IF NOT EXISTS contribution_checks (
             owner TEXT PRIMARY KEY REFERENCES links(owner) ON DELETE CASCADE,
             page INTEGER NOT NULL, due INTEGER NOT NULL, audited INTEGER NOT NULL DEFAULT 0,
@@ -220,7 +216,6 @@ def status(owner):
     with store() as db:
         row = db.execute("""SELECT phase, synced, retry, affiliation_sync, schools, affiliation_types,
             (SELECT count(*) FROM standings WHERE owner=links.owner AND sent>0) AS sent,
-            (SELECT count(*) FROM contributions WHERE owner=links.owner) AS migrated,
             (SELECT count(*) FROM refusals WHERE owner=links.owner) AS refused FROM links WHERE owner=?""",
             (owner,)).fetchone()
     if not row:
@@ -230,7 +225,7 @@ def status(owner):
             "affiliation_sync": bool(row["affiliation_sync"]),
             "affiliations": _affiliations(row),
             "sync_scope": "all" if scope == "all" else "pilot" if scope else "off",
-            "migrated": row["migrated"], "refused": row["refused"],
+            "refused": row["refused"],
             "retrying": bool(row["retry"]), **public_profile(owner)}
 
 
@@ -442,7 +437,7 @@ def contribution_destination(owner, number, *, check=False):
 def withdraw(owner):
     with store() as db:
         db.execute("DELETE FROM grants WHERE owner=?", (owner,))
-        for table in ("standings", "pending", "contributions", "contribution_checks", "refusals"):
+        for table in ("standings", "pending", "contribution_checks", "refusals"):
             db.execute(f"DELETE FROM {table} WHERE owner=?", (owner,))
         db.execute("""UPDATE links SET phase='removing', handle=NULL, schools=NULL, affiliation_types=NULL, tier=NULL, score=NULL,
                       profile_stats=NULL, checked=NULL, synced=NULL, remote_id=NULL, due=0, retry=0 WHERE owner=?""", (owner,))

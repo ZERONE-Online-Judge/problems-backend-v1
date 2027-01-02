@@ -906,12 +906,6 @@ def detail(problem_id: ProblemId, db: Annotated[Connection, Depends(community_db
     return problem | statistics.result_distribution(db, problem_id, scored=problem["score_mode"] == "ioi")
 
 
-@router.put("/problems/{problem_id}/difficulty-vote", include_in_schema=False)
-def submit_difficulty(problem_id: ProblemId, viewer: Annotated[ProblemsUser, Depends(require_problems_user)]):
-    # Older tabs may still try to submit the retired ZOJ ballot.
-    raise HTTPException(410, "ZOJ 난이도 평가가 종료되었습니다. solved.ac에서 기여해 주세요.")
-
-
 @router.get("/problems/{problem_id}/records")
 def records(
     problem_id: ProblemId,

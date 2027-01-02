@@ -2,11 +2,10 @@ from typing import get_args
 
 import pytest
 
-from problems_service import difficulty, difficulty_admin
+from problems_service import difficulty
 from problems_service.db import connect
 from problems_service.publications import CatalogSort
 from problems_service.seed_difficulties import seed
-from test_management import setup, BASE
 from test_revisions import problem
 from test_submission_sharing import sharing, create, finish, headers
 
@@ -14,11 +13,6 @@ PROBLEM = "/api/problems/1"
 URL = PROBLEM + "/difficulty-vote"
 SEED = dict(id=1, title="Original", revision=1, level=12, grade="골드 IV",
             relation="동일 문제 추정", basis="백준 대조", boj=123, bojLevel=12)
-
-
-def cast(browser, **changes):
-    body = dict(action="rate", version=0, revision=1, baseline=12, target=13)
-    return browser.put(URL, headers=headers("reader"), json={**body, **changes})
 
 
 def test_seed_idempotent_and_verified(sharing):
@@ -45,30 +39,12 @@ def test_local_votes_retired_even_when_partner_is_disabled(sharing):
     browser, _ = sharing
     difficulty.init_difficulty()
     seed([SEED], apply=True)
-    assert browser.put(URL, json={}).status_code == 401
-    finish(create(browser, "reader")["id"])
-    for action in ("rate", "skip", "withdraw"):
-        assert cast(browser, action=action).status_code == 410
+    assert browser.put(URL, headers=headers("reader"), json={}).status_code == 404
     question = browser.get(PROBLEM, headers=headers("reader")).json()
     assert "difficulty_vote" not in question and "solved_contribution" not in question
     assert question["difficulty"] == "골드 IV"
-    with connect() as db:
-        report = difficulty_admin.detail(db, 1, 20, 0)
-        assert not report["distribution"] and not report["events"]
-        assert difficulty_admin.listing(db, "00001", "confirmed", "rated", "votes", 20, 0)["totals"]["votes"] == 0
-
-
-def test_report_requires_content_permission(setup):
-    browser,access,*_ = setup
-    difficulty.init_difficulty()
-    seed([SEED],apply=True)
-    path = BASE + "/difficulty"
-    assert browser.get(path+"?state=provisional").json()["data"]["total"] == 0
-    assert browser.get(path+"?q=00001").json()["data"]["items"][0]["boj"] == 123
-    assert browser.get(path+"/1").json()["data"]["events"] == []
-    assert browser.get(path+"/2").status_code == 404
-    access["permissions"] = {"problems.judge.view"}
-    assert browser.get(path).status_code == browser.get(path+"/1").status_code == 403
+    with difficulty.store() as db:
+        assert [row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")] == ["tier_assignments"]
 
 
 def test_catalog_difficulty_is_global_stable_and_shared_with_random(sharing):
@@ -123,3 +99,38 @@ def test_catalog_rank_fallback_without_assignments(sharing):
         db.execute("""UPDATE publications SET document=json_set(document,'$.difficulty','platinum III')""")
     assert client.get('/api/problems?sort=difficulty_asc&min_level=18&max_level=18').json()['total']==1
     assert client.get('/api/problems?max_level=17').json()['total']==0
+
+
+def test_retire_votes_checks_counts_and_keeps_seeds(sharing):
+    from tools.retire_difficulty_votes import retire
+    difficulty.init_difficulty()
+    seed([SEED], apply=True)
+    with difficulty.store(write=True) as db:
+        db.execute("CREATE TABLE tier_votes (id INTEGER)")
+        db.execute("CREATE TABLE tier_events (id INTEGER)")
+        db.execute("INSERT INTO tier_votes VALUES (1)")
+        db.execute("INSERT INTO tier_events VALUES (1)")
+    with pytest.raises(ValueError):
+        retire(difficulty.path(), 1, 2, 1)
+    result = retire(difficulty.path(), 1, 1, 1)
+    assert result["removed_votes"] == result["removed_events"] == 1
+    difficulty.init_difficulty()
+    assert retire(difficulty.path(), 1, 1, 1)["removed_votes"] == 0
+    assert sharing[0].get(PROBLEM).json()["difficulty"] == "골드 IV"
+
+
+def test_remove_empty_ledger_never_deletes_partner_data(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from tools.retire_difficulty_votes import remove_empty_ledger
+    path = tmp_path / "partner.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("CREATE TABLE contributions (id); INSERT INTO contributions VALUES (1);"
+                         "CREATE TABLE contribution_checks (id); INSERT INTO contribution_checks VALUES (2);")
+        with pytest.raises(ValueError):
+            remove_empty_ledger(path)
+        db.execute("DELETE FROM contributions")
+        db.commit()
+        remove_empty_ledger(path)
+        assert db.execute("SELECT * FROM contribution_checks").fetchall() == [(2,)]
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name='contributions'").fetchall()

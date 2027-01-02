@@ -1,6 +1,7 @@
 """Private practice state. Keep autosaves off the judge queue's SQLite write lock."""
 from contextlib import closing, contextmanager
 import json
+import logging
 import shutil
 import sqlite3
 from typing import Annotated, Literal
@@ -10,7 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .auth import ProblemsUser, require_problems_user
 from .config import settings
-from .db import get_db
+from .db import connect, get_db
+from .user_rating import practice_scores, standing
 from .judge_catalog import ACTIVE_LANGUAGES
 from .publications import ProblemId
 from .submissions import CODE_LIMIT
@@ -43,6 +45,18 @@ def init_workspace():
                 account_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, settings TEXT NOT NULL
             );
         """)
+        # Snapshot existing ratings exactly once. Never acknowledge a new tier
+        # just because a worker restarted before the user opened Problems.
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='tier_promotions'").fetchone():
+                db.execute("""CREATE TABLE tier_promotions (
+                    account_id TEXT PRIMARY KEY, highest_floor INTEGER NOT NULL
+                )""")
+                with connect() as source:
+                    db.executemany("INSERT INTO tier_promotions VALUES (?,?)", (
+                        (owner, standing(score.rating)["floor"]) for owner, score in practice_scores(source)
+                    ))
 
 
 @contextmanager
@@ -199,3 +213,45 @@ def save_catalog_settings(member: Member, body: CatalogSettings):
                          revision=excluded.revision, page_size=excluded.page_size""",
                       (member.account_id, body.revision + 1, body.page_size))
         return {"revision": body.revision + 1}
+
+
+def _rating(db, owner):
+    return standing(next((score.rating for _, score in practice_scores(db, [owner])), 0))
+
+
+def private_badge(owner):
+    """A pending celebration belongs only to the owner's signed-in profile."""
+    try:
+        with connect() as db:
+            rating = _rating(db, owner)
+    except sqlite3.Error:
+        logging.getLogger(__name__).exception("User tier unavailable")
+        return {}
+    badge = {"user_tier": rating["tier"]}
+    if rating["floor"]:
+        try:
+            with _workspace() as store:
+                row = store.execute("SELECT highest_floor FROM tier_promotions WHERE account_id=?", (owner,)).fetchone()
+            if not row or row[0] < rating["floor"]:
+                badge["tier_promotion_pending"] = True
+        except HTTPException:
+            # A staged API can run briefly before the worker initializes the
+            # private workspace. Keep the account and its tier available.
+            logging.getLogger(__name__).warning("Tier promotion history unavailable")
+    return badge
+
+
+@router.post("/me/tier-promotion")
+def claim_tier_promotion(member: Member, db: Db):
+    # Never trust a client score. Reading the catalog uses a query-only
+    # connection, separate from the short, atomic per-account claim.
+    rating = _rating(db, member.account_id)
+    if rating["floor"]:
+        with _workspace(write=True) as store:
+            changed = store.execute("""INSERT INTO tier_promotions(account_id,highest_floor) VALUES (?,?)
+                ON CONFLICT(account_id) DO UPDATE SET highest_floor=excluded.highest_floor
+                WHERE tier_promotions.highest_floor < excluded.highest_floor""",
+                (member.account_id, rating["floor"])).rowcount
+            if changed:
+                return {"promotion": {"tier": rating["tier"], "score": rating["score"]}}
+    return {"promotion": None}

@@ -4,7 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from .user_rating import account_badges
+from .workspace import private_badge
 from . import solved_provider, sso
 from .auth import ProblemsUser, fetch_identity
 from .config import settings
@@ -61,7 +61,7 @@ def current_profile(viewer: Viewer):
     return {"data": {**({"solved_available": True} if solved_provider.enabled() else {}),
                      "handle": viewer.handle, "is_service_master": viewer.is_service_master,
                      "avatar_url": viewer.avatar_url, "avatar_emoji": viewer.avatar_emoji,
-                     **(account_badges([viewer.account_id]).get(viewer.account_id, {}) if viewer.handle else {"user_tier": None}),
+                     **(private_badge(viewer.account_id) if viewer.handle else {"user_tier": None}),
                      "can_manage_community": viewer.can_manage_community,
                      "service_admin": viewer.can_access_admin or viewer.is_service_master}}
 
@@ -76,6 +76,6 @@ def register(body: HandleUpdate, request: Request, viewer: Viewer):
     changed = sso.call("profile", {"session_token": session_token, "handle": body.handle})
     return {"data": {"handle": changed["handle"], "is_service_master": changed["is_service_master"],
                      "avatar_url": changed.get("avatar_url"), "avatar_emoji": changed.get("avatar_emoji"),
-                     **account_badges([viewer.account_id]).get(viewer.account_id, {}),
+                     **private_badge(viewer.account_id),
                      "can_manage_community": viewer.can_manage_community,
                      "service_admin": changed.get("can_access_admin", viewer.can_access_admin) or changed["is_service_master"]}}

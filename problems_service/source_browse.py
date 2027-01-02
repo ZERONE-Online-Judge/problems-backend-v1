@@ -84,7 +84,7 @@ def omit_repeated_edition(db, detail):
             continue
         title, *fields = text.split(" · ")
         if (len(fields) < 2 or not re.fullmatch(r"\[.+\]\(https?://\S+\)", title)
-                or not re.fullmatch(r"\[(?:CC-[\w.-]+|Apache-2\.0|UCPC 이용 조건)\]\(https?://\S+\)", fields[-1])):
+                or not re.fullmatch(r"\[(?:CC-[\w.-]+|Apache-2\.0|Public-Domain-Mark-1\.0|UCPC 이용 조건)\]\(https?://\S+\)", fields[-1])):
             continue
         if names is None:
             names = {row["title"] for row in db.execute("""

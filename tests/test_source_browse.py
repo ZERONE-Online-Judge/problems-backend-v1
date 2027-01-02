@@ -72,9 +72,12 @@ def test_source_search_and_filters(client):
     assert client.get("/api/problem-sources").json()["total"] == 2
 
 
-def test_edition_alias_in_archive_citation(client):
+@pytest.mark.parametrize("license_link", [
+    "[CC-BY-3.0](https://creativecommons.org/licenses/by/3.0/)",
+    "[Public-Domain-Mark-1.0](https://creativecommons.org/about/pdm)",
+])
+def test_edition_alias_in_archive_citation(client, license_link):
     title = "[Ada Loveslaces](https://open.kattis.com/problems/adaloveslaces)"
-    license_link = "[CC-BY-3.0](https://creativecommons.org/licenses/by/3.0/)"
     edition = "2020-2021 North Central North America and Southern California ICPC Regional Contest"
     original = f"{title} · Marc Furon · {edition} · {license_link}"
     with connect() as db:
